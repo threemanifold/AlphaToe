@@ -11,9 +11,9 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 
-from ..games import Game
-from ..games.base import State, symbol
-from ..games.ultimate_tictactoe import FULL
+from games import Game
+from games.base import State, symbol
+from games.ultimate_tictactoe import FULL
 from .geometry import geometry_for
 
 X_COLOR, O_COLOR = "#d1495b", "#1f6fb2"

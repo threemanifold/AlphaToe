@@ -8,10 +8,10 @@ import numpy as np
 import pygame
 import pytest
 
-from alphazero.agents import HumanAgent, RandomAgent, play_game
-from alphazero.games import make_game
-from alphazero.viz import draw_history, draw_state, geometry_for
-from alphazero.viz.pygame_ui import GameWindow
+from agents import HumanAgent, RandomAgent, play_game
+from games import make_game
+from viz import draw_history, draw_state, geometry_for
+from viz.pygame_ui import GameWindow
 
 
 @pytest.mark.parametrize("name", ["connect2", "tictactoe", "ultimate"])

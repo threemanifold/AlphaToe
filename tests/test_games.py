@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
 
-from alphazero.games import Connect2, TicTacToe, UltimateTicTacToe, make_game
-from alphazero.games.ultimate_tictactoe import FULL
-from alphazero.agents import MinimaxAgent, RandomAgent, play_game
+from games import Connect2, TicTacToe, UltimateTicTacToe, make_game
+from games.ultimate_tictactoe import FULL
+from agents import MinimaxAgent, RandomAgent, play_game
 
 
 def enumerate_states(game):

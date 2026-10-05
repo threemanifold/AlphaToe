@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import argparse
 
-from alphazero.agents import AGENTS, make_agent, play_game
-from alphazero.games import GAMES, make_game
+from agents import AGENTS, make_agent, play_game
+from games import GAMES, make_game
 
 
 def main(argv=None):
@@ -33,7 +33,7 @@ def main(argv=None):
     agents = {1: make_agent(args.x, args.seed), -1: make_agent(args.o, None if args.seed is None else args.seed + 1)}
 
     if args.ui == "pygame":
-        from alphazero.viz.pygame_ui import GameWindow
+        from viz.pygame_ui import GameWindow
         GameWindow(game, agents, move_delay=args.delay, autoplay=not args.paused).run()
     elif args.ui == "text":
         print(game.to_ascii(game.initial_state()), "\n")
@@ -41,7 +41,7 @@ def main(argv=None):
         print("result:", "draw" if outcome == 0 else ("X wins" if outcome == 1 else "O wins"))
     else:
         import matplotlib.pyplot as plt
-        from alphazero.viz import draw_history
+        from viz import draw_history
         if "human" in (args.x, args.o):
             p.error("--ui mpl cannot take human input; use --ui pygame or text")
         outcome, hist = play_game(game, agents)

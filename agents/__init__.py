@@ -20,7 +20,7 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from .games.base import Game, State
+from games.base import Game, State
 
 
 class Agent(Protocol):

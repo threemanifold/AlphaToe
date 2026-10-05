@@ -16,8 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable
 
-from ..games import Connect2, Game, TicTacToe, UltimateTicTacToe
-from ..games.ultimate_tictactoe import FULL
+from games import Connect2, Game, TicTacToe, UltimateTicTacToe
+from games.ultimate_tictactoe import FULL
 
 
 @dataclass

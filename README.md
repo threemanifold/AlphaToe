@@ -1,7 +1,8 @@
 # AlphaZero playground
 
-Small-scale test bed for MCTS and AlphaZero variants. Three games with one
-common API and two visualizers (interactive pygame window, matplotlib figures):
+Small-scale test bed for MCTS and AlphaZero variants. A multi-armed bandit
+package (UCB1 is the rule UCT uses at every tree node) plus three games with one
+common API, each with two visualizers (interactive pygame window, matplotlib figures):
 
 | game        | board | actions | reachable states | notes |
 |-------------|-------|---------|------------------|-------|
@@ -33,7 +34,7 @@ Window controls: click to move, `SPACE` step the agent, `P` auto-play on/off,
 ## Code layout
 
 ```
-alphazero/
+
   games/base.py                Game / State contract (read this first)
   games/connect2.py            Connect2
   games/tictactoe.py           TicTacToe (+ the 8 board symmetries)
@@ -49,7 +50,7 @@ tests/                         rule tests (brute-force state counts, symmetries)
 ## The game API (what MCTS / AlphaZero will use)
 
 ```python
-from alphazero.games import make_game
+from games import make_game
 g = make_game("tictactoe")
 s = g.initial_state()              # immutable, hashable dataclass; s.player is +1 / -1
 g.legal_actions(s)                 # list[int]
@@ -91,7 +92,7 @@ its visit distribution and root value to be fully visualized.
 To watch an algorithm from your own loop (e.g. a training run):
 
 ```python
-from alphazero.viz.pygame_ui import GameWindow
+from viz.pygame_ui import GameWindow
 win = GameWindow(game)
 for state, info in self_play():
     if not win.show(state, info):   # False when the window is closed

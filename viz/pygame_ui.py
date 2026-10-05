@@ -3,7 +3,7 @@ Interactive pygame window for all three games.
 
 Usage (interactive, human vs agent)::
 
-    from alphazero.viz.pygame_ui import GameWindow
+    from viz.pygame_ui import GameWindow
     GameWindow(game, {1: HumanAgent(), -1: RandomAgent()}).run()
 
 Usage (watch an algorithm from your own loop, e.g. during training)::
@@ -25,7 +25,7 @@ Controls
 * +  /  -          faster / slower auto-play
 * ESC / close      quit
 
-Everything the agents put in ``info`` (see ``alphazero.agents``) is drawn:
+Everything the agents put in ``info`` (see ``agents``) is drawn:
 ``policy`` as a heat-map with numbers, ``value`` as a bar, ``q`` as per-cell text.
 """
 from __future__ import annotations
@@ -36,10 +36,10 @@ from typing import Any
 import numpy as np
 import pygame
 
-from ..agents import Agent, HumanAgent
-from ..games import Game
-from ..games.base import State, symbol
-from ..games.ultimate_tictactoe import FULL
+from agents import Agent, HumanAgent
+from games import Game
+from games.base import State, symbol
+from games.ultimate_tictactoe import FULL
 from .geometry import geometry_for
 
 BG = (250, 250, 247)

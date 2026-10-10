@@ -7,15 +7,16 @@ base MCTS agent and plot the win rate.
         --sims 150 300 450 600 --rollouts 1 3 6 10 --games 10
 
 Every configuration plays ``--games`` games against the base agent, alternating
-colours (even games as X). Points sharing a simulation budget share a colour.
-Results (wins / draws / losses per config) are saved next to the plot as JSON.
+colours (even games as X). Each game is one task on a bounded process pool
+(``--workers``, default: all cores). Points sharing a simulation budget share a
+colour. Results (wins / draws / losses per config) are saved next to the plot as JSON.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -26,33 +27,46 @@ from games import make_game
 PLOTS = Path(__file__).parent / "plots"
 
 
-def play_match(game_name: str, cfg: tuple[int, int], base: tuple[int, int], games: int, seed: int) -> dict:
-    """Play ``games`` games of cfg vs base; returns counts from cfg's perspective."""
+def play_one(game_name: str, cfg: tuple[int, int], base: tuple[int, int], game_index: int, seed: int) -> int:
+    """Play one game of cfg vs base. Even game indices: cfg is X. Returns the outcome
+    from cfg's perspective (+1 win, 0 draw, -1 loss)."""
     game = make_game(game_name)
-    wins = draws = losses = 0
-    for i in range(games):
-        s = seed * 100_003 + i
-        a = MCTSAgent(cfg[0], n_rollouts=cfg[1], seed=s)
-        b = MCTSAgent(base[0], n_rollouts=base[1], seed=s + 1)
-        if i % 2 == 0:
-            outcome, _ = play_game(game, {1: a, -1: b})
-        else:
-            outcome, _ = play_game(game, {1: b, -1: a})
-            outcome = -outcome
-        wins += outcome == 1
-        draws += outcome == 0
-        losses += outcome == -1
-    return {"sims": cfg[0], "rollouts": cfg[1], "games": games, "wins": wins, "draws": draws, "losses": losses}
+    a = MCTSAgent(cfg[0], n_rollouts=cfg[1], seed=seed)
+    b = MCTSAgent(base[0], n_rollouts=base[1], seed=seed + 1)
+    if game_index % 2 == 0:
+        outcome, _ = play_game(game, {1: a, -1: b})
+        return int(outcome)
+    outcome, _ = play_game(game, {1: b, -1: a})
+    return int(-outcome)
 
 
 def run_sweep(game_name, base, sims_list, rollouts_list, games, seed, workers):
-    jobs = [((s, r), i) for i, (s, r) in enumerate((s, r) for s in sims_list for r in rollouts_list)]
+    """One task per game, scheduled onto a bounded process pool, heaviest first.
+
+    Every game is a pure function of (config, game index, seed), so tasks need no
+    shared state and the result is reproducible regardless of scheduling order."""
+    configs = [(s, r) for s in sims_list for r in rollouts_list]
+    tasks = [(cfg, i) for cfg in configs for i in range(games)]
+    tasks.sort(key=lambda t: -t[0][0] * t[0][1])  # long games first -> better packing at the end
+    tally = {cfg: {"wins": 0, "draws": 0, "losses": 0} for cfg in configs}
     t0 = time.time()
+    done = 0
     with ProcessPoolExecutor(max_workers=workers) as ex:
-        futures = [ex.submit(play_match, game_name, cfg, base, games, seed + i) for cfg, i in jobs]
-        results = [f.result() for f in futures]
-    print(f"{len(results)} configs x {games} games in {time.time() - t0:.1f}s")
-    return results
+        futures = {}
+        for cfg, i in tasks:
+            cfg_index = configs.index(cfg)
+            game_seed = seed * 1_000_003 + cfg_index * 10_007 + i * 2
+            futures[ex.submit(play_one, game_name, cfg, base, i, game_seed)] = cfg
+        for fut in as_completed(futures):
+            cfg = futures[fut]
+            outcome = fut.result()
+            tally[cfg]["wins" if outcome == 1 else "draws" if outcome == 0 else "losses"] += 1
+            done += 1
+            if done % max(1, len(tasks) // 20) == 0 or done == len(tasks):
+                print(f"\r  {done}/{len(tasks)} games, {time.time() - t0:.0f}s", end="", flush=True)
+    print(f"\r{len(configs)} configs x {games} games in {time.time() - t0:.1f}s "
+          f"({len(tasks)} games on {workers or 'all'} workers)")
+    return [{"sims": cfg[0], "rollouts": cfg[1], "games": games, **tally[cfg]} for cfg in configs]
 
 
 def plot(results, game_name, base, games, metric, out_png):

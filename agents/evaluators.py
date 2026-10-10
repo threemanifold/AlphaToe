@@ -55,3 +55,18 @@ class RolloutEvaluator:
             outcome = game.random_playout(state, self.rng)
             total += outcome * state.player  # outcome is from X's view; convert to mover's view
         return uniform_priors(game, state), total / self.n_rollouts
+
+
+class NetworkEvaluator:
+    """AlphaZero leaf evaluation: one forward pass of a :class:`agents.network.PolicyValueNet`.
+
+    Priors are the masked softmax of the policy head; the value is the value head,
+    which is trained to be from the mover's perspective, so no conversion is needed."""
+
+    def __init__(self, net, name: str = "net"):
+        self.net = net
+        self.name = name
+
+    def evaluate(self, game, state):
+        priors, value = self.net.predict(game.encode(state), game.legal_mask(state))
+        return priors, value

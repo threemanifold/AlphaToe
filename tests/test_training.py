@@ -1,0 +1,106 @@
+import numpy as np
+import pytest
+import torch
+
+from agents import AlphaZeroAgent, MinimaxAgent, NetAgent, NetworkEvaluator, PolicyValueNet, make_net, play_game
+from games import make_game
+from training import ReplayBuffer, Sample, TrainConfig, exact_eval, play_selfplay_game, solve, train
+from training.trainer import Trainer
+
+
+def test_network_shapes_and_masking():
+    g = make_game("tictactoe")
+    net = make_net(g, hidden=32, n_layers=1)
+    s = g.play(g.initial_state(), [0, 4])
+    priors, v = NetworkEvaluator(net).evaluate(g, s)
+    assert priors.shape == (9,) and np.isclose(priors.sum(), 1)
+    assert priors[0] == 0 and priors[4] == 0 and (priors[g.legal_actions(s)] > 0).all()
+    assert -1 <= v <= 1
+    obs = np.stack([g.encode(s), g.encode(g.initial_state())])
+    masks = np.stack([g.legal_mask(s), g.legal_mask(g.initial_state())])
+    P, V = net.predict_batch(obs, masks)
+    assert P.shape == (2, 9) and V.shape == (2,)
+
+
+def test_network_save_load_roundtrip(tmp_path):
+    g = make_game("connect2")
+    net = make_net(g, hidden=16)
+    net.save(tmp_path / "n.pt", iteration=3)
+    net2 = PolicyValueNet.load(tmp_path / "n.pt")
+    x = torch.as_tensor(g.encode(g.initial_state())[None])
+    for a, b in zip(net(x), net2(x)):
+        assert torch.allclose(a, b)
+    assert net2.meta["iteration"] == 3
+
+
+def test_selfplay_samples_have_mover_perspective_targets():
+    g = make_game("connect2")
+    net = make_net(g, hidden=16)
+    samples, outcome, history = play_selfplay_game(g, net, n_simulations=20, seed=0)
+    assert len(samples) == len(history) >= 3
+    for smp, (state, action, info) in zip(samples, history):
+        assert np.isclose(smp.policy.sum(), 1) and smp.policy[~smp.mask].sum() == 0
+        assert smp.value == outcome * state.player
+        assert np.array_equal(smp.obs, g.encode(state))
+
+
+def test_buffer_window_and_augmentation():
+    g = make_game("tictactoe")
+    buf = ReplayBuffer(g, window=2, augment=True)
+    s = g.play(g.initial_state(), [0])
+    pol = np.zeros(9); pol[4] = 1.0
+    smp = Sample(g.encode(s), pol, g.legal_mask(s), -1.0)
+    buf.add_iteration([smp])
+    assert len(buf) == 8 and buf.n_iterations == 1          # 8 symmetries
+    obs, P, M, Z = buf.arrays()
+    assert (P.argmax(-1) == 4).all()                          # centre is fixed by every symmetry
+    assert (~M[:, 4] == False).all() and (M.sum(-1) == 8).all()
+    assert (Z == -1).all()
+    buf.add_iteration([smp]); buf.add_iteration([smp])
+    assert buf.n_iterations == 2 and len(buf) == 16          # window drops the oldest
+
+
+def test_trainer_fits_a_single_target():
+    g = make_game("connect2")
+    net = make_net(g, hidden=32)
+    s = g.initial_state()
+    obs = np.repeat(g.encode(s)[None], 8, 0)
+    pol = np.zeros((8, 4), dtype=np.float32); pol[:, 1] = 1.0
+    masks = np.repeat(g.legal_mask(s)[None], 8, 0)
+    vals = np.full(8, 0.7, dtype=np.float32)
+    tr = Trainer(net, lr=1e-2, batch_size=8)
+    first = tr.train(obs, pol, masks, vals, epochs=1)
+    last = tr.train(obs, pol, masks, vals, epochs=100)
+    assert last["loss"] < first["loss"] and last["loss_policy"] < 0.05
+    p, v = net.predict(g.encode(s), g.legal_mask(s))
+    assert p.argmax() == 1 and abs(v - 0.7) < 0.1
+
+
+def test_solve_matches_minimax_agent():
+    g = make_game("tictactoe")
+    sol = solve(g)
+    assert len(sol) == 4520                                   # non-terminal reachable states
+    mm = MinimaxAgent(seed=0)
+    for s in sol.states[::97]:
+        a, info = mm.act(g, s)
+        assert a in sol.optimal[list(sol.states).index(s)]
+        assert info["value"] == sol.value(s)
+
+
+def test_train_connect2_end_to_end(tmp_path):
+    cfg = TrainConfig(game="connect2", iterations=8, games_per_iter=20, n_simulations=30, seed=0)
+    seen = []
+    net, metrics = train(cfg, on_iteration=seen.append, out_dir=tmp_path, verbose=False)
+    assert len(metrics) == 8 and seen == metrics
+    assert (tmp_path / "latest.pt").exists() and (tmp_path / "metrics.json").exists()
+    m = metrics[-1]
+    # (near-)perfect on the states self-play reached; states reachable only via blunders may stay unlearned
+    assert m["policy_acc_visited"] >= 0.9 and m["value_acc_visited"] >= 0.9
+    assert m["policy_acc"] >= 0.85 and m["value_acc"] >= 0.85
+    # the trained agent (with search) never loses to minimax as X; Connect2 is an X win
+    for i in range(4):
+        outcome, _ = play_game(g := make_game("connect2"), {1: AlphaZeroAgent(net, 30, seed=i), -1: MinimaxAgent(seed=i)})
+        assert outcome == 1
+    # the raw net also wins as X (no search at all)
+    outcome, _ = play_game(g, {1: NetAgent(net), -1: MinimaxAgent(seed=0)})
+    assert outcome == 1

@@ -1,0 +1,139 @@
+"""
+The AlphaZero iteration loop.
+
+    for it in range(iterations):
+        samples = self-play ``games_per_iter`` games with the current net
+        buffer.add_iteration(samples)              # sliding window
+        trainer.train(buffer, epochs)              # supervised on visit dists + outcomes
+        exact_eval(net) if the game is solvable    # diagnostic vs minimax
+        optional arena: AlphaZeroAgent vs minimax  # noisier, closer to "does it play well"
+        checkpoint + metrics.json + learning-curve png
+
+No arena gating: the newest weights always generate the next iteration's games.
+"""
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+import torch
+
+from agents import AlphaZeroAgent, MinimaxAgent, make_net, play_game
+from agents.network import PolicyValueNet
+from games import make_game
+from .buffer import ReplayBuffer
+from .exact_eval import exact_eval, solve
+from .selfplay import play_selfplay_game
+from .trainer import Trainer
+
+SOLVABLE = {"connect2", "tictactoe"}
+CHECKPOINTS = Path(__file__).resolve().parent.parent / "checkpoints"
+
+
+@dataclass
+class TrainConfig:
+    game: str = "connect2"
+    iterations: int = 20
+    games_per_iter: int = 20
+    n_simulations: int = 50
+    c: float = 1.4
+    dirichlet_alpha: float | None = None      # None -> 10 / action_size
+    dirichlet_eps: float = 0.25
+    temperature_moves: int = 2
+    window: int = 10
+    augment: bool = True
+    epochs: int = 4
+    batch_size: int = 64
+    lr: float = 1e-3
+    weight_decay: float = 1e-4
+    hidden: int = 128
+    n_layers: int = 2
+    eval_games: int = 0                        # arena games vs minimax per iteration (0 = skip)
+    eval_sims: int | None = None               # sims for the arena agent (None -> n_simulations)
+    run_name: str | None = None
+    seed: int = 0
+    extra: dict = field(default_factory=dict)
+
+    @property
+    def name(self) -> str:
+        return self.run_name or f"{self.game}_s{self.n_simulations}_g{self.games_per_iter}"
+
+
+def arena_vs_minimax(game, net, n_games: int, n_simulations: int, seed: int) -> dict[str, float]:
+    """Score in [-1, 1] from the AZ agent's view, alternating colours."""
+    score = draws = 0
+    for i in range(n_games):
+        az = AlphaZeroAgent(net, n_simulations, seed=seed + i)
+        mm = MinimaxAgent(seed=seed + 1000 + i)
+        agents = {1: az, -1: mm} if i % 2 == 0 else {1: mm, -1: az}
+        outcome, _ = play_game(game, agents)
+        az_sign = 1 if i % 2 == 0 else -1
+        score += outcome * az_sign
+        draws += outcome == 0
+    return {"eval_score": score / n_games, "eval_draw_rate": draws / n_games, "eval_games": n_games}
+
+
+def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
+          out_dir: Path | None = None, verbose: bool = True) -> tuple[PolicyValueNet, list[dict]]:
+    """Runs the loop; returns (net, metrics). Checkpoints + metrics.json go to ``out_dir``
+    (default ``checkpoints/<run name>/``)."""
+    torch.manual_seed(cfg.seed)
+    rng = np.random.default_rng(cfg.seed)
+    game = make_game(cfg.game)
+    net = make_net(game, hidden=cfg.hidden, n_layers=cfg.n_layers)
+    buffer = ReplayBuffer(game, window=cfg.window, augment=cfg.augment)
+    trainer = Trainer(net, lr=cfg.lr, weight_decay=cfg.weight_decay, batch_size=cfg.batch_size, seed=cfg.seed)
+    solution = solve(game) if cfg.game in SOLVABLE else None
+    out_dir = Path(out_dir) if out_dir else CHECKPOINTS / cfg.name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
+
+    metrics: list[dict] = []
+    visited: set = set()  # states seen in self-play so far, for the "visited" exact-eval metrics
+    if verbose:
+        print(f"{cfg.game}: net {net.n_params()} params, {len(solution) if solution else '?'} states, "
+              f"{cfg.iterations} iterations x {cfg.games_per_iter} games x {cfg.n_simulations} sims -> {out_dir}")
+    for it in range(1, cfg.iterations + 1):
+        t0 = time.perf_counter()
+        samples, outcomes = [], []
+        for g in range(cfg.games_per_iter):
+            s, outcome, hist = play_selfplay_game(game, net, cfg.n_simulations, c=cfg.c,
+                                                  dirichlet_alpha=cfg.dirichlet_alpha, dirichlet_eps=cfg.dirichlet_eps,
+                                                  temperature_moves=cfg.temperature_moves, seed=int(rng.integers(2**31)))
+            samples += s
+            outcomes.append(outcome)
+            visited.update(st for st, _, _ in hist)
+        t_play = time.perf_counter() - t0
+        buffer.add_iteration(samples)
+        losses = trainer.train(*buffer.arrays(), epochs=cfg.epochs)
+        t_train = time.perf_counter() - t0 - t_play
+        m = {"iteration": it, "n_samples": len(samples), "buffer_size": len(buffer),
+             "selfplay_draw_rate": float(np.mean(np.array(outcomes) == 0)),
+             "selfplay_x_win_rate": float(np.mean(np.array(outcomes) == 1)),
+             "t_selfplay": t_play, "t_train": t_train, **losses}
+        if solution is not None:
+            m.update(exact_eval(game, net, solution, visited))
+        if cfg.eval_games:
+            m.update(arena_vs_minimax(game, net, cfg.eval_games, cfg.eval_sims or cfg.n_simulations,
+                                      seed=cfg.seed * 7919 + it))
+        metrics.append(m)
+        net.save(out_dir / f"iter_{it:03d}.pt", iteration=it, config=asdict(cfg), metrics=m)
+        net.save(out_dir / "latest.pt", iteration=it, config=asdict(cfg), metrics=m)
+        (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
+        if verbose:
+            line = (f"it {it:3d}  buf {len(buffer):6d}  loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}"
+                    f"  draws {m['selfplay_draw_rate']:.2f}")
+            if solution is not None:
+                line += (f"  | exact all/visited: policy {m['policy_acc']:.3f}/{m['policy_acc_visited']:.3f}"
+                         f" value {m['value_acc']:.3f}/{m['value_acc_visited']:.3f} ({m['n_visited']}/{m['n_states']} states)")
+            if cfg.eval_games:
+                line += f"  | arena {m['eval_score']:+.2f}"
+            line += f"  ({t_play:.1f}s play, {t_train:.1f}s train)"
+            print(line, flush=True)
+        if on_iteration is not None:
+            on_iteration(m)
+    return net, metrics

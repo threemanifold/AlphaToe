@@ -1,0 +1,75 @@
+"""
+Train an AlphaZero-style agent by self-play.
+
+    uv run train connect2                                 # ~seconds; solves the game
+    uv run train tictactoe --iters 40 --games 50 --sims 100 --eval-games 10
+    uv run train tictactoe --no-plot --run ttt_a            # headless, named run
+    uv run play tictactoe --x az --o human --checkpoint checkpoints/ttt_a/latest.pt
+    uv run play tictactoe --x net --o minimax --checkpoint checkpoints/ttt_a/latest.pt --ui text
+
+Outputs go to checkpoints/<run>/: iter_XXX.pt, latest.pt, metrics.json, config.json, curves.png.
+"""
+from __future__ import annotations
+
+import argparse
+
+from games import GAMES
+from training.loop import CHECKPOINTS, TrainConfig, train
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("game", choices=sorted(GAMES))
+    p.add_argument("--iters", type=int, default=20, help="training iterations")
+    p.add_argument("--games", type=int, default=20, help="self-play games per iteration")
+    p.add_argument("--sims", type=int, default=50, help="MCTS simulations per move in self-play")
+    p.add_argument("--c", type=float, default=1.4, help="PUCT exploration constant")
+    p.add_argument("--alpha", type=float, default=None, help="Dirichlet alpha (default 10/action_size)")
+    p.add_argument("--eps", type=float, default=0.25, help="Dirichlet mixing weight at the root")
+    p.add_argument("--temp-moves", type=int, default=2, help="plies sampled with temperature 1")
+    p.add_argument("--window", type=int, default=10, help="replay window in iterations")
+    p.add_argument("--no-augment", action="store_true", help="disable symmetry augmentation")
+    p.add_argument("--epochs", type=int, default=4, help="epochs over the buffer per iteration")
+    p.add_argument("--batch", type=int, default=64)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--wd", type=float, default=1e-4, help="weight decay")
+    p.add_argument("--hidden", type=int, default=128)
+    p.add_argument("--layers", type=int, default=2)
+    p.add_argument("--eval-games", type=int, default=0, help="arena games vs minimax per iteration (0 = off)")
+    p.add_argument("--eval-sims", type=int, default=None, help="sims for the arena agent (default --sims)")
+    p.add_argument("--run", default=None, help="run name (checkpoints/<run>/)")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--no-plot", action="store_true", help="do not open the live learning-curve window")
+    args = p.parse_args(argv)
+
+    cfg = TrainConfig(game=args.game, iterations=args.iters, games_per_iter=args.games, n_simulations=args.sims,
+                      c=args.c, dirichlet_alpha=args.alpha, dirichlet_eps=args.eps, temperature_moves=args.temp_moves,
+                      window=args.window, augment=not args.no_augment, epochs=args.epochs, batch_size=args.batch,
+                      lr=args.lr, weight_decay=args.wd, hidden=args.hidden, n_layers=args.layers,
+                      eval_games=args.eval_games, eval_sims=args.eval_sims, run_name=args.run, seed=args.seed)
+    out_dir = CHECKPOINTS / cfg.name
+
+    from training.plot import LearningCurves
+    curves = LearningCurves(f"AlphaZero on {cfg.game}: {cfg.games_per_iter} games x {cfg.n_simulations} sims / iteration",
+                            live=not args.no_plot)
+    metrics: list[dict] = []
+
+    def on_iteration(m):
+        metrics.append(m)
+        curves.update(metrics)
+
+    try:
+        train(cfg, on_iteration=on_iteration, out_dir=out_dir)
+    finally:
+        if metrics:
+            curves.update(metrics)
+            curves.save(out_dir / "curves.png")
+            print("saved", out_dir / "curves.png")
+    if not args.no_plot:
+        import matplotlib.pyplot as plt
+        plt.ioff()
+        plt.show()
+
+
+if __name__ == "__main__":
+    main()

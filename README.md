@@ -1,8 +1,9 @@
 # AlphaZero playground
 
 Small-scale test bed for MCTS and AlphaZero variants. A multi-armed bandit
-package (UCB1 is the rule UCT uses at every tree node) plus three games with one
-common API, each with two visualizers (interactive pygame window, matplotlib figures):
+package (UCB1 is the rule UCT uses at every tree node), an MCTS agent with pluggable
+leaf evaluators, an AlphaZero self-play training loop (PyTorch, CPU), and three games
+with one common API, each with two visualizers (interactive pygame window, matplotlib figures):
 
 | game        | board | actions | reachable states | notes |
 |-------------|-------|---------|------------------|-------|
@@ -31,6 +32,37 @@ uv run play tictactoe --x minimax --o random --ui mpl --out game.png
 Window controls: click to move, `SPACE` step the agent, `P` auto-play on/off,
 `U`/`LEFT` undo, `RIGHT` redo, `R` reset, `H` overlay on/off, `+`/`-` speed, `ESC` quit.
 
+## Train an AlphaZero agent (self-play)
+
+```bash
+uv run train connect2                                            # ~5 s, live learning curves
+uv run train tictactoe --iters 30 --games 50 --sims 100 --eval-games 10 --run ttt   # ~1 min
+uv run train tictactoe --no-plot --run ttt                       # headless
+uv run play tictactoe --x az --o human --checkpoint checkpoints/ttt/latest.pt --sims 100
+uv run play tictactoe --x net --o minimax --checkpoint checkpoints/ttt/latest.pt --ui text  # raw net, no search
+```
+
+Each iteration: self-play `--games` games with the newest net (PUCT with network
+priors, Dirichlet root noise, temperature 1 for the first `--temp-moves` plies),
+append to a sliding-window replay buffer (`--window` iterations, symmetry-augmented),
+train `--epochs` epochs (policy cross-entropy on the visit distribution + value MSE on
+the outcome, AdamW), then evaluate. No arena gating: the newest weights always play.
+
+Checkpoints, `metrics.json`, `config.json` and `curves.png` go to `checkpoints/<run>/`.
+
+On the solved games the loop also reports **exact accuracy**: for every reachable
+non-terminal state, is the raw net's argmax move minimax-optimal, and does
+`round(value)` match the minimax result. Two flavours are plotted: over *all* states
+and over the states self-play has *visited*. Many states are only reachable through a
+blunder, so "all states" has a ceiling below 1 by design; "visited" should go to 1.
+`--eval-games N` adds a noisier arena score of the search agent against minimax
+(use `--eval-sims 1` to arena the near-raw net).
+
+Conventions (see `games/base.py:reward_for_mover` and the `agents/mcts.py` docstring):
+every tree node stores the value for the player to move at that node, the evaluators
+and the value head return the value for the mover of the evaluated state, and the
+training target is `z = outcome * state.player`.
+
 ## Code layout
 
 ```
@@ -39,12 +71,22 @@ Window controls: click to move, `SPACE` step the agent, `P` auto-play on/off,
   games/connect2.py            Connect2
   games/tictactoe.py           TicTacToe (+ the 8 board symmetries)
   games/ultimate_tictactoe.py  UltimateTicTacToe
-  agents.py                    Agent protocol, Random, Minimax (exact), Human, play_game()
+  agents/__init__.py           Agent protocol, Random, Minimax (exact), Human, AlphaZeroAgent, NetAgent, play_game()
+  agents/mcts.py               MCTS / MCTSAgent (PUCT or UCT, tree reuse, Dirichlet noise, temperature)
+  agents/evaluators.py         leaf evaluators: Uniform, Rollout(n), Network
+  agents/network.py            PolicyValueNet (shared MLP trunk, masked policy head, tanh value head)
+  training/selfplay.py         one self-play game -> (obs, visit distribution, mask, z) samples
+  training/buffer.py           sliding-window replay buffer with symmetry augmentation
+  training/trainer.py          AdamW step: policy CE + value MSE
+  training/exact_eval.py       solve(game) + exact accuracy of a net vs minimax
+  training/loop.py             TrainConfig, train(): the iteration loop, checkpoints, metrics
+  training/plot.py             live / saved learning curves
   viz/geometry.py              action <-> grid-cell mapping per game (one renderer for all)
   viz/mpl.py                   draw_state(), draw_history()   (notebooks / PNGs)
   viz/pygame_ui.py             GameWindow: run(), show(), replay()
 viz/tree.py                  draw_tree(): MCTS search-tree figure
 scripts/play.py                the `play` CLI
+scripts/train.py               the `train` CLI
 tests/                         rule tests (brute-force state counts, symmetries), headless viz tests
 ```
 
@@ -87,8 +129,8 @@ class Agent(Protocol):
 
 Anything an agent puts in the `info` dict is drawn: `"policy"` (array over actions,
 heat-map with numbers), `"value"` (bar), `"q"` (per-action values as text), any other
-scalar (listed in the side panel). A future MCTS/AlphaZero agent only needs to return
-its visit distribution and root value to be fully visualized.
+scalar (listed in the side panel). The MCTS and AlphaZero agents return their visit
+distribution, per-action Q and root value, so they are fully visualized.
 
 To watch an algorithm from your own loop (e.g. a training run):
 

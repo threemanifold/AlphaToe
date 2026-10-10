@@ -107,18 +107,64 @@ class HumanAgent:
         pass
 
 
-from .evaluators import Evaluator, RolloutEvaluator, UniformEvaluator  # noqa: E402
+from .evaluators import Evaluator, NetworkEvaluator, RolloutEvaluator, UniformEvaluator  # noqa: E402
 from .mcts import MCTS, MCTSAgent, Node  # noqa: E402
+from .network import PolicyValueNet, make_net  # noqa: E402
 
-AGENTS: dict[str, type] = {"random": RandomAgent, "minimax": MinimaxAgent, "human": HumanAgent, "mcts": MCTSAgent}
+
+def _load_net(net):
+    """Accept a PolicyValueNet or a checkpoint path."""
+    return net if isinstance(net, PolicyValueNet) else PolicyValueNet.load(net)
+
+
+class NetAgent:
+    """The raw network, no search: plays the argmax of the masked policy head.
+    Useful to see what the net has learned on its own and as the exact-eval baseline."""
+
+    def __init__(self, net, seed: int | None = None, temperature: float = 0.0):
+        self.net = _load_net(net)
+        self.rng = np.random.default_rng(seed)
+        self.temperature = temperature
+        self.name = "net"
+
+    def act(self, game, state):
+        policy, value = self.net.predict(game.encode(state), game.legal_mask(state))
+        if self.temperature == 0:
+            best = np.flatnonzero(policy == policy.max())
+            action = int(self.rng.choice(best))
+        else:
+            p = policy ** (1 / self.temperature)
+            action = int(self.rng.choice(game.action_size, p=p / p.sum()))
+        return action, {"policy": policy, "value": float(value), "agent": self.name}
+
+    def reset(self):
+        pass
+
+
+class AlphaZeroAgent(MCTSAgent):
+    """MCTS whose leaves are evaluated by a trained policy-value network."""
+
+    def __init__(self, net, n_simulations: int = 100, c: float = 1.4, temperature: float = 0.0,
+                 dirichlet_alpha: float | None = None, reuse_tree: bool = True, seed: int | None = None):
+        net = _load_net(net)
+        super().__init__(n_simulations, evaluator=NetworkEvaluator(net), rule="puct", c=c,
+                         temperature=temperature, dirichlet_alpha=dirichlet_alpha,
+                         reuse_tree=reuse_tree, seed=seed)
+        self.net = net
+        self.name = f"az({n_simulations} sims)"
+
+
+AGENTS: dict[str, type] = {"random": RandomAgent, "minimax": MinimaxAgent, "human": HumanAgent,
+                           "mcts": MCTSAgent, "az": AlphaZeroAgent, "net": NetAgent}
 
 
 def make_agent(name: str, seed: int | None = None, **kwargs):
-    """``kwargs`` are forwarded to agents that accept them (currently only mcts)."""
+    """``kwargs`` are forwarded to agents that accept them (mcts, az, net).
+    ``az`` and ``net`` need ``net=<PolicyValueNet or checkpoint path>``."""
     if name == "human":
         return HumanAgent()
-    if name == "mcts":
-        return MCTSAgent(seed=seed, **kwargs)
+    if name in ("mcts", "az", "net"):
+        return AGENTS[name](seed=seed, **kwargs)
     return AGENTS[name](seed=seed)
 
 

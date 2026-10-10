@@ -10,8 +10,11 @@ Play or watch a game.
     uv run play tictactoe --x mcts --o minimax --rule uct --c 1.0 --paused
     uv run play connect2 --tree tree.png --sims 300          # draw the search tree from the start position
     uv run play tictactoe --tree tree.png --moves 4,0 --depth 2
+    uv run play tictactoe --x az --o human --checkpoint checkpoints/<run>/latest.pt --sims 100
+    uv run play tictactoe --x net --o minimax --checkpoint checkpoints/<run>/latest.pt   # raw net, no search
 
-Agent names: human, random, minimax (minimax only for connect2 / tictactoe), mcts.
+Agent names: human, random, minimax (minimax only for connect2 / tictactoe), mcts,
+az (trained net + MCTS) and net (trained net alone); the last two need --checkpoint.
 """
 from __future__ import annotations
 
@@ -38,6 +41,7 @@ def main(argv=None):
     m.add_argument("--c", type=float, default=1.4, help="exploration constant")
     m.add_argument("--temp", type=float, default=0.0, help="move-selection temperature (0 = argmax visits)")
     m.add_argument("--no-reuse", action="store_true", help="discard the tree between moves")
+    m.add_argument("--checkpoint", default=None, help="for az / net agents: path to a trained .pt file")
     m.add_argument("--tree", default=None, help="save a plot of one MCTS search tree to this file and exit")
     m.add_argument("--moves", default=None, help="with --tree: comma-separated moves to play first")
     m.add_argument("--depth", type=int, default=3, help="with --tree: depth to draw")
@@ -67,7 +71,16 @@ def main(argv=None):
         return
 
     def build(name, seed):
-        return make_agent(name, seed, **mcts_kw) if name == "mcts" else make_agent(name, seed)
+        if name == "mcts":
+            return make_agent(name, seed, **mcts_kw)
+        if name in ("az", "net"):
+            if not args.checkpoint:
+                p.error(f"--checkpoint is required for the {name} agent")
+            if name == "az":
+                return make_agent(name, seed, net=args.checkpoint, n_simulations=args.sims, c=args.c,
+                                  temperature=args.temp, reuse_tree=not args.no_reuse)
+            return make_agent(name, seed, net=args.checkpoint, temperature=args.temp)
+        return make_agent(name, seed)
 
     agents = {1: build(args.x, args.seed), -1: build(args.o, None if args.seed is None else args.seed + 1)}
 

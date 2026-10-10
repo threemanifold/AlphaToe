@@ -59,7 +59,7 @@ g.legal_mask(s)                    # np.bool array of shape (action_size,)
 t = g.next_state(s, 4)             # returns a NEW state, never mutates
 t.is_terminal, t.outcome           # outcome: None while running, else +1 / -1 / 0 (from X's view)
 g.reward(t, player)                # +1 / -1 / 0 / None for a given player
-g.reward_to_move(t)                # same, for the player to move (MCTS backup convention)
+g.reward_for_mover(t)              # for the player whose turn it is in t (negamax convention)
 g.encode(s)                        # float32 planes from the mover's perspective, shape observation_shape
 g.symmetries(obs, policy)          # list of equivalent (obs, policy) pairs for augmentation
 g.to_ascii(s); g.action_to_str(a); g.parse_action("b2")

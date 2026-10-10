@@ -89,11 +89,21 @@ class Game(ABC):
         o = state.outcome
         return None if o is None else float(o * player)
 
-    def reward_to_move(self, state: State) -> Optional[float]:
-        """Reward from the perspective of the player *to move* in ``state``.
+    def reward_for_mover(self, state: State) -> Optional[float]:
+        """Terminal reward for the player whose turn it is *in* ``state``.
 
-        In a terminal state nobody actually moves, but ``state.player`` still
-        records whose turn it would be, which is the convention MCTS back-ups use.
+        This is a property of the state, not of the move that led to it:
+        it equals ``reward(state, state.player)``. In a terminal state nobody
+        actually moves, but ``state.player`` still records whose turn it would
+        be. If the previous move won the game, that player is the opponent of
+        ``state.player``, so this returns -1: the position is lost for whoever
+        would move here. The reward for *making* the last move is therefore
+        ``-reward_for_mover(next_state)``.
+
+        This is the negamax convention shared by ``MinimaxAgent``, MCTS
+        back-ups (every node stores the value for its own mover) and the
+        evaluators (which return the leaf value for the leaf's mover).
+        Returns None while the game is running.
         """
         return self.reward(state, state.player)
 

@@ -61,7 +61,7 @@ class MinimaxAgent:
     def _value_uncached(self, state: State) -> float:
         """Value of ``state`` for the player to move in it."""
         game = self._game
-        r = game.reward_to_move(state)
+        r = game.reward_for_mover(state)
         if r is not None:
             return r
         return max(-self._value(game.next_state(state, a)) for a in game.legal_actions(state))

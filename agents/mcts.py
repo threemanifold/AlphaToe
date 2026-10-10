@@ -6,7 +6,7 @@ Conventions
 * ``Node.value()`` is the mean backed-up value **for the player to move at that
   node**. So when a parent compares children it uses ``-child.value()``: a
   position that is great for my opponent is bad for me. Same negamax convention
-  as ``MinimaxAgent`` and ``Game.reward_to_move``.
+  as ``MinimaxAgent`` and ``Game.reward_for_mover``.
 * Selection rule ``"puct"`` (AlphaZero): ``Q + c * P * sqrt(N_parent) / (1 + N_child)``.
   Selection rule ``"uct"`` (classic UCB1): ``Q + c * sqrt(ln N_parent / N_child)``, untried first.
   With uniform priors PUCT behaves like a slightly less aggressive UCT.
@@ -88,7 +88,7 @@ class MCTS:
             path.append(node)
         # 2./3. expand + evaluate the leaf (or read off the terminal result)
         if node.is_terminal:
-            value = self.game.reward_to_move(node.state)
+            value = self.game.reward_for_mover(node.state)
         else:
             value = self._expand(node)
         # 4. backup, flipping sign each ply (value is for the player to move at `node`)

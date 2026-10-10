@@ -43,6 +43,7 @@ Window controls: click to move, `SPACE` step the agent, `P` auto-play on/off,
   viz/geometry.py              action <-> grid-cell mapping per game (one renderer for all)
   viz/mpl.py                   draw_state(), draw_history()   (notebooks / PNGs)
   viz/pygame_ui.py             GameWindow: run(), show(), replay()
+viz/tree.py                  draw_tree(): MCTS search-tree figure
 scripts/play.py                the `play` CLI
 tests/                         rule tests (brute-force state counts, symmetries), headless viz tests
 ```

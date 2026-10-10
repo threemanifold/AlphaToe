@@ -107,12 +107,18 @@ class HumanAgent:
         pass
 
 
-AGENTS: dict[str, type] = {"random": RandomAgent, "minimax": MinimaxAgent, "human": HumanAgent}
+from .evaluators import Evaluator, RolloutEvaluator, UniformEvaluator  # noqa: E402
+from .mcts import MCTS, MCTSAgent, Node  # noqa: E402
+
+AGENTS: dict[str, type] = {"random": RandomAgent, "minimax": MinimaxAgent, "human": HumanAgent, "mcts": MCTSAgent}
 
 
-def make_agent(name: str, seed: int | None = None):
+def make_agent(name: str, seed: int | None = None, **kwargs):
+    """``kwargs`` are forwarded to agents that accept them (currently only mcts)."""
     if name == "human":
         return HumanAgent()
+    if name == "mcts":
+        return MCTSAgent(seed=seed, **kwargs)
     return AGENTS[name](seed=seed)
 
 

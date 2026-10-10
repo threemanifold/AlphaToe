@@ -111,7 +111,7 @@ class GameWindow:
         self.future.clear()
         self.state = self.game.next_state(self.state, action)
         self.last_action = action
-        self.info = {}
+        self.info = info  # keep the mover's analysis on screen until the next move
         self.last_move_time = time.time()
 
     def undo(self):
@@ -140,6 +140,18 @@ class GameWindow:
         if ag is None or isinstance(ag, HumanAgent):
             return
         t0 = time.time()
+        if hasattr(ag, "on_progress"):
+            last = [0.0]
+
+            def progress(info, i):
+                if time.time() - last[0] < 0.03:
+                    return
+                last[0] = time.time()
+                pygame.event.pump()
+                self._draw(preview_info={**info, "agent": ag.name, "thinking": f"{i} sims"})
+                pygame.display.flip()
+
+            ag.on_progress = progress if self.show_overlay else None
         action, info = ag.act(self.game, self.state)
         self.info = dict(info)
         self.info.setdefault("agent", ag.name)
@@ -261,7 +273,7 @@ class GameWindow:
         # value bar
         v = info.get("value")
         if v is not None and self.show_overlay:
-            line(f"value for mover: {v:+.3f}", color=MUTED, dy=18)
+            line(f"{info.get('agent', 'agent')} value: {v:+.3f}", color=MUTED, dy=18)
             bar = pygame.Rect(x0, y, self.panel_w - self.margin, 14)
             pygame.draw.rect(self.screen, (255, 255, 255), bar)
             mid = bar.centerx
@@ -274,7 +286,7 @@ class GameWindow:
         if "think_s" in info:
             line(f"thought for {info['think_s']*1000:.0f} ms", color=MUTED, dy=18)
         for k, val in info.items():
-            if k in ("policy", "value", "q", "agent", "think_s"):
+            if k in ("policy", "value", "q", "agent", "think_s", "visits", "priors"):
                 continue
             if isinstance(val, (int, float, str)):
                 line(f"{k}: {val}", self.small, MUTED, dy=16)

@@ -1,0 +1,139 @@
+{
+ "game": "tictactoe",
+ "base": {
+  "sims": 50,
+  "rollouts": 1
+ },
+ "games": 20,
+ "seed": 0,
+ "results": [
+  {
+   "sims": 150,
+   "rollouts": 1,
+   "games": 20,
+   "wins": 3,
+   "draws": 16,
+   "losses": 1
+  },
+  {
+   "sims": 150,
+   "rollouts": 3,
+   "games": 20,
+   "wins": 1,
+   "draws": 19,
+   "losses": 0
+  },
+  {
+   "sims": 150,
+   "rollouts": 6,
+   "games": 20,
+   "wins": 4,
+   "draws": 16,
+   "losses": 0
+  },
+  {
+   "sims": 150,
+   "rollouts": 10,
+   "games": 20,
+   "wins": 6,
+   "draws": 14,
+   "losses": 0
+  },
+  {
+   "sims": 300,
+   "rollouts": 1,
+   "games": 20,
+   "wins": 5,
+   "draws": 13,
+   "losses": 2
+  },
+  {
+   "sims": 300,
+   "rollouts": 3,
+   "games": 20,
+   "wins": 6,
+   "draws": 14,
+   "losses": 0
+  },
+  {
+   "sims": 300,
+   "rollouts": 6,
+   "games": 20,
+   "wins": 3,
+   "draws": 17,
+   "losses": 0
+  },
+  {
+   "sims": 300,
+   "rollouts": 10,
+   "games": 20,
+   "wins": 5,
+   "draws": 15,
+   "losses": 0
+  },
+  {
+   "sims": 450,
+   "rollouts": 1,
+   "games": 20,
+   "wins": 8,
+   "draws": 11,
+   "losses": 1
+  },
+  {
+   "sims": 450,
+   "rollouts": 3,
+   "games": 20,
+   "wins": 8,
+   "draws": 11,
+   "losses": 1
+  },
+  {
+   "sims": 450,
+   "rollouts": 6,
+   "games": 20,
+   "wins": 8,
+   "draws": 12,
+   "losses": 0
+  },
+  {
+   "sims": 450,
+   "rollouts": 10,
+   "games": 20,
+   "wins": 6,
+   "draws": 14,
+   "losses": 0
+  },
+  {
+   "sims": 600,
+   "rollouts": 1,
+   "games": 20,
+   "wins": 8,
+   "draws": 12,
+   "losses": 0
+  },
+  {
+   "sims": 600,
+   "rollouts": 3,
+   "games": 20,
+   "wins": 7,
+   "draws": 13,
+   "losses": 0
+  },
+  {
+   "sims": 600,
+   "rollouts": 6,
+   "games": 20,
+   "wins": 7,
+   "draws": 13,
+   "losses": 0
+  },
+  {
+   "sims": 600,
+   "rollouts": 10,
+   "games": 20,
+   "wins": 6,
+   "draws": 14,
+   "losses": 0
+  }
+ ]
+}

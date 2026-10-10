@@ -112,3 +112,14 @@ for state, info in self_play():
   `FULL` and counts for nobody. No further moves are allowed in decided boards.
 * Three macro cells in a row wins. No moves left and no macro winner = draw
   (no "most local boards" tiebreak).
+
+## Analysis scripts
+
+`analysis/<topic>/` holds experiment scripts; each saves its figures and raw
+results (JSON) into `analysis/<topic>/plots/`.
+
+```bash
+uv run python -m analysis.mcts.sweep_vs_base                      # 16 MCTS configs vs a 450-sim base, tic-tac-toe
+uv run python -m analysis.mcts.sweep_vs_base --base-sims 50 --games 20 --metric score
+uv run python -m analysis.mcts.sweep_vs_base --game connect2 --base-sims 20 --sims 10 20 40 80
+```

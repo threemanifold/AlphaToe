@@ -38,6 +38,7 @@ Window controls: click to move, `SPACE` step the agent, `P` auto-play on/off,
 uv run train connect2                                            # ~5 s, live learning curves
 uv run train tictactoe --iters 30 --games 50 --sims 100 --eval-games 10 --run ttt   # ~1 min
 uv run train tictactoe --no-plot --run ttt                       # headless
+uv run train ultimate --iters 30 --games 50 --sims 100 --eval-games 10 --eval-opp-sims 200 --run uttt_1  # ~40 min
 uv run play tictactoe --x az --o human --checkpoint checkpoints/ttt/latest.pt --sims 100
 uv run play tictactoe --x net --o minimax --checkpoint checkpoints/ttt/latest.pt --ui text  # raw net, no search
 ```
@@ -55,8 +56,10 @@ non-terminal state, is the raw net's argmax move minimax-optimal, and does
 `round(value)` match the minimax result. Two flavours are plotted: over *all* states
 and over the states self-play has *visited*. Many states are only reachable through a
 blunder, so "all states" has a ceiling below 1 by design; "visited" should go to 1.
-`--eval-games N` adds a noisier arena score of the search agent against minimax
-(use `--eval-sims 1` to arena the near-raw net).
+`--eval-games N` adds a noisier arena score of the search agent against a fixed
+opponent: minimax on the solved games, pure rollout MCTS elsewhere
+(`--eval-opponent mcts --eval-opp-sims 200 --eval-opp-rollouts 1`). Use `--eval-sims 1`
+to arena the near-raw net.
 
 Conventions (see `games/base.py:reward_for_mover` and the `agents/mcts.py` docstring):
 every tree node stores the value for the player to move at that node, the evaluators

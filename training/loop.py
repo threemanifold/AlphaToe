@@ -6,7 +6,7 @@ The AlphaZero iteration loop.
         buffer.add_iteration(samples)              # sliding window
         trainer.train(buffer, epochs)              # supervised on visit dists + outcomes
         exact_eval(net) if the game is solvable    # diagnostic vs minimax
-        optional arena: AlphaZeroAgent vs minimax  # noisier, closer to "does it play well"
+        optional arena: AlphaZeroAgent vs minimax or pure MCTS  # noisier, closer to "does it play well"
         checkpoint + metrics.json + learning-curve png
 
 No arena gating: the newest weights always generate the next iteration's games.
@@ -22,7 +22,7 @@ from typing import Callable
 import numpy as np
 import torch
 
-from agents import AlphaZeroAgent, MinimaxAgent, make_net, play_game
+from agents import AlphaZeroAgent, MCTSAgent, MinimaxAgent, make_net, play_game
 from agents.network import PolicyValueNet
 from games import make_game
 from .buffer import ReplayBuffer
@@ -52,8 +52,11 @@ class TrainConfig:
     weight_decay: float = 1e-4
     hidden: int = 128
     n_layers: int = 2
-    eval_games: int = 0                        # arena games vs minimax per iteration (0 = skip)
+    eval_games: int = 0                        # arena games per iteration (0 = skip)
     eval_sims: int | None = None               # sims for the arena agent (None -> n_simulations)
+    eval_opponent: str = "minimax"             # "minimax" (solved games) or "mcts" (pure rollout MCTS)
+    eval_opp_sims: int = 200                   # opponent budget when eval_opponent == "mcts"
+    eval_opp_rollouts: int = 1
     run_name: str | None = None
     seed: int = 0
     extra: dict = field(default_factory=dict)
@@ -63,18 +66,25 @@ class TrainConfig:
         return self.run_name or f"{self.game}_s{self.n_simulations}_g{self.games_per_iter}"
 
 
-def arena_vs_minimax(game, net, n_games: int, n_simulations: int, seed: int) -> dict[str, float]:
-    """Score in [-1, 1] from the AZ agent's view, alternating colours."""
+def arena(game, net, n_games: int, n_simulations: int, seed: int, opponent: str = "minimax",
+          opp_sims: int = 200, opp_rollouts: int = 1) -> dict[str, float]:
+    """AZ agent vs a fixed opponent, alternating colours. Score in [-1, 1] from the AZ agent's view."""
     score = draws = 0
     for i in range(n_games):
         az = AlphaZeroAgent(net, n_simulations, seed=seed + i)
-        mm = MinimaxAgent(seed=seed + 1000 + i)
-        agents = {1: az, -1: mm} if i % 2 == 0 else {1: mm, -1: az}
+        if opponent == "minimax":
+            opp = MinimaxAgent(seed=seed + 1000 + i)
+        elif opponent == "mcts":
+            opp = MCTSAgent(opp_sims, n_rollouts=opp_rollouts, seed=seed + 1000 + i)
+        else:
+            raise ValueError(f"unknown arena opponent {opponent!r}")
+        agents = {1: az, -1: opp} if i % 2 == 0 else {1: opp, -1: az}
         outcome, _ = play_game(game, agents)
         az_sign = 1 if i % 2 == 0 else -1
         score += outcome * az_sign
         draws += outcome == 0
-    return {"eval_score": score / n_games, "eval_draw_rate": draws / n_games, "eval_games": n_games}
+    return {"eval_score": score / n_games, "eval_draw_rate": draws / n_games, "eval_games": n_games,
+            "eval_opponent": opponent if opponent == "minimax" else f"mcts({opp_sims}x{opp_rollouts})"}
 
 
 def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
@@ -88,6 +98,8 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
     buffer = ReplayBuffer(game, window=cfg.window, augment=cfg.augment)
     trainer = Trainer(net, lr=cfg.lr, weight_decay=cfg.weight_decay, batch_size=cfg.batch_size, seed=cfg.seed)
     solution = solve(game) if cfg.game in SOLVABLE else None
+    if cfg.eval_games and cfg.eval_opponent == "minimax" and cfg.game not in SOLVABLE:
+        raise ValueError(f"minimax arena is not feasible on {cfg.game}; use eval_opponent='mcts'")
     out_dir = Path(out_dir) if out_dir else CHECKPOINTS / cfg.name
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
@@ -118,8 +130,8 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
         if solution is not None:
             m.update(exact_eval(game, net, solution, visited))
         if cfg.eval_games:
-            m.update(arena_vs_minimax(game, net, cfg.eval_games, cfg.eval_sims or cfg.n_simulations,
-                                      seed=cfg.seed * 7919 + it))
+            m.update(arena(game, net, cfg.eval_games, cfg.eval_sims or cfg.n_simulations, seed=cfg.seed * 7919 + it,
+                           opponent=cfg.eval_opponent, opp_sims=cfg.eval_opp_sims, opp_rollouts=cfg.eval_opp_rollouts))
         metrics.append(m)
         net.save(out_dir / f"iter_{it:03d}.pt", iteration=it, config=asdict(cfg), metrics=m)
         net.save(out_dir / "latest.pt", iteration=it, config=asdict(cfg), metrics=m)
@@ -131,7 +143,7 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
                 line += (f"  | exact all/visited: policy {m['policy_acc']:.3f}/{m['policy_acc_visited']:.3f}"
                          f" value {m['value_acc']:.3f}/{m['value_acc_visited']:.3f} ({m['n_visited']}/{m['n_states']} states)")
             if cfg.eval_games:
-                line += f"  | arena {m['eval_score']:+.2f}"
+                line += f"  | arena vs {m['eval_opponent']} {m['eval_score']:+.2f} (draws {m['eval_draw_rate']:.2f})"
             line += f"  ({t_play:.1f}s play, {t_train:.1f}s train)"
             print(line, flush=True)
         if on_iteration is not None:

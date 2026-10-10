@@ -32,15 +32,19 @@ class LearningCurves:
                 ax_a.plot(it, [m.get("value_acc_visited", np.nan) for m in metrics], color="C1", ls="--", label="value correct (visited)")
             ax_a.set_ylim(0, 1.02)
             ax_a.set_title("exact accuracy vs minimax (raw net, all states)")
+            ax_a.legend(loc="lower right")
         else:
-            ax_a.set_title("exact eval unavailable (game not solvable)")
-        ax_a.set_xlabel("iteration"); ax_a.legend(loc="lower right"); ax_a.grid(alpha=0.3)
+            ax_a.text(0.5, 0.5, "exact eval needs a solved game\n(connect2 / tictactoe)", ha="center", va="center",
+                      transform=ax_a.transAxes, color="#777")
+            ax_a.set_title("exact accuracy vs minimax")
+        ax_a.set_xlabel("iteration"); ax_a.grid(alpha=0.3)
         if "eval_score" in metrics[-1]:
-            ax_w.plot(it, [m["eval_score"] for m in metrics], marker="o", label="score vs minimax (AZ agent)")
+            ax_w.plot(it, [m["eval_score"] for m in metrics], marker="o",
+                      label=f"score vs {metrics[-1].get('eval_opponent', 'minimax')} (AZ agent)")
             ax_w.plot(it, [m["eval_draw_rate"] for m in metrics], alpha=0.6, label="draw rate")
             ax_w.set_ylim(-1.02, 1.02)
             ax_w.legend(loc="lower right")
-            ax_w.set_title("arena vs minimax")
+            ax_w.set_title(f"arena vs {metrics[-1].get('eval_opponent', 'minimax')}")
         else:
             ax_w.plot(it, [m["selfplay_draw_rate"] for m in metrics], label="self-play draw rate")
             ax_w.plot(it, [m["selfplay_x_win_rate"] for m in metrics], label="self-play X win rate")

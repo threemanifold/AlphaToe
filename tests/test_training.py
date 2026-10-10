@@ -69,8 +69,9 @@ def test_trainer_fits_a_single_target():
     masks = np.repeat(g.legal_mask(s)[None], 8, 0)
     vals = np.full(8, 0.7, dtype=np.float32)
     tr = Trainer(net, lr=1e-2, batch_size=8)
-    first = tr.train(obs, pol, masks, vals, epochs=1)
-    last = tr.train(obs, pol, masks, vals, epochs=100)
+    first = tr.train(obs, pol, masks, vals, steps=1)
+    tr.train(obs, pol, masks, vals, steps=100)
+    last = tr.train(obs, pol, masks, vals, steps=5)   # losses are averaged over the steps of a call
     assert last["loss"] < first["loss"] and last["loss_policy"] < 0.05
     p, v = net.predict(g.encode(s), g.legal_mask(s))
     assert p.argmax() == 1 and abs(v - 0.7) < 0.1

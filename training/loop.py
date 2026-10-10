@@ -4,7 +4,7 @@ The AlphaZero iteration loop.
     for it in range(iterations):
         samples = self-play ``games_per_iter`` games with the current net
         buffer.add_iteration(samples)              # sliding window
-        trainer.train(buffer, epochs)              # supervised on visit dists + outcomes
+        trainer.train(buffer, steps)               # fixed number of minibatch steps on visit dists + outcomes
         exact_eval(net) if the game is solvable    # diagnostic vs minimax
         optional arena: AlphaZeroAgent vs minimax or pure MCTS  # noisier, closer to "does it play well"
         checkpoint + metrics.json + learning-curve png
@@ -46,8 +46,8 @@ class TrainConfig:
     temperature_moves: int = 2
     window: int = 10
     augment: bool = True
-    epochs: int = 4
-    batch_size: int = 64
+    steps: int = 200                           # gradient steps per iteration (constant cost)
+    batch_size: int = 256
     lr: float = 1e-3
     weight_decay: float = 1e-4
     hidden: int = 128
@@ -121,7 +121,7 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
             visited.update(st for st, _, _ in hist)
         t_play = time.perf_counter() - t0
         buffer.add_iteration(samples)
-        losses = trainer.train(*buffer.arrays(), epochs=cfg.epochs)
+        losses = trainer.train(*buffer.arrays(), steps=cfg.steps)
         t_train = time.perf_counter() - t0 - t_play
         m = {"iteration": it, "n_samples": len(samples), "buffer_size": len(buffer),
              "selfplay_draw_rate": float(np.mean(np.array(outcomes) == 0)),
@@ -137,8 +137,8 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
         net.save(out_dir / "latest.pt", iteration=it, config=asdict(cfg), metrics=m)
         (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
         if verbose:
-            line = (f"it {it:3d}  buf {len(buffer):6d}  loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}"
-                    f"  draws {m['selfplay_draw_rate']:.2f}")
+            line = (f"it {it:3d}  buf {len(buffer):6d} ({m['epochs_equiv']:.1f} ep)  loss p {m['loss_policy']:.3f} "
+                    f"v {m['loss_value']:.3f}  draws {m['selfplay_draw_rate']:.2f}")
             if solution is not None:
                 line += (f"  | exact all/visited: policy {m['policy_acc']:.3f}/{m['policy_acc_visited']:.3f}"
                          f" value {m['value_acc']:.3f}/{m['value_acc_visited']:.3f} ({m['n_visited']}/{m['n_states']} states)")

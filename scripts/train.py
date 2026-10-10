@@ -30,8 +30,8 @@ def main(argv=None):
     p.add_argument("--temp-moves", type=int, default=2, help="plies sampled with temperature 1")
     p.add_argument("--window", type=int, default=10, help="replay window in iterations")
     p.add_argument("--no-augment", action="store_true", help="disable symmetry augmentation")
-    p.add_argument("--epochs", type=int, default=4, help="epochs over the buffer per iteration")
-    p.add_argument("--batch", type=int, default=64)
+    p.add_argument("--steps", type=int, default=200, help="gradient steps per iteration (sampled from the buffer)")
+    p.add_argument("--batch", type=int, default=256, help="minibatch size")
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--wd", type=float, default=1e-4, help="weight decay")
     p.add_argument("--hidden", type=int, default=128)
@@ -49,7 +49,7 @@ def main(argv=None):
 
     cfg = TrainConfig(game=args.game, iterations=args.iters, games_per_iter=args.games, n_simulations=args.sims,
                       c=args.c, dirichlet_alpha=args.alpha, dirichlet_eps=args.eps, temperature_moves=args.temp_moves,
-                      window=args.window, augment=not args.no_augment, epochs=args.epochs, batch_size=args.batch,
+                      window=args.window, augment=not args.no_augment, steps=args.steps, batch_size=args.batch,
                       lr=args.lr, weight_decay=args.wd, hidden=args.hidden, n_layers=args.layers,
                       eval_games=args.eval_games, eval_sims=args.eval_sims,
                       eval_opponent=args.eval_opponent or ("minimax" if args.game in SOLVABLE else "mcts"),

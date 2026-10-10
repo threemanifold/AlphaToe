@@ -2,7 +2,7 @@
 AlphaZero training loop for the small games.
 
     iteration = self-play (newest net + MCTS)  ->  replay buffer (sliding window)
-                ->  a few epochs of supervised training  ->  exact evaluation vs minimax
+                ->  a fixed number of minibatch gradient steps  ->  exact evaluation vs minimax
 
 See :mod:`training.loop` for the driver and ``uv run train --help`` for the CLI.
 """

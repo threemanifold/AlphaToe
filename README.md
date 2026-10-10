@@ -46,8 +46,9 @@ uv run play tictactoe --x net --o minimax --checkpoint checkpoints/ttt/latest.pt
 Each iteration: self-play `--games` games with the newest net (PUCT with network
 priors, Dirichlet root noise, temperature 1 for the first `--temp-moves` plies),
 append to a sliding-window replay buffer (`--window` iterations, symmetry-augmented),
-train `--epochs` epochs (policy cross-entropy on the visit distribution + value MSE on
-the outcome, AdamW), then evaluate. No arena gating: the newest weights always play.
+run `--steps` gradient steps on minibatches of `--batch` sampled from the buffer (policy
+cross-entropy on the visit distribution + value MSE on the outcome, AdamW; constant cost
+per iteration regardless of buffer size), then evaluate. No arena gating: the newest weights always play.
 
 Checkpoints, `metrics.json`, `config.json` and `curves.png` go to `checkpoints/<run>/`.
 

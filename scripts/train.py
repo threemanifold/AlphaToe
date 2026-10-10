@@ -36,7 +36,8 @@ def main(argv=None):
     p.add_argument("--wd", type=float, default=1e-4, help="weight decay")
     p.add_argument("--hidden", type=int, default=128)
     p.add_argument("--layers", type=int, default=2)
-    p.add_argument("--eval-games", type=int, default=0, help="arena games per iteration (0 = off)")
+    p.add_argument("--eval-games", type=int, default=0, help="arena games per evaluation (0 = off)")
+    p.add_argument("--eval-every", type=int, default=1, help="run the arena every n iterations (and on the last)")
     p.add_argument("--eval-sims", type=int, default=None, help="sims for the arena agent (default --sims)")
     p.add_argument("--eval-opponent", default=None, choices=["minimax", "mcts"],
                    help="arena opponent (default: minimax on connect2/tictactoe, mcts otherwise)")
@@ -51,7 +52,7 @@ def main(argv=None):
                       c=args.c, dirichlet_alpha=args.alpha, dirichlet_eps=args.eps, temperature_moves=args.temp_moves,
                       window=args.window, augment=not args.no_augment, steps=args.steps, batch_size=args.batch,
                       lr=args.lr, weight_decay=args.wd, hidden=args.hidden, n_layers=args.layers,
-                      eval_games=args.eval_games, eval_sims=args.eval_sims,
+                      eval_games=args.eval_games, eval_every=args.eval_every, eval_sims=args.eval_sims,
                       eval_opponent=args.eval_opponent or ("minimax" if args.game in SOLVABLE else "mcts"),
                       eval_opp_sims=args.eval_opp_sims, eval_opp_rollouts=args.eval_opp_rollouts,
                       run_name=args.run, seed=args.seed)

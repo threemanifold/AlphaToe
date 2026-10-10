@@ -52,7 +52,8 @@ class TrainConfig:
     weight_decay: float = 1e-4
     hidden: int = 128
     n_layers: int = 2
-    eval_games: int = 0                        # arena games per iteration (0 = skip)
+    eval_games: int = 0                        # arena games per evaluation (0 = skip)
+    eval_every: int = 1                        # run the arena every n iterations (always on the last one)
     eval_sims: int | None = None               # sims for the arena agent (None -> n_simulations)
     eval_opponent: str = "minimax"             # "minimax" (solved games) or "mcts" (pure rollout MCTS)
     eval_opp_sims: int = 200                   # opponent budget when eval_opponent == "mcts"
@@ -129,9 +130,11 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
              "t_selfplay": t_play, "t_train": t_train, **losses}
         if solution is not None:
             m.update(exact_eval(game, net, solution, visited))
-        if cfg.eval_games:
+        if cfg.eval_games and (it % cfg.eval_every == 0 or it == cfg.iterations):
+            t1 = time.perf_counter()
             m.update(arena(game, net, cfg.eval_games, cfg.eval_sims or cfg.n_simulations, seed=cfg.seed * 7919 + it,
                            opponent=cfg.eval_opponent, opp_sims=cfg.eval_opp_sims, opp_rollouts=cfg.eval_opp_rollouts))
+            m["t_eval"] = time.perf_counter() - t1
         metrics.append(m)
         net.save(out_dir / f"iter_{it:03d}.pt", iteration=it, config=asdict(cfg), metrics=m)
         net.save(out_dir / "latest.pt", iteration=it, config=asdict(cfg), metrics=m)
@@ -142,9 +145,9 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
             if solution is not None:
                 line += (f"  | exact all/visited: policy {m['policy_acc']:.3f}/{m['policy_acc_visited']:.3f}"
                          f" value {m['value_acc']:.3f}/{m['value_acc_visited']:.3f} ({m['n_visited']}/{m['n_states']} states)")
-            if cfg.eval_games:
+            if "eval_score" in m:
                 line += f"  | arena vs {m['eval_opponent']} {m['eval_score']:+.2f} (draws {m['eval_draw_rate']:.2f})"
-            line += f"  ({t_play:.1f}s play, {t_train:.1f}s train)"
+            line += f"  ({t_play:.1f}s play, {t_train:.1f}s train" + (f", {m['t_eval']:.1f}s eval)" if "t_eval" in m else ")")
             print(line, flush=True)
         if on_iteration is not None:
             on_iteration(m)

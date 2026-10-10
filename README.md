@@ -58,7 +58,8 @@ non-terminal state, is the raw net's argmax move minimax-optimal, and does
 and over the states self-play has *visited*. Many states are only reachable through a
 blunder, so "all states" has a ceiling below 1 by design; "visited" should go to 1.
 `--eval-games N` adds a noisier arena score of the search agent against a fixed
-opponent: minimax on the solved games, pure rollout MCTS elsewhere
+opponent, every `--eval-every` iterations and on the last one: minimax on the solved
+games, pure rollout MCTS elsewhere
 (`--eval-opponent mcts --eval-opp-sims 200 --eval-opp-rollouts 1`). Use `--eval-sims 1`
 to arena the near-raw net.
 

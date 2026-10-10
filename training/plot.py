@@ -38,13 +38,15 @@ class LearningCurves:
                       transform=ax_a.transAxes, color="#777")
             ax_a.set_title("exact accuracy vs minimax")
         ax_a.set_xlabel("iteration"); ax_a.grid(alpha=0.3)
-        if "eval_score" in metrics[-1]:
-            ax_w.plot(it, [m["eval_score"] for m in metrics], marker="o",
-                      label=f"score vs {metrics[-1].get('eval_opponent', 'minimax')} (AZ agent)")
-            ax_w.plot(it, [m["eval_draw_rate"] for m in metrics], alpha=0.6, label="draw rate")
+        ev = [m for m in metrics if "eval_score" in m]   # arena may run only every n iterations
+        if ev:
+            it_ev = [m["iteration"] for m in ev]
+            ax_w.plot(it_ev, [m["eval_score"] for m in ev], marker="o",
+                      label=f"score vs {ev[-1].get('eval_opponent', 'minimax')} (AZ agent)")
+            ax_w.plot(it_ev, [m["eval_draw_rate"] for m in ev], marker=".", alpha=0.6, label="draw rate")
             ax_w.set_ylim(-1.02, 1.02)
             ax_w.legend(loc="lower right")
-            ax_w.set_title(f"arena vs {metrics[-1].get('eval_opponent', 'minimax')}")
+            ax_w.set_title(f"arena vs {ev[-1].get('eval_opponent', 'minimax')}")
         else:
             ax_w.plot(it, [m["selfplay_draw_rate"] for m in metrics], label="self-play draw rate")
             ax_w.plot(it, [m["selfplay_x_win_rate"] for m in metrics], label="self-play X win rate")

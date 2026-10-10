@@ -167,11 +167,16 @@ results (JSON) into `analysis/<topic>/plots/`.
 uv run python -m analysis.mcts.sweep_vs_base                      # 16 MCTS configs vs a 450-sim base, tic-tac-toe
 uv run python -m analysis.mcts.sweep_vs_base --base-sims 50 --games 20 --metric score
 uv run python -m analysis.mcts.sweep_vs_base --game connect2 --base-sims 20 --sims 10 20 40 80
+uv run python -m analysis.mcts.sweep_vs_base --opponent random --sims 5 20 80 320 --rollouts 1 --metric win nonloss --games 50
 
 uv run python -m analysis.alpha_zero.vs_mcts --run ttt                       # latest checkpoint: raw net + az(50) vs MCTS 50/200/800
 uv run python -m analysis.alpha_zero.vs_mcts --run ttt --iters 1 5 10 30 --mode az --az-sims 25 100 --games 30
 uv run python -m analysis.alpha_zero.vs_mcts --game ultimate --run ult --mcts-sims 200 800 --mcts-rollouts 2
+uv run python -m analysis.alpha_zero.vs_mcts --run ttt --iters 1 10 30 --opponent random --az-sims 10 30 100 --metric win nonloss --games 50
 ```
 
 `vs_mcts` scores trained checkpoints (colour) against pure rollout MCTS of increasing
-budget (x axis), either as the raw network (dashed) or as network + MCTS (solid).
+budget (x axis), either as the raw network (dashed) or as network + MCTS (solid). With
+`--opponent random` the x axis becomes the agent's own budget (raw net first, then each
+`--az-sims`). Both scripts take `--opponent random` and several `--metric` values
+(`win`, `draw`, `loss`, `score`, `nonloss` = win + draw), one panel per metric.

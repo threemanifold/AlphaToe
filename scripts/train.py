@@ -4,7 +4,7 @@ Train an AlphaZero-style agent by self-play.
     uv run train connect2                                 # ~seconds; solves the game
     uv run train tictactoe --iters 40 --games 50 --sims 100 --eval-games 10
     uv run train tictactoe --no-plot --run ttt_a            # headless
-    uv run train ultimate --iters 30 --games 50 --sims 100 --eval-games 10 --eval-opp-sims 200 --run uttt_1, named run
+    uv run train ultimate --iters 30 --games 50 --sims 100 --eval-games 20 --eval-opponent random --run uttt_1, named run
     uv run play tictactoe --x az --o human --checkpoint checkpoints/ttt_a/latest.pt
     uv run play tictactoe --x net --o minimax --checkpoint checkpoints/ttt_a/latest.pt --ui text
 
@@ -39,8 +39,9 @@ def main(argv=None):
     p.add_argument("--eval-games", type=int, default=0, help="arena games per evaluation (0 = off)")
     p.add_argument("--eval-every", type=int, default=1, help="run the arena every n iterations (and on the last)")
     p.add_argument("--eval-sims", type=int, default=None, help="sims for the arena agent (default --sims)")
-    p.add_argument("--eval-opponent", default=None, choices=["minimax", "mcts"],
-                   help="arena opponent (default: minimax on connect2/tictactoe, mcts otherwise)")
+    p.add_argument("--eval-opponent", default=None, choices=["minimax", "mcts", "random"],
+                   help="arena opponent (default: minimax on connect2/tictactoe, mcts otherwise); "
+                        "random is the most sensitive yardstick for a weak agent")
     p.add_argument("--eval-opp-sims", type=int, default=200, help="pure-MCTS arena opponent: simulations per move")
     p.add_argument("--eval-opp-rollouts", type=int, default=1, help="pure-MCTS arena opponent: rollouts per leaf")
     p.add_argument("--run", default=None, help="run name (checkpoints/<run>/)")

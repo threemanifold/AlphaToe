@@ -6,7 +6,7 @@ The AlphaZero iteration loop.
         buffer.add_iteration(samples)              # sliding window
         trainer.train(buffer, steps)               # fixed number of minibatch steps on visit dists + outcomes
         exact_eval(net) if the game is solvable    # diagnostic vs minimax
-        optional arena: AlphaZeroAgent vs minimax or pure MCTS  # noisier, closer to "does it play well"
+        optional arena: AlphaZeroAgent vs minimax / pure MCTS / random  # noisier, closer to "does it play well"
         checkpoint + metrics.json + learning-curve png
 
 No arena gating: the newest weights always generate the next iteration's games.
@@ -63,7 +63,7 @@ class TrainConfig:
     eval_games: int = 0                        # arena games per evaluation (0 = skip)
     eval_every: int = 1                        # run the arena every n iterations (always on the last one)
     eval_sims: int | None = None               # sims for the arena agent (None -> n_simulations)
-    eval_opponent: str = "minimax"             # "minimax" (solved games) or "mcts" (pure rollout MCTS)
+    eval_opponent: str = "minimax"             # "minimax" (solved games), "mcts" (pure rollout MCTS) or "random"
     eval_opp_sims: int = 200                   # opponent budget when eval_opponent == "mcts"
     eval_opp_rollouts: int = 1
     workers: int | None = None                 # processes for self-play / arena (None = all cores, 1 = in-process)
@@ -90,7 +90,7 @@ def arena(game, net, n_games: int, n_simulations: int, seed: int, opponent: str 
     score = sum(outcomes)
     draws = sum(o == 0 for o in outcomes)
     return {"eval_score": score / n_games, "eval_draw_rate": draws / n_games, "eval_games": n_games,
-            "eval_opponent": opponent if opponent == "minimax" else f"mcts({opp_sims}x{opp_rollouts})"}
+            "eval_opponent": f"mcts({opp_sims}x{opp_rollouts})" if opponent == "mcts" else opponent}
 
 
 def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,

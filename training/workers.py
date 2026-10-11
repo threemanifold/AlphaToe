@@ -46,12 +46,14 @@ def arena_game(game, net, n_simulations: int, opponent: str, opp_sims: int, opp_
                game_index: int, seed: int) -> int:
     """One arena game, AZ agent vs a fixed opponent; even indices: AZ is X.
     Returns the outcome from the AZ agent's view."""
-    from agents import AlphaZeroAgent, MCTSAgent, MinimaxAgent, play_game
+    from agents import AlphaZeroAgent, MCTSAgent, MinimaxAgent, RandomAgent, play_game
     az = AlphaZeroAgent(net, n_simulations, seed=seed)
     if opponent == "minimax":
         opp = MinimaxAgent(seed=seed + 1000)
     elif opponent == "mcts":
         opp = MCTSAgent(opp_sims, n_rollouts=opp_rollouts, seed=seed + 1000)
+    elif opponent == "random":
+        opp = RandomAgent(seed=seed + 1000)
     else:
         raise ValueError(f"unknown arena opponent {opponent!r}")
     if game_index % 2 == 0:

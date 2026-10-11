@@ -66,7 +66,9 @@ blunder, so "all states" has a ceiling below 1 by design; "visited" should go to
 `--eval-games N` adds a noisier arena score of the search agent against a fixed
 opponent, every `--eval-every` iterations and on the last one: minimax on the solved
 games, pure rollout MCTS elsewhere
-(`--eval-opponent mcts --eval-opp-sims 200 --eval-opp-rollouts 1`). Use `--eval-sims 1`
+(`--eval-opponent mcts --eval-opp-sims 200 --eval-opp-rollouts 1`), or a random
+player (`--eval-opponent random`), which is the most sensitive yardstick while the
+agent is still weak. Use `--eval-sims 1`
 to arena the near-raw net.
 
 Conventions (see `games/base.py:reward_for_mover` and the `agents/mcts.py` docstring):

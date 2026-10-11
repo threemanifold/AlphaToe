@@ -110,7 +110,7 @@ def test_train_connect2_end_to_end(tmp_path):
 def test_parallel_selfplay_matches_serial(tmp_path):
     """Games are seeded by (run seed, iteration, game index) and sorted back by index,
     so any number of workers must give the same buffer, losses and metrics."""
-    skip = {"t_selfplay", "t_train", "t_eval"}
+    skip = {"t_selfplay", "t_train", "t_eval", "t_elapsed"}
     runs = []
     for workers in (1, 2):
         cfg = TrainConfig(game="connect2", iterations=3, games_per_iter=8, n_simulations=20, steps=20,

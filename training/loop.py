@@ -121,13 +121,18 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
         print(f"{cfg.game}: net {net.n_params()} params, {len(solution) if solution else '?'} states, "
               f"{cfg.iterations} iterations x {cfg.games_per_iter} games x {cfg.n_simulations} sims, "
               f"{n_workers} worker(s) -> {out_dir}")
+    t_start = time.perf_counter()
     try:
         for it in range(1, cfg.iterations + 1):
             _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, rng, sp_kwargs,
-                       pool, weights_path, out_dir, verbose, on_iteration)
+                       pool, weights_path, out_dir, verbose, on_iteration, t_start)
     finally:
         if pool is not None:
             pool.shutdown(cancel_futures=True)
+        if verbose:
+            total = time.perf_counter() - t_start
+            print(f"total {total / 60:.1f} min for {len(metrics)} iteration(s) "
+                  f"({total / max(len(metrics), 1):.1f}s each)")
     return net, metrics
 
 
@@ -152,7 +157,7 @@ def _selfplay(it, cfg, game, net, rng, sp_kwargs, pool, weights_path, want_state
 
 
 def _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, rng, sp_kwargs,
-               pool, weights_path, out_dir, verbose, on_iteration):
+               pool, weights_path, out_dir, verbose, on_iteration, t_start):
     t0 = time.perf_counter()
     samples, outcomes, states = _selfplay(it, cfg, game, net, rng, sp_kwargs, pool, weights_path,
                                           want_states=solution is not None)
@@ -164,7 +169,7 @@ def _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, 
     m = {"iteration": it, "n_samples": len(samples), "buffer_size": len(buffer),
          "selfplay_draw_rate": float(np.mean(np.array(outcomes) == 0)),
          "selfplay_x_win_rate": float(np.mean(np.array(outcomes) == 1)),
-         "t_selfplay": t_play, "t_train": t_train, **losses}
+         "t_selfplay": t_play, "t_train": t_train, "t_elapsed": time.perf_counter() - t_start, **losses}
     if solution is not None:
         m.update(exact_eval(game, net, solution, visited))
     if cfg.eval_games and (it % cfg.eval_every == 0 or it == cfg.iterations):
@@ -187,7 +192,8 @@ def _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, 
                      f" value {m['value_acc']:.3f}/{m['value_acc_visited']:.3f} ({m['n_visited']}/{m['n_states']} states)")
         if "eval_score" in m:
             line += f"  | arena vs {m['eval_opponent']} {m['eval_score']:+.2f} (draws {m['eval_draw_rate']:.2f})"
-        line += f"  ({t_play:.1f}s play, {t_train:.1f}s train" + (f", {m['t_eval']:.1f}s eval)" if "t_eval" in m else ")")
+        line += f"  ({t_play:.1f}s play, {t_train:.1f}s train" + (f", {m['t_eval']:.1f}s eval" if "t_eval" in m else "")
+        line += f" | {m['t_elapsed'] / 60:.1f} min)"
         print(line, flush=True)
     if on_iteration is not None:
         on_iteration(m)

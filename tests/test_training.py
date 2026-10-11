@@ -105,3 +105,16 @@ def test_train_connect2_end_to_end(tmp_path):
     # the raw net also wins as X (no search at all)
     outcome, _ = play_game(g, {1: NetAgent(net), -1: MinimaxAgent(seed=0)})
     assert outcome == 1
+
+
+def test_parallel_selfplay_matches_serial(tmp_path):
+    """Games are seeded by (run seed, iteration, game index) and sorted back by index,
+    so any number of workers must give the same buffer, losses and metrics."""
+    skip = {"t_selfplay", "t_train", "t_eval"}
+    runs = []
+    for workers in (1, 2):
+        cfg = TrainConfig(game="connect2", iterations=3, games_per_iter=8, n_simulations=20, steps=20,
+                          eval_games=2, eval_every=3, workers=workers, seed=5)
+        _, metrics = train(cfg, out_dir=tmp_path / f"w{workers}", verbose=False)
+        runs.append([{k: v for k, v in m.items() if k not in skip} for m in metrics])
+    assert runs[0] == runs[1]

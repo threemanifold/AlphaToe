@@ -38,7 +38,7 @@ Window controls: click to move, `SPACE` step the agent, `P` auto-play on/off,
 uv run train connect2                                            # ~5 s, live learning curves
 uv run train tictactoe --iters 30 --games 50 --sims 100 --eval-games 10 --run ttt   # ~1 min
 uv run train tictactoe --no-plot --run ttt                       # headless
-uv run train ultimate --iters 30 --games 50 --sims 100 --eval-games 10 --eval-opp-sims 200 --run uttt_1  # ~40 min
+uv run train ultimate --iters 30 --games 50 --sims 100 --temp-moves 6 --eval-games 20 --eval-every 5 --eval-opp-sims 200 --run uttt_1
 uv run play tictactoe --x az --o human --checkpoint checkpoints/ttt/latest.pt --sims 100
 uv run play tictactoe --x net --o minimax --checkpoint checkpoints/ttt/latest.pt --ui text  # raw net, no search
 ```
@@ -49,6 +49,12 @@ append to a sliding-window replay buffer (`--window` iterations, symmetry-augmen
 run `--steps` gradient steps on minibatches of `--batch` sampled from the buffer (policy
 cross-entropy on the visit distribution + value MSE on the outcome, AdamW; constant cost
 per iteration regardless of buffer size), then evaluate. No arena gating: the newest weights always play.
+
+Self-play and arena games run in parallel on a process pool (`--workers`, default all
+cores; `1` runs in-process). Each game is seeded by (run seed, iteration, game index)
+and results are re-ordered by game index, so a run is identical for any worker count.
+Workers reload the weights from `latest.pt` once per iteration and run torch
+single-threaded.
 
 Checkpoints, `metrics.json`, `config.json` and `curves.png` go to `checkpoints/<run>/`.
 
@@ -85,6 +91,7 @@ training target is `z = outcome * state.player`.
   training/trainer.py          AdamW step: policy CE + value MSE
   training/exact_eval.py       solve(game) + exact accuracy of a net vs minimax
   training/loop.py             TrainConfig, train(): the iteration loop, checkpoints, metrics
+  training/workers.py          process-pool tasks for self-play / arena games (per-worker net cache)
   training/plot.py             live / saved learning curves
   viz/geometry.py              action <-> grid-cell mapping per game (one renderer for all)
   viz/mpl.py                   draw_state(), draw_history()   (notebooks / PNGs)

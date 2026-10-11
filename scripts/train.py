@@ -45,6 +45,7 @@ def main(argv=None):
     p.add_argument("--eval-opp-rollouts", type=int, default=1, help="pure-MCTS arena opponent: rollouts per leaf")
     p.add_argument("--run", default=None, help="run name (checkpoints/<run>/)")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--workers", type=int, default=None, help="processes for self-play / arena (default: all cores; 1 = in-process)")
     p.add_argument("--no-plot", action="store_true", help="do not open the live learning-curve window")
     args = p.parse_args(argv)
 
@@ -55,7 +56,7 @@ def main(argv=None):
                       eval_games=args.eval_games, eval_every=args.eval_every, eval_sims=args.eval_sims,
                       eval_opponent=args.eval_opponent or ("minimax" if args.game in SOLVABLE else "mcts"),
                       eval_opp_sims=args.eval_opp_sims, eval_opp_rollouts=args.eval_opp_rollouts,
-                      run_name=args.run, seed=args.seed)
+                      workers=args.workers, run_name=args.run, seed=args.seed)
     out_dir = CHECKPOINTS / cfg.name
 
     from training.plot import LearningCurves

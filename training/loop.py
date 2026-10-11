@@ -10,11 +10,18 @@ The AlphaZero iteration loop.
         checkpoint + metrics.json + learning-curve png
 
 No arena gating: the newest weights always generate the next iteration's games.
+
+Self-play and arena games run on a process pool (``workers``; 1 = in-process).
+The pool lives for the whole run; each game is one task seeded by (run seed,
+iteration, game index), and results are sorted by game index before they enter
+the buffer, so the run is identical for any number of workers.
 """
 from __future__ import annotations
 
 import json
+import os
 import time
+from concurrent.futures import as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -22,13 +29,14 @@ from typing import Callable
 import numpy as np
 import torch
 
-from agents import AlphaZeroAgent, MCTSAgent, MinimaxAgent, make_net, play_game
+from agents import make_net
 from agents.network import PolicyValueNet
 from games import make_game
 from .buffer import ReplayBuffer
 from .exact_eval import exact_eval, solve
 from .selfplay import play_selfplay_game
 from .trainer import Trainer
+from .workers import arena_game, arena_task, make_pool, selfplay_task
 
 SOLVABLE = {"connect2", "tictactoe"}
 CHECKPOINTS = Path(__file__).resolve().parent.parent / "checkpoints"
@@ -58,6 +66,7 @@ class TrainConfig:
     eval_opponent: str = "minimax"             # "minimax" (solved games) or "mcts" (pure rollout MCTS)
     eval_opp_sims: int = 200                   # opponent budget when eval_opponent == "mcts"
     eval_opp_rollouts: int = 1
+    workers: int | None = None                 # processes for self-play / arena (None = all cores, 1 = in-process)
     run_name: str | None = None
     seed: int = 0
     extra: dict = field(default_factory=dict)
@@ -68,22 +77,18 @@ class TrainConfig:
 
 
 def arena(game, net, n_games: int, n_simulations: int, seed: int, opponent: str = "minimax",
-          opp_sims: int = 200, opp_rollouts: int = 1) -> dict[str, float]:
+          opp_sims: int = 200, opp_rollouts: int = 1, pool=None, path: str | None = None,
+          version=None) -> dict[str, float]:
     """AZ agent vs a fixed opponent, alternating colours. Score in [-1, 1] from the AZ agent's view."""
-    score = draws = 0
-    for i in range(n_games):
-        az = AlphaZeroAgent(net, n_simulations, seed=seed + i)
-        if opponent == "minimax":
-            opp = MinimaxAgent(seed=seed + 1000 + i)
-        elif opponent == "mcts":
-            opp = MCTSAgent(opp_sims, n_rollouts=opp_rollouts, seed=seed + 1000 + i)
-        else:
-            raise ValueError(f"unknown arena opponent {opponent!r}")
-        agents = {1: az, -1: opp} if i % 2 == 0 else {1: opp, -1: az}
-        outcome, _ = play_game(game, agents)
-        az_sign = 1 if i % 2 == 0 else -1
-        score += outcome * az_sign
-        draws += outcome == 0
+    if pool is None:
+        outcomes = [arena_game(game, net, n_simulations, opponent, opp_sims, opp_rollouts, i, seed + i)
+                    for i in range(n_games)]
+    else:
+        futs = [pool.submit(arena_task, game.name, path, version, n_simulations, opponent, opp_sims, opp_rollouts,
+                            i, seed + i) for i in range(n_games)]
+        outcomes = [f.result() for f in futs]
+    score = sum(outcomes)
+    draws = sum(o == 0 for o in outcomes)
     return {"eval_score": score / n_games, "eval_draw_rate": draws / n_games, "eval_games": n_games,
             "eval_opponent": opponent if opponent == "minimax" else f"mcts({opp_sims}x{opp_rollouts})"}
 
@@ -107,48 +112,82 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
 
     metrics: list[dict] = []
     visited: set = set()  # states seen in self-play so far, for the "visited" exact-eval metrics
+    sp_kwargs = dict(n_simulations=cfg.n_simulations, c=cfg.c, dirichlet_alpha=cfg.dirichlet_alpha,
+                     dirichlet_eps=cfg.dirichlet_eps, temperature_moves=cfg.temperature_moves)
+    n_workers = cfg.workers or os.cpu_count() or 1
+    pool = make_pool(n_workers) if n_workers > 1 else None
+    weights_path = str(out_dir / "latest.pt")
     if verbose:
         print(f"{cfg.game}: net {net.n_params()} params, {len(solution) if solution else '?'} states, "
-              f"{cfg.iterations} iterations x {cfg.games_per_iter} games x {cfg.n_simulations} sims -> {out_dir}")
-    for it in range(1, cfg.iterations + 1):
-        t0 = time.perf_counter()
-        samples, outcomes = [], []
-        for g in range(cfg.games_per_iter):
-            s, outcome, hist = play_selfplay_game(game, net, cfg.n_simulations, c=cfg.c,
-                                                  dirichlet_alpha=cfg.dirichlet_alpha, dirichlet_eps=cfg.dirichlet_eps,
-                                                  temperature_moves=cfg.temperature_moves, seed=int(rng.integers(2**31)))
-            samples += s
-            outcomes.append(outcome)
-            visited.update(st for st, _, _ in hist)
-        t_play = time.perf_counter() - t0
-        buffer.add_iteration(samples)
-        losses = trainer.train(*buffer.arrays(), steps=cfg.steps)
-        t_train = time.perf_counter() - t0 - t_play
-        m = {"iteration": it, "n_samples": len(samples), "buffer_size": len(buffer),
-             "selfplay_draw_rate": float(np.mean(np.array(outcomes) == 0)),
-             "selfplay_x_win_rate": float(np.mean(np.array(outcomes) == 1)),
-             "t_selfplay": t_play, "t_train": t_train, **losses}
-        if solution is not None:
-            m.update(exact_eval(game, net, solution, visited))
-        if cfg.eval_games and (it % cfg.eval_every == 0 or it == cfg.iterations):
-            t1 = time.perf_counter()
-            m.update(arena(game, net, cfg.eval_games, cfg.eval_sims or cfg.n_simulations, seed=cfg.seed * 7919 + it,
-                           opponent=cfg.eval_opponent, opp_sims=cfg.eval_opp_sims, opp_rollouts=cfg.eval_opp_rollouts))
-            m["t_eval"] = time.perf_counter() - t1
-        metrics.append(m)
-        net.save(out_dir / f"iter_{it:03d}.pt", iteration=it, config=asdict(cfg), metrics=m)
-        net.save(out_dir / "latest.pt", iteration=it, config=asdict(cfg), metrics=m)
-        (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
-        if verbose:
-            line = (f"it {it:3d}  buf {len(buffer):6d} ({m['epochs_equiv']:.1f} ep)  loss p {m['loss_policy']:.3f} "
-                    f"v {m['loss_value']:.3f}  draws {m['selfplay_draw_rate']:.2f}")
-            if solution is not None:
-                line += (f"  | exact all/visited: policy {m['policy_acc']:.3f}/{m['policy_acc_visited']:.3f}"
-                         f" value {m['value_acc']:.3f}/{m['value_acc_visited']:.3f} ({m['n_visited']}/{m['n_states']} states)")
-            if "eval_score" in m:
-                line += f"  | arena vs {m['eval_opponent']} {m['eval_score']:+.2f} (draws {m['eval_draw_rate']:.2f})"
-            line += f"  ({t_play:.1f}s play, {t_train:.1f}s train" + (f", {m['t_eval']:.1f}s eval)" if "t_eval" in m else ")")
-            print(line, flush=True)
-        if on_iteration is not None:
-            on_iteration(m)
+              f"{cfg.iterations} iterations x {cfg.games_per_iter} games x {cfg.n_simulations} sims, "
+              f"{n_workers} worker(s) -> {out_dir}")
+    try:
+        for it in range(1, cfg.iterations + 1):
+            _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, rng, sp_kwargs,
+                       pool, weights_path, out_dir, verbose, on_iteration)
+    finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
     return net, metrics
+
+
+def _selfplay(it, cfg, game, net, rng, sp_kwargs, pool, weights_path, want_states):
+    """Plays the iteration's games (serially or on the pool); returns (samples, outcomes, states),
+    ordered by game index so the buffer is the same either way."""
+    seeds = [int(rng.integers(2**31)) for _ in range(cfg.games_per_iter)]
+    if pool is None:
+        results = []
+        for i, seed in enumerate(seeds):
+            samples, outcome, history = play_selfplay_game(game, net, seed=seed, **sp_kwargs)
+            results.append((i, samples, outcome, [st for st, _, _ in history] if want_states else None))
+    else:
+        net.save(weights_path, iteration=it - 1, config=asdict(cfg))   # workers reload when `version` changes
+        futs = [pool.submit(selfplay_task, game.name, weights_path, (it, "pre"), sp_kwargs, i, seed, want_states)
+                for i, seed in enumerate(seeds)]
+        results = sorted((f.result() for f in as_completed(futs)), key=lambda r: r[0])
+    samples = [smp for _, smps, _, _ in results for smp in smps]
+    outcomes = [o for _, _, o, _ in results]
+    states = [st for _, _, _, sts in results if sts for st in sts]
+    return samples, outcomes, states
+
+
+def _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, rng, sp_kwargs,
+               pool, weights_path, out_dir, verbose, on_iteration):
+    t0 = time.perf_counter()
+    samples, outcomes, states = _selfplay(it, cfg, game, net, rng, sp_kwargs, pool, weights_path,
+                                          want_states=solution is not None)
+    visited.update(states)
+    t_play = time.perf_counter() - t0
+    buffer.add_iteration(samples)
+    losses = trainer.train(*buffer.arrays(), steps=cfg.steps)
+    t_train = time.perf_counter() - t0 - t_play
+    m = {"iteration": it, "n_samples": len(samples), "buffer_size": len(buffer),
+         "selfplay_draw_rate": float(np.mean(np.array(outcomes) == 0)),
+         "selfplay_x_win_rate": float(np.mean(np.array(outcomes) == 1)),
+         "t_selfplay": t_play, "t_train": t_train, **losses}
+    if solution is not None:
+        m.update(exact_eval(game, net, solution, visited))
+    if cfg.eval_games and (it % cfg.eval_every == 0 or it == cfg.iterations):
+        t1 = time.perf_counter()
+        if pool is not None:
+            net.save(weights_path, iteration=it, config=asdict(cfg))
+        m.update(arena(game, net, cfg.eval_games, cfg.eval_sims or cfg.n_simulations, seed=cfg.seed * 7919 + it,
+                       opponent=cfg.eval_opponent, opp_sims=cfg.eval_opp_sims, opp_rollouts=cfg.eval_opp_rollouts,
+                       pool=pool, path=weights_path, version=(it, "post")))
+        m["t_eval"] = time.perf_counter() - t1
+    metrics.append(m)
+    net.save(out_dir / f"iter_{it:03d}.pt", iteration=it, config=asdict(cfg), metrics=m)
+    net.save(out_dir / "latest.pt", iteration=it, config=asdict(cfg), metrics=m)
+    (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
+    if verbose:
+        line = (f"it {it:3d}  buf {len(buffer):6d} ({m['epochs_equiv']:.1f} ep)  loss p {m['loss_policy']:.3f} "
+                f"v {m['loss_value']:.3f}  draws {m['selfplay_draw_rate']:.2f}")
+        if solution is not None:
+            line += (f"  | exact all/visited: policy {m['policy_acc']:.3f}/{m['policy_acc_visited']:.3f}"
+                     f" value {m['value_acc']:.3f}/{m['value_acc_visited']:.3f} ({m['n_visited']}/{m['n_states']} states)")
+        if "eval_score" in m:
+            line += f"  | arena vs {m['eval_opponent']} {m['eval_score']:+.2f} (draws {m['eval_draw_rate']:.2f})"
+        line += f"  ({t_play:.1f}s play, {t_train:.1f}s train" + (f", {m['t_eval']:.1f}s eval)" if "t_eval" in m else ")")
+        print(line, flush=True)
+    if on_iteration is not None:
+        on_iteration(m)

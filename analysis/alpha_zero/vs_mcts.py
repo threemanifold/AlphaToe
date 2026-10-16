@@ -208,7 +208,9 @@ def resolve_checkpoints(run: str | None, iters: list[int] | None, files: list[st
     if files:
         for f in files:
             p = Path(f)
-            out.append((str(p), p.parent.name + "/" + p.stem if p.stem in ("latest",) else p.stem.replace("iter_", "iter ")))
+            # label = "<run> iter N" / "<run> latest" so checkpoints from different runs stay distinguishable
+            tag = "latest" if p.stem == "latest" else p.stem.replace("iter_", "iter ").replace("iter 0", "iter ").replace("iter 0", "iter ")
+            out.append((str(p), f"{p.parent.name} {tag}"))
     if run:
         d = Path(run) if Path(run).is_dir() else CHECKPOINTS / run
         if not d.is_dir():

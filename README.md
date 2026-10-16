@@ -47,8 +47,12 @@ Each iteration: self-play `--games` games with the newest net (PUCT with network
 priors, Dirichlet root noise, temperature 1 for the first `--temp-moves` plies),
 append to a sliding-window replay buffer (`--window` iterations, symmetry-augmented),
 run `--steps` gradient steps on minibatches of `--batch` sampled from the buffer (policy
-cross-entropy on the visit distribution + value MSE on the outcome, AdamW; constant cost
-per iteration regardless of buffer size), then evaluate. No arena gating: the newest weights always play.
+cross-entropy on the visit distribution + `--value-weight` x value MSE on the outcome,
+AdamW; constant cost per iteration regardless of buffer size), then evaluate. Before the
+fresh games enter the buffer the current net is scored on them: the **held-out** losses
+in the log and the dotted curves in the figure. The gap to the buffer losses is
+overfitting; the log also prints passes per distinct position (symmetric copies count as
+one) so repetition can be tuned. `--ckpt-every n` keeps `iter_XXX.pt` every n iterations. No arena gating: the newest weights always play.
 
 Self-play and arena games run in parallel on a process pool (`--workers`, default all
 cores; `1` runs in-process). Each game is seeded by (run seed, iteration, game index)

@@ -31,6 +31,7 @@ class ReplayBuffer:
         self.window = window
         self.augment = augment
         self._iters: deque[list[Sample]] = deque(maxlen=window)
+        self._raw: deque[int] = deque(maxlen=window)   # distinct positions per iteration (before symmetries)
 
     def add_iteration(self, samples: list[Sample]) -> None:
         out: list[Sample] = []
@@ -43,6 +44,7 @@ class ReplayBuffer:
             else:
                 out.append(s)
         self._iters.append(out)
+        self._raw.append(len(samples))
 
     def __len__(self) -> int:
         return sum(len(it) for it in self._iters)
@@ -50,6 +52,11 @@ class ReplayBuffer:
     @property
     def n_iterations(self) -> int:
         return len(self._iters)
+
+    @property
+    def n_distinct(self) -> int:
+        """Positions in the window before symmetry augmentation."""
+        return sum(self._raw)
 
     def arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """(obs, policies, masks, values) stacked over the whole window."""

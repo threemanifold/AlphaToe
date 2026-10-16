@@ -65,6 +65,7 @@ class TrainConfig:
     batch_size: int = 256
     lr: float = 1e-3
     weight_decay: float = 1e-4
+    value_weight: float = 1.0                  # weight of the value MSE in the loss (policy CE has weight 1)
     hidden: int = 128
     n_layers: int = 2
     eval_games: int = 0                        # arena games per evaluation (0 = skip)
@@ -74,6 +75,7 @@ class TrainConfig:
     eval_opp_sims: int = 200                   # opponent budget when eval_opponent == "mcts"
     eval_opp_rollouts: int = 1
     workers: int | None = None                 # processes for self-play / arena (None = AZ_WORKERS or all cores, 1 = in-process)
+    ckpt_every: int = 1                        # keep iter_XXX.pt every n iterations (latest.pt is always written)
     run_name: str | None = None
     seed: int = 0
     extra: dict = field(default_factory=dict)
@@ -109,7 +111,8 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
     game = make_game(cfg.game)
     net = make_net(game, hidden=cfg.hidden, n_layers=cfg.n_layers)
     buffer = ReplayBuffer(game, window=cfg.window, augment=cfg.augment)
-    trainer = Trainer(net, lr=cfg.lr, weight_decay=cfg.weight_decay, batch_size=cfg.batch_size, seed=cfg.seed)
+    trainer = Trainer(net, lr=cfg.lr, weight_decay=cfg.weight_decay, batch_size=cfg.batch_size,
+                      value_weight=cfg.value_weight, seed=cfg.seed)
     solution = solve(game) if cfg.game in SOLVABLE else None
     if cfg.eval_games and cfg.eval_opponent == "minimax" and cfg.game not in SOLVABLE:
         raise ValueError(f"minimax arena is not feasible on {cfg.game}; use eval_opponent='mcts'")
@@ -170,12 +173,18 @@ def _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, 
                                           want_states=solution is not None)
     visited.update(states)
     t_play = time.perf_counter() - t0
+    # held-out losses: the fresh games are a test set for the current net *before* they enter the buffer
+    fresh = (np.stack([smp.obs for smp in samples]).astype(np.float32), np.stack([smp.policy for smp in samples]).astype(np.float32),
+             np.stack([smp.mask for smp in samples]), np.array([smp.value for smp in samples], dtype=np.float32))
+    heldout = trainer.evaluate(*fresh)
     buffer.add_iteration(samples)
     losses = trainer.train(*buffer.arrays(), steps=cfg.steps)
     t_train = time.perf_counter() - t0 - t_play
-    pols = np.stack([smp.policy for smp in samples])
+    pols = fresh[1]
     target_entropy = float(-(pols * np.log(np.where(pols > 0, pols, 1.0))).sum(-1).mean())
-    m = {"iteration": it, "n_samples": len(samples), "buffer_size": len(buffer),
+    m = {"iteration": it, "n_samples": len(samples), "buffer_size": len(buffer), "buffer_distinct": buffer.n_distinct,
+         "passes_per_position": losses["samples_seen"] / buffer.n_distinct,   # symmetric copies count as the same position
+         **heldout,
          "selfplay_draw_rate": float(np.mean(np.array(outcomes) == 0)),
          "selfplay_x_win_rate": float(np.mean(np.array(outcomes) == 1)),
          "game_length": len(samples) / len(outcomes),
@@ -192,12 +201,14 @@ def _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, 
                        pool=pool, path=weights_path, version=(it, "post")))
         m["t_eval"] = time.perf_counter() - t1
     metrics.append(m)
-    net.save(out_dir / f"iter_{it:03d}.pt", iteration=it, config=asdict(cfg), metrics=m)
+    if it % cfg.ckpt_every == 0 or it == cfg.iterations:
+        net.save(out_dir / f"iter_{it:03d}.pt", iteration=it, config=asdict(cfg), metrics=m)
     net.save(out_dir / "latest.pt", iteration=it, config=asdict(cfg), metrics=m)
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
     if verbose:
-        line = (f"it {it:3d}  buf {len(buffer):6d} ({m['epochs_equiv']:.1f} ep)  loss p {m['loss_policy']:.3f} "
-                f"v {m['loss_value']:.3f}  draws {m['selfplay_draw_rate']:.2f}")
+        line = (f"it {it:3d}  buf {len(buffer):6d} ({m['passes_per_position']:.1f} passes/pos)  "
+                f"loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}  held-out p {m['heldout_loss_policy']:.3f} "
+                f"v {m['heldout_loss_value']:.3f} (H {m['target_entropy']:.2f})  draws {m['selfplay_draw_rate']:.2f}")
         if solution is not None:
             line += (f"  | exact all/visited: policy {m['policy_acc']:.3f}/{m['policy_acc_visited']:.3f}"
                      f" value {m['value_acc']:.3f}/{m['value_acc_visited']:.3f} ({m['n_visited']}/{m['n_states']} states)")

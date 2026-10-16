@@ -45,20 +45,27 @@ class LearningCurves:
             panels.append(self._exact)
         return panels
 
+    def _heldout(self, ax, metrics, key, color):
+        if any(key in m for m in metrics):
+            ax.plot(*_series(metrics, key), color=color, ls=":", lw=1.8, label="held-out (fresh games, before training)")
+
     def _policy(self, ax, metrics):
-        ax.plot(*_series(metrics, "loss_policy"), color="C0", label="policy cross-entropy")
+        ax.plot(*_series(metrics, "loss_policy"), color="C0", label="policy cross-entropy (buffer)")
+        self._heldout(ax, metrics, "heldout_loss_policy", "C0")
         if any("target_entropy" in m for m in metrics):
             ax.plot(*_series(metrics, "target_entropy"), color="C0", ls="--", alpha=0.7,
                     label="entropy of search targets (floor)")
         ax.set_title("policy loss"); ax.legend(fontsize=8)
 
     def _value(self, ax, metrics):
-        ax.plot(*_series(metrics, "loss_value"), color="C1")
-        ax.set_title("value loss (MSE vs outcome)")
+        ax.plot(*_series(metrics, "loss_value"), color="C1", label="value MSE (buffer)")
+        self._heldout(ax, metrics, "heldout_loss_value", "C1")
+        ax.set_title("value loss (MSE vs outcome)"); ax.legend(fontsize=8)
 
     def _total(self, ax, metrics):
-        ax.plot(*_series(metrics, "loss"), color="C3")
-        ax.set_title("total loss = policy CE + value MSE")
+        ax.plot(*_series(metrics, "loss"), color="C3", label="total (buffer)")
+        self._heldout(ax, metrics, "heldout_loss", "C3")
+        ax.set_title("total loss = policy CE + value MSE"); ax.legend(fontsize=8)
 
     def _outcomes(self, ax, metrics):
         ax.plot(*_series(metrics, "selfplay_draw_rate"), color="C2", label="draw rate")

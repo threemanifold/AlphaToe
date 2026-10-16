@@ -118,3 +118,16 @@ def test_parallel_selfplay_matches_serial(tmp_path):
         _, metrics = train(cfg, out_dir=tmp_path / f"w{workers}", verbose=False)
         runs.append([{k: v for k, v in m.items() if k not in skip} for m in metrics])
     assert runs[0] == runs[1]
+
+
+def test_ckpt_every_and_heldout_metrics(tmp_path):
+    cfg = TrainConfig(game="connect2", iterations=5, games_per_iter=6, n_simulations=10, steps=5,
+                      ckpt_every=2, value_weight=0.5, workers=1, seed=1)
+    _, metrics = train(cfg, out_dir=tmp_path, verbose=False)
+    files = sorted(f.name for f in tmp_path.glob("iter_*.pt"))
+    assert files == ["iter_002.pt", "iter_004.pt", "iter_005.pt"]      # multiples of 2 plus the last
+    assert (tmp_path / "latest.pt").exists()
+    m = metrics[-1]
+    for k in ("heldout_loss_policy", "heldout_loss_value", "heldout_loss", "target_entropy", "passes_per_position"):
+        assert k in m
+    assert m["buffer_distinct"] * 2 == m["buffer_size"]                # connect2 has 2 symmetries

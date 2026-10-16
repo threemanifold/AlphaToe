@@ -34,6 +34,7 @@ def main(argv=None):
     p.add_argument("--batch", type=int, default=256, help="minibatch size")
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--wd", type=float, default=1e-4, help="weight decay")
+    p.add_argument("--value-weight", type=float, default=1.0, help="weight of the value MSE in the loss (policy CE = 1)")
     p.add_argument("--hidden", type=int, default=128)
     p.add_argument("--layers", type=int, default=2)
     p.add_argument("--eval-games", type=int, default=0, help="arena games per evaluation (0 = off)")
@@ -47,17 +48,18 @@ def main(argv=None):
     p.add_argument("--run", default=None, help="run name (checkpoints/<run>/)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--workers", type=int, default=None, help="processes for self-play / arena (default: all cores; 1 = in-process)")
+    p.add_argument("--ckpt-every", type=int, default=1, help="keep iter_XXX.pt every n iterations (latest.pt always)")
     p.add_argument("--no-plot", action="store_true", help="do not open the live learning-curve window")
     args = p.parse_args(argv)
 
     cfg = TrainConfig(game=args.game, iterations=args.iters, games_per_iter=args.games, n_simulations=args.sims,
                       c=args.c, dirichlet_alpha=args.alpha, dirichlet_eps=args.eps, temperature_moves=args.temp_moves,
                       window=args.window, augment=not args.no_augment, steps=args.steps, batch_size=args.batch,
-                      lr=args.lr, weight_decay=args.wd, hidden=args.hidden, n_layers=args.layers,
+                      lr=args.lr, weight_decay=args.wd, value_weight=args.value_weight, hidden=args.hidden, n_layers=args.layers,
                       eval_games=args.eval_games, eval_every=args.eval_every, eval_sims=args.eval_sims,
                       eval_opponent=args.eval_opponent or ("minimax" if args.game in SOLVABLE else "mcts"),
                       eval_opp_sims=args.eval_opp_sims, eval_opp_rollouts=args.eval_opp_rollouts,
-                      workers=args.workers, run_name=args.run, seed=args.seed)
+                      workers=args.workers, ckpt_every=args.ckpt_every, run_name=args.run, seed=args.seed)
     out_dir = CHECKPOINTS / cfg.name
 
     from training.plot import LearningCurves

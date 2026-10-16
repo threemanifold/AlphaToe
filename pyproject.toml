@@ -12,6 +12,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+infra = [
+    "modal>=1.6.2",
+]
 
 [project.scripts]
 play = "scripts.play:main"

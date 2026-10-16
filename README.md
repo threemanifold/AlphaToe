@@ -101,6 +101,7 @@ training target is `z = outcome * state.player`.
 viz/tree.py                  draw_tree(): MCTS search-tree figure
 scripts/play.py                the `play` CLI
 scripts/train.py               the `train` CLI
+infra/modal_app.py             run any CLI on Modal (CPU container + persistent volume)
 tests/                         rule tests (brute-force state counts, symmetries), headless viz tests
 ```
 
@@ -168,6 +169,28 @@ for state, info in self_play():
   `FULL` and counts for nobody. No further moves are allowed in decided boards.
 * Three macro cells in a row wins. No moves left and no macro winner = draw
   (no "most local boards" tiebreak).
+
+## Running on Modal (CPU containers)
+
+`infra/modal_app.py` is a thin wrapper: it builds an image from `pyproject.toml`, mounts
+the source packages, and runs `python -m <module> <args>` in a container with a
+persistent volume for outputs. It knows nothing about the code; the only contract is two
+environment variables, `AZ_OUT_DIR` (output root, pointed at the volume) and
+`AZ_WORKERS` (cores the container was given).
+
+```bash
+uv sync --extra dev --extra infra && uv run modal token new          # once
+MODAL_CPU=32 MODAL_MEM_GB=16 MODAL_TIMEOUT_H=6 uv run modal run --detach infra/modal_app.py \
+    --cmd "scripts.train ultimate --iters 150 --games 100 --sims 400 --steps 1000 --batch 512 --no-plot --run uttt_4"
+uv run modal app logs alphazero                                      # follow a detached run
+uv run modal volume ls alphazero-outputs checkpoints
+uv run modal volume get alphazero-outputs checkpoints/uttt_4 ./checkpoints/   # pull results (trailing slash)
+uv run modal run infra/modal_app.py --cmd "analysis.alpha_zero.vs_mcts --game ultimate --run uttt_4"  # analysis in the cloud
+```
+
+Partial results are committed to the volume every minute, so an interrupted run keeps its
+checkpoints. Measured: 100 Ultimate games x 400 sims take ~35 s on 32 cores; CPU is
+billed at roughly $0.05 per core-hour.
 
 ## Analysis scripts
 

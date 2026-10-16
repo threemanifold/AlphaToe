@@ -1,0 +1,92 @@
+"""
+Run any of this repo's CLIs on Modal (CPU containers), without the wrapper knowing the code.
+
+    uv run modal run --detach infra/modal_app.py --cmd "scripts.train ultimate --iters 150 --games 100 --sims 400 --no-plot --run uttt_4"
+    uv run modal run infra/modal_app.py --cmd "analysis.alpha_zero.vs_mcts --game ultimate --run uttt_4 --mcts-sims 200 800"
+    uv run modal app logs alphazero                                    # follow a detached run
+    uv run modal volume ls alphazero-outputs checkpoints               # what is on the volume
+    uv run modal volume get alphazero-outputs checkpoints/uttt_4 ./checkpoints/   # pull results
+
+The container runs ``python -m <module> <args>`` as a subprocess. The only contract with
+the code is two environment variables: ``AZ_OUT_DIR`` (where checkpoints/ and analysis
+plots are written -> the persistent volume) and ``AZ_WORKERS`` (how many cores the
+container was given). Dependencies are read from pyproject.toml at image-build time;
+the source packages are mounted on every run, so code changes need no rebuild.
+
+Resources are set with environment variables on the *local* side at launch time:
+    MODAL_CPU=32 MODAL_MEM_GB=16 MODAL_TIMEOUT_H=12 uv run modal run --detach infra/modal_app.py --cmd "..."
+"""
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from pathlib import Path
+
+import modal
+
+REPO = Path(__file__).resolve().parent.parent
+PACKAGES = ["games", "agents", "training", "scripts", "analysis"]
+SKIP_DEPS = {"pygame"}                       # GUI only; nothing headless imports it
+CPU_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"   # avoid the multi-GB CUDA wheel
+
+CPU = float(os.environ.get("MODAL_CPU", 32))
+MEM_MB = int(float(os.environ.get("MODAL_MEM_GB", 16)) * 1024)
+TIMEOUT_S = int(float(os.environ.get("MODAL_TIMEOUT_H", 12)) * 3600)
+VOLUME_PATH = "/vol"
+
+
+def _dependencies() -> list[str]:
+    """Read the runtime deps from pyproject.toml. Only possible locally: Modal re-imports this
+    module inside the container (to locate ``run``), where the repo file does not exist."""
+    if not modal.is_local():
+        return []
+    deps = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["dependencies"]
+    return [d for d in deps if d.split(">")[0].split("=")[0].split("<")[0].strip() not in SKIP_DEPS]
+
+
+app = modal.App("alphazero")
+volume = modal.Volume.from_name("alphazero-outputs", create_if_missing=True)
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install(*_dependencies(), extra_index_url=CPU_TORCH_INDEX)
+    .env({"MPLBACKEND": "Agg", "AZ_OUT_DIR": VOLUME_PATH, "AZ_WORKERS": str(int(CPU)), "PYTHONUNBUFFERED": "1"})
+    .add_local_python_source(*PACKAGES)
+)
+
+
+@app.function(image=image, volumes={VOLUME_PATH: volume}, cpu=CPU, memory=MEM_MB, timeout=TIMEOUT_S)
+def run(cmd: str) -> int:
+    """``cmd`` = "<module> <args...>", executed as ``python -m``. Returns the exit code."""
+    argv = shlex.split(cmd)
+    # the local launch baked the core count into the image; the module-level constants are local-side defaults
+    print(f"[modal] AZ_WORKERS={os.environ.get('AZ_WORKERS')}, AZ_OUT_DIR={os.environ.get('AZ_OUT_DIR')}"
+          f"  ->  python -m {' '.join(argv)}", flush=True)
+    stop = threading.Event()
+
+    def committer():  # persist partial results (checkpoints, metrics) while the job runs
+        while not stop.wait(60):
+            volume.commit()
+
+    t = threading.Thread(target=committer, daemon=True)
+    t.start()
+    t0 = time.time()
+    try:
+        proc = subprocess.run([sys.executable, "-m", *argv], cwd="/root")
+    finally:
+        stop.set()
+        volume.commit()
+    print(f"[modal] exit code {proc.returncode} after {(time.time() - t0) / 60:.1f} min; outputs committed to the volume",
+          flush=True)
+    return proc.returncode
+
+
+@app.local_entrypoint()
+def main(cmd: str):
+    code = run.remote(cmd)
+    if code:
+        raise SystemExit(code)

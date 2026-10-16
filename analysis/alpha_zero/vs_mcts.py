@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
@@ -33,8 +34,9 @@ from pathlib import Path
 
 import numpy as np
 
-PLOTS = Path(__file__).parent / "plots"
-CHECKPOINTS = Path(__file__).resolve().parents[2] / "checkpoints"
+PLOTS = (Path(os.environ["AZ_OUT_DIR"]) / Path(__file__).resolve().parent.relative_to(Path(__file__).resolve().parents[2]) / "plots"
+         if os.environ.get("AZ_OUT_DIR") else Path(__file__).parent / "plots")
+CHECKPOINTS = Path(os.environ.get("AZ_OUT_DIR", Path(__file__).resolve().parents[2])) / "checkpoints"
 
 
 @dataclass(frozen=True)
@@ -87,7 +89,8 @@ def run_matches(game_name, specs, opponents, games, seed, workers):
     tasks.sort(key=lambda t: -((0 if t[0][1] == "random" else t[0][1][0] * t[0][1][1]) + t[0][0].sims))  # heaviest first
     tally = {pair: {"wins": 0, "draws": 0, "losses": 0} for pair in pairs}
     t0, done = time.time(), 0
-    with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker) as ex:
+    with ProcessPoolExecutor(max_workers=workers or int(os.environ.get("AZ_WORKERS") or 0) or None,
+                             initializer=_init_worker) as ex:
         futures = {}
         for pair, i in tasks:
             game_seed = seed * 1_000_003 + pairs.index(pair) * 10_007 + i * 2
@@ -238,7 +241,7 @@ def main(argv=None):
     p.add_argument("--metric", nargs="+", default=["score"], choices=sorted(METRICS),
                    help="one panel per metric; nonloss = win + draw rate")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--workers", type=int, default=None, help="processes (default: all cores)")
+    p.add_argument("--workers", type=int, default=None, help="processes (default: AZ_WORKERS or all cores)")
     p.add_argument("--name", default=None, help="output file stem")
     p.add_argument("--show", action="store_true")
     args = p.parse_args(argv)

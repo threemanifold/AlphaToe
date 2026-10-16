@@ -39,7 +39,14 @@ from .trainer import Trainer
 from .workers import arena_game, arena_task, make_pool, selfplay_task
 
 SOLVABLE = {"connect2", "tictactoe"}
-CHECKPOINTS = Path(__file__).resolve().parent.parent / "checkpoints"
+# AZ_OUT_DIR: root for all outputs (checkpoints/, analysis plots). Default: the repo. Set by infra wrappers.
+OUT_ROOT = Path(os.environ.get("AZ_OUT_DIR", Path(__file__).resolve().parent.parent))
+CHECKPOINTS = OUT_ROOT / "checkpoints"
+
+
+def default_workers() -> int:
+    """AZ_WORKERS if set (containers often report the host's cores), else all cores."""
+    return int(os.environ.get("AZ_WORKERS") or os.cpu_count() or 1)
 
 
 @dataclass
@@ -66,7 +73,7 @@ class TrainConfig:
     eval_opponent: str = "minimax"             # "minimax" (solved games), "mcts" (pure rollout MCTS) or "random"
     eval_opp_sims: int = 200                   # opponent budget when eval_opponent == "mcts"
     eval_opp_rollouts: int = 1
-    workers: int | None = None                 # processes for self-play / arena (None = all cores, 1 = in-process)
+    workers: int | None = None                 # processes for self-play / arena (None = AZ_WORKERS or all cores, 1 = in-process)
     run_name: str | None = None
     seed: int = 0
     extra: dict = field(default_factory=dict)
@@ -114,7 +121,7 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
     visited: set = set()  # states seen in self-play so far, for the "visited" exact-eval metrics
     sp_kwargs = dict(n_simulations=cfg.n_simulations, c=cfg.c, dirichlet_alpha=cfg.dirichlet_alpha,
                      dirichlet_eps=cfg.dirichlet_eps, temperature_moves=cfg.temperature_moves)
-    n_workers = cfg.workers or os.cpu_count() or 1
+    n_workers = cfg.workers or default_workers()
     pool = make_pool(n_workers) if n_workers > 1 else None
     weights_path = str(out_dir / "latest.pt")
     if verbose:

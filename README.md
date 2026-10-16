@@ -38,7 +38,7 @@ Window controls: click to move, `SPACE` step the agent, `P` auto-play on/off,
 uv run train connect2                                            # ~5 s, live learning curves
 uv run train tictactoe --iters 30 --games 50 --sims 100 --eval-games 10 --run ttt   # ~1 min
 uv run train tictactoe --no-plot --run ttt                       # headless
-uv run train ultimate --iters 30 --games 50 --sims 100 --temp-moves 6 --eval-games 20 --eval-every 5 --eval-opp-sims 200 --run uttt_1
+uv run train ultimate --iters 60 --games 100 --sims 400 --temp-moves 6 --hidden 512 --layers 3 --batch 512 --eval-games 20 --eval-every 5 --run uttt_6
 uv run play tictactoe --x az --o human --checkpoint checkpoints/ttt/latest.pt --sims 100
 uv run play tictactoe --x net --o minimax --checkpoint checkpoints/ttt/latest.pt --ui text  # raw net, no search
 ```
@@ -185,7 +185,7 @@ environment variables, `AZ_OUT_DIR` (output root, pointed at the volume) and
 ```bash
 uv sync --extra dev --extra infra && uv run modal token new          # once
 MODAL_CPU=32 MODAL_MEM_GB=16 MODAL_TIMEOUT_H=6 uv run modal run --detach infra/modal_app.py \
-    --cmd "scripts.train ultimate --iters 150 --games 100 --sims 400 --steps 1000 --batch 512 --no-plot --run uttt_4"
+    --cmd "scripts.train ultimate --iters 150 --games 100 --sims 400 --hidden 512 --layers 3 --batch 512 --ckpt-every 10 --no-plot --run uttt_8"
 uv run modal app logs <app id>                                       # follow a detached run (id printed at launch); --wait blocks instead
 uv run modal volume ls alphazero-outputs checkpoints
 uv run modal volume get alphazero-outputs checkpoints/uttt_4 ./checkpoints/   # pull results (trailing slash)

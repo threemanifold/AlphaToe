@@ -4,7 +4,7 @@ Train an AlphaZero-style agent by self-play.
     uv run train connect2                                 # ~seconds; solves the game
     uv run train tictactoe --iters 40 --games 50 --sims 100 --eval-games 10
     uv run train tictactoe --no-plot --run ttt_a            # headless
-    uv run train ultimate --iters 30 --games 50 --sims 100 --eval-games 20 --eval-opponent random --run uttt_1, named run
+    uv run train ultimate --iters 60 --games 100 --sims 400 --hidden 512 --layers 3 --batch 512 --passes 0.5 --run uttt_6, named run
     uv run play tictactoe --x az --o human --checkpoint checkpoints/ttt_a/latest.pt
     uv run play tictactoe --x net --o minimax --checkpoint checkpoints/ttt_a/latest.pt --ui text
 
@@ -30,7 +30,10 @@ def main(argv=None):
     p.add_argument("--temp-moves", type=int, default=2, help="plies sampled with temperature 1")
     p.add_argument("--window", type=int, default=10, help="replay window in iterations")
     p.add_argument("--no-augment", action="store_true", help="disable symmetry augmentation")
-    p.add_argument("--steps", type=int, default=200, help="gradient steps per iteration (sampled from the buffer)")
+    p.add_argument("--passes", type=float, default=0.5,
+                   help="training budget per iteration: passes over each distinct buffer position (steps adapt to buffer size)")
+    p.add_argument("--min-steps", type=int, default=20, help="floor on steps per iteration (matters only for tiny buffers)")
+    p.add_argument("--steps", type=int, default=None, help="override: fixed gradient steps per iteration (ignores --passes)")
     p.add_argument("--batch", type=int, default=256, help="minibatch size")
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--wd", type=float, default=1e-4, help="weight decay")
@@ -54,7 +57,7 @@ def main(argv=None):
 
     cfg = TrainConfig(game=args.game, iterations=args.iters, games_per_iter=args.games, n_simulations=args.sims,
                       c=args.c, dirichlet_alpha=args.alpha, dirichlet_eps=args.eps, temperature_moves=args.temp_moves,
-                      window=args.window, augment=not args.no_augment, steps=args.steps, batch_size=args.batch,
+                      window=args.window, augment=not args.no_augment, passes=args.passes, min_steps=args.min_steps, steps=args.steps, batch_size=args.batch,
                       lr=args.lr, weight_decay=args.wd, value_weight=args.value_weight, hidden=args.hidden, n_layers=args.layers,
                       eval_games=args.eval_games, eval_every=args.eval_every, eval_sims=args.eval_sims,
                       eval_opponent=args.eval_opponent or ("minimax" if args.game in SOLVABLE else "mcts"),

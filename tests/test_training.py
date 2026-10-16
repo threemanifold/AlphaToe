@@ -131,3 +131,14 @@ def test_ckpt_every_and_heldout_metrics(tmp_path):
     for k in ("heldout_loss_policy", "heldout_loss_value", "heldout_loss", "target_entropy", "passes_per_position"):
         assert k in m
     assert m["buffer_distinct"] * 2 == m["buffer_size"]                # connect2 has 2 symmetries
+
+
+def test_passes_budget_keeps_repetition_constant(tmp_path):
+    """With a passes budget the step count grows with the buffer so passes/position stays ~constant."""
+    cfg = TrainConfig(game="tictactoe", iterations=4, games_per_iter=20, n_simulations=20, passes=0.5,
+                      batch_size=32, min_steps=1, workers=1, seed=3)
+    _, metrics = train(cfg, out_dir=tmp_path, verbose=False)
+    steps = [m["steps"] for m in metrics]
+    assert steps == sorted(steps) and steps[-1] > steps[0]             # more data -> more steps
+    for m in metrics:
+        assert abs(m["passes_per_position"] - 0.5) < 0.5 / m["steps"] + 1e-6   # within one minibatch of the target

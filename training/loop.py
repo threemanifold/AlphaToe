@@ -4,7 +4,7 @@ The AlphaZero iteration loop.
     for it in range(iterations):
         samples = self-play ``games_per_iter`` games with the current net
         buffer.add_iteration(samples)              # sliding window
-        trainer.train(buffer, steps)               # fixed number of minibatch steps on visit dists + outcomes
+        trainer.train(buffer, steps)               # steps = passes * distinct positions / batch (constant repetition)
         exact_eval(net) if the game is solvable    # diagnostic vs minimax
         optional arena: AlphaZeroAgent vs minimax / pure MCTS / random  # noisier, closer to "does it play well"
         checkpoint + metrics.json + learning-curve png
@@ -61,7 +61,9 @@ class TrainConfig:
     temperature_moves: int = 2
     window: int = 10
     augment: bool = True
-    steps: int = 200                           # gradient steps per iteration (constant cost)
+    passes: float = 0.5                        # training budget: passes over each distinct buffer position per iteration
+    min_steps: int = 20                        # floor on steps per iteration (tiny games have tiny buffers and cannot overfit)
+    steps: int | None = None                   # override: fixed gradient steps per iteration (ignores `passes`)
     batch_size: int = 256
     lr: float = 1e-3
     weight_decay: float = 1e-4
@@ -178,11 +180,14 @@ def _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, 
              np.stack([smp.mask for smp in samples]), np.array([smp.value for smp in samples], dtype=np.float32))
     heldout = trainer.evaluate(*fresh)
     buffer.add_iteration(samples)
-    losses = trainer.train(*buffer.arrays(), steps=cfg.steps)
+    # repetition is held constant: the step count follows the buffer size (few steps while the window fills)
+    steps = cfg.steps if cfg.steps is not None else max(cfg.min_steps, round(cfg.passes * buffer.n_distinct / cfg.batch_size))
+    losses = trainer.train(*buffer.arrays(), steps=steps)
     t_train = time.perf_counter() - t0 - t_play
     pols = fresh[1]
     target_entropy = float(-(pols * np.log(np.where(pols > 0, pols, 1.0))).sum(-1).mean())
     m = {"iteration": it, "n_samples": len(samples), "buffer_size": len(buffer), "buffer_distinct": buffer.n_distinct,
+         "steps": steps,
          "passes_per_position": losses["samples_seen"] / buffer.n_distinct,   # symmetric copies count as the same position
          **heldout,
          "selfplay_draw_rate": float(np.mean(np.array(outcomes) == 0)),
@@ -206,7 +211,7 @@ def _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, 
     net.save(out_dir / "latest.pt", iteration=it, config=asdict(cfg), metrics=m)
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
     if verbose:
-        line = (f"it {it:3d}  buf {len(buffer):6d} ({m['passes_per_position']:.1f} passes/pos)  "
+        line = (f"it {it:3d}  buf {len(buffer):6d} ({steps} steps, {m['passes_per_position']:.2f} passes/pos)  "
                 f"loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}  held-out p {m['heldout_loss_policy']:.3f} "
                 f"v {m['heldout_loss_value']:.3f} (H {m['target_entropy']:.2f})  draws {m['selfplay_draw_rate']:.2f}")
         if solution is not None:

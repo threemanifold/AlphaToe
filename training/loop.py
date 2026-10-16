@@ -173,9 +173,13 @@ def _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, 
     buffer.add_iteration(samples)
     losses = trainer.train(*buffer.arrays(), steps=cfg.steps)
     t_train = time.perf_counter() - t0 - t_play
+    pols = np.stack([smp.policy for smp in samples])
+    target_entropy = float(-(pols * np.log(np.where(pols > 0, pols, 1.0))).sum(-1).mean())
     m = {"iteration": it, "n_samples": len(samples), "buffer_size": len(buffer),
          "selfplay_draw_rate": float(np.mean(np.array(outcomes) == 0)),
          "selfplay_x_win_rate": float(np.mean(np.array(outcomes) == 1)),
+         "game_length": len(samples) / len(outcomes),
+         "target_entropy": target_entropy,   # CE = H(target) + KL, so loss_policy - target_entropy is the actual fit
          "t_selfplay": t_play, "t_train": t_train, "t_elapsed": time.perf_counter() - t_start, **losses}
     if solution is not None:
         m.update(exact_eval(game, net, solution, visited))

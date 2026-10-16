@@ -186,7 +186,7 @@ environment variables, `AZ_OUT_DIR` (output root, pointed at the volume) and
 uv sync --extra dev --extra infra && uv run modal token new          # once
 MODAL_CPU=32 MODAL_MEM_GB=16 MODAL_TIMEOUT_H=6 uv run modal run --detach infra/modal_app.py \
     --cmd "scripts.train ultimate --iters 150 --games 100 --sims 400 --steps 1000 --batch 512 --no-plot --run uttt_4"
-uv run modal app logs alphazero                                      # follow a detached run
+uv run modal app logs <app id>                                       # follow a detached run (id printed at launch); --wait blocks instead
 uv run modal volume ls alphazero-outputs checkpoints
 uv run modal volume get alphazero-outputs checkpoints/uttt_4 ./checkpoints/   # pull results (trailing slash)
 uv run modal run infra/modal_app.py --cmd "analysis.alpha_zero.vs_mcts --game ultimate --run uttt_4"  # analysis in the cloud

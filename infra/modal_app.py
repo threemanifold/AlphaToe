@@ -2,8 +2,8 @@
 Run any of this repo's CLIs on Modal (CPU containers), without the wrapper knowing the code.
 
     uv run modal run --detach infra/modal_app.py --cmd "scripts.train ultimate --iters 150 --games 100 --sims 400 --no-plot --run uttt_4"
-    uv run modal run infra/modal_app.py --cmd "analysis.alpha_zero.vs_mcts --game ultimate --run uttt_4 --mcts-sims 200 800"
-    uv run modal app logs alphazero                                    # follow a detached run
+    uv run modal run infra/modal_app.py --wait --cmd "analysis.alpha_zero.vs_mcts --game ultimate --run uttt_4 --mcts-sims 200 800"
+    uv run modal app logs <app id>                                     # follow a detached run (id is printed at launch)
     uv run modal volume ls alphazero-outputs checkpoints               # what is on the volume
     uv run modal volume get alphazero-outputs checkpoints/uttt_4 ./checkpoints/   # pull results
 
@@ -86,7 +86,13 @@ def run(cmd: str) -> int:
 
 
 @app.local_entrypoint()
-def main(cmd: str):
-    code = run.remote(cmd)
-    if code:
-        raise SystemExit(code)
+def main(cmd: str, wait: bool = False):
+    """Starts the job and returns immediately (use ``modal run --detach``); ``--wait`` blocks and
+    streams until it finishes. Follow a detached job with ``modal app logs <app id>``."""
+    if wait:
+        code = run.remote(cmd)
+        if code:
+            raise SystemExit(code)
+        return
+    call = run.spawn(cmd)
+    print(f"[modal] started; follow with:  uv run modal app logs {app.app_id}   (call {call.object_id})")

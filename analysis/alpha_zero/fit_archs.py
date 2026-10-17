@@ -36,6 +36,7 @@ import copy
 import json
 import math
 import os
+import re
 import time
 from pathlib import Path
 
@@ -294,8 +295,9 @@ def main(argv=None):
         for spec in args.archs:
             rows = sorted([r for r in results if r["spec"] == spec], key=lambda r: r["train_games"])
             xs = [r["train_games"] for r in rows]
-            b1.plot(xs, [r["best_value"]["value"] for r in rows], marker="o", label=rows[0]["arch"].split(" lr=")[0].split(" games")[0])
-            b2.plot(xs, [r["best_policy"]["kl"] for r in rows], marker="o", label=rows[0]["arch"].split(" lr=")[0].split(" games")[0])
+            name = re.sub(r" \d+ games$", "", rows[0]["arch"].split(" lr=")[0])
+            b1.plot(xs, [r["best_value"]["value"] for r in rows], marker="o", label=name)
+            b2.plot(xs, [r["best_policy"]["kl"] for r in rows], marker="o", label=name)
         b1.axhline(floor, color="#999", ls="--", lw=1, label="constant per phase")
         b1.set_title("best held-out value MSE vs training games"); b2.set_title("best held-out policy KL (CE - H) vs training games")
         for ax in (b1, b2):

@@ -248,10 +248,10 @@ def _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, 
     if it % cfg.ckpt_every == 0 or it == cfg.iterations:
         net.save(out_dir / f"iter_{it:03d}.pt", iteration=it, config=asdict(cfg), metrics=m)
     net.save(out_dir / "latest.pt", iteration=it, config=asdict(cfg), metrics=m)
-    (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
     t2 = time.perf_counter()
     save_resume(resume_path, it, cfg, net, trainer, buffer, rng, visited, metrics, time.perf_counter() - t_start)
     m["t_resume_save"] = time.perf_counter() - t2
+    (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
     if verbose:
         line = (f"it {it:3d}  buf {len(buffer):6d} pos/{m['buffer_mb']:.0f}MB ({steps} steps, {m['passes_per_position']:.2f} passes/pos)  "
                 f"loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}  held-out p {m['heldout_loss_policy']:.3f} "

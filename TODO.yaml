@@ -1,7 +1,7 @@
 # Project TODO (AlphaZero playground). Status: todo | doing | done
 - id: 1
   title: Finish uttt_9 and run the standard analysis
-  status: doing
+  status: done  # stopped at it 91 (plateau); it90 beats 3200-sim MCTS 0.60, 1600-sim 0.80 (50 games); curves + vs_mcts plot saved
   details: >
     Wait for the 100-iteration run (400 games/iter, window 20) to finish; pull checkpoints,
     re-plot learning curves (training.plot), score iterations 50/100 vs pure MCTS at
@@ -39,4 +39,5 @@
   details: >
     Browser app in webapp/: play Ultimate TicTacToe (and TicTacToe) against the trained agent,
     inspection mode with animated search tree and network internals, selectable simulation
-    budget and animation speed. Uses an exported MLP checkpoint; swap in uttt_9 when done.
+    budget and animation speed. Uses an exported MLP checkpoint; next: export uttt_9/iter_090.pt
+    (uv run python webapp/tools/export_model.py ...) and regenerate the parity fixtures.

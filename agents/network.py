@@ -116,7 +116,10 @@ class _ResBlock(nn.Module):
 
 
 def _head(in_dim: int, out_dim: int, layers: int, hidden: int) -> nn.Module:
-    """1 layer = a single linear map (AlphaZero-style on an MLP trunk); more = hidden ReLU layers first."""
+    """1 layer = a single linear map (AlphaZero-style on an MLP trunk); more = hidden ReLU layers first.
+    The 1-layer case stays a bare ``nn.Linear`` so checkpoints saved before this option existed still load."""
+    if layers <= 1:
+        return nn.Linear(in_dim, out_dim)
     mods: list[nn.Module] = []
     d = in_dim
     for _ in range(layers - 1):
@@ -148,7 +151,10 @@ class PolicyValueNet(_PolicyValueBase):
             layers.append(_norm(norm, hidden))
         else:
             for i in range(n_layers):
-                layers += [nn.Linear(in_dim if i == 0 else hidden, hidden), _norm(norm, hidden), nn.ReLU()]
+                layers.append(nn.Linear(in_dim if i == 0 else hidden, hidden))
+                if norm:                      # no placeholder: keeps the module indices of older checkpoints
+                    layers.append(_norm(norm, hidden))
+                layers.append(nn.ReLU())
         self.trunk = nn.Sequential(*layers)
         self.policy_head = _head(hidden, action_size, head_layers, head_hidden)
         self.value_head = _head(hidden, 1, head_layers, head_hidden)

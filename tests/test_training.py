@@ -173,3 +173,11 @@ def test_mlp_options_residual_norm_heads(tmp_path):
         net2 = PolicyValueNet.load(tmp_path / "m.pt")
         assert net2.describe() == net.describe() and net2.config == net.config
     assert "h2" in net.describe()
+
+
+def test_plain_mlp_state_dict_keys_are_stable():
+    """Checkpoints from before the norm/residual/head options must still load: key names unchanged."""
+    net = make_net(make_game("tictactoe"), hidden=32, n_layers=2)
+    keys = set(net.state_dict())
+    assert {"policy_head.weight", "policy_head.bias", "value_head.weight", "value_head.bias",
+            "trunk.1.weight", "trunk.3.weight"} <= keys

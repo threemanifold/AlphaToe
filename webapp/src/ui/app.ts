@@ -125,6 +125,7 @@ export class App {
   async maybeAgentMove(): Promise<void> {
     if (!this.agentTurn || this.thinking || !this.net) return;
     this.thinking = true;
+    this.renderStatus();
     const token = ++this.abortToken;
     const mcts = new MCTS(this.game, this.net);
     const root = this.root && this.root.state.key() === this.state.key() ? this.root : new Node(this.state, 1);
@@ -193,7 +194,7 @@ export class App {
         break;
       case "net":
         this.lastActs = ev.acts;
-        this.setEvent(`network: ${ev.label} computed`);
+        this.setEvent(`network: ${ev.label} computed for leaf ${name(ev.node)} (${ev.node.state.player === 1 ? "X" : "O"} to move there)`);
         this.network.render(ev.acts, ev.layer); break;
       case "expand":
         this.setEvent(`expand ${name(ev.node)}: ${ev.node.children.size} children get priors; value ${ev.value >= 0 ? "+" : ""}${ev.value.toFixed(2)}`);

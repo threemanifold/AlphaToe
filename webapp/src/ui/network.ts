@@ -22,13 +22,13 @@ export class NetworkView {
     this.svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
     const [planes, rows, cols] = this.game.obsShape;
     const nLayers = this.net.trunk.length;
-    const colW = W / (nLayers + 2.2), pad = 10;
+    const colW = W / (nLayers + 2.4), pad = 10;
     // ---- input planes (column 0)
     const names = PLANE_NAMES[this.game.name] ?? [];
-    const planeSize = Math.min(colW * 0.8, (H - 30) / planes - 14);
+    const planeSize = Math.min(colW * 0.95, (H - 30) / planes - 14);
     const cellPx = planeSize / rows;
     for (let p = 0; p < planes; p++) {
-      const y0 = 24 + p * (planeSize + 14), x0 = pad + (colW * 0.8 - planeSize) / 2;
+      const y0 = 24 + p * (planeSize + 14), x0 = pad + (colW * 0.95 - planeSize) / 2;
       const g = svg("g", { class: "plane" + (activeLayer === -1 ? " active" : "") });
       g.append(svg("rect", { x: x0, y: y0, width: planeSize, height: planeSize, class: "plane-bg" }));
       if (acts) for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
@@ -38,12 +38,12 @@ export class NetworkView {
       g.append(svg("text", { x: x0 + planeSize / 2, y: y0 + planeSize + 10, class: "layer-label", "text-anchor": "middle" }, [names[p] ?? `plane ${p}`]));
       this.svg.append(g);
     }
-    this.svg.append(svg("text", { x: pad + colW * 0.4, y: 12, class: "layer-title", "text-anchor": "middle" }, [`input ${planes}×${rows}×${cols}`]));
+    this.svg.append(svg("text", { x: pad + colW * 0.475, y: 12, class: "layer-title", "text-anchor": "middle" }, [`input ${planes}×${rows}×${cols}`]));
     // ---- hidden layers (columns 1..n)
     for (let i = 0; i < nLayers; i++) {
       const units = this.net.trunk[i].out, gridCols = Math.ceil(Math.sqrt(units / 2)), gridRows = Math.ceil(units / gridCols);
       const stripW = colW * 0.8, u = Math.min(stripW / gridCols, (H - 50) / gridRows);
-      const x0 = pad + colW * (i + 1) + (colW * 0.8 - u * gridCols) / 2, y0 = 24;
+      const x0 = pad + colW * (i + 1.2) + (colW * 0.8 - u * gridCols) / 2, y0 = 24;
       const g = svg("g", { class: "layer" + (activeLayer === i ? " active" : "") });
       g.append(svg("rect", { x: x0 - 2, y: y0 - 2, width: u * gridCols + 4, height: u * gridRows + 4, class: "layer-bg" }));
       const h = acts?.hidden[i];
@@ -60,7 +60,7 @@ export class NetworkView {
       this.svg.append(g);
     }
     // ---- heads (last column)
-    const hx = pad + colW * (nLayers + 1), headW = colW * 1.1;
+    const hx = pad + colW * (nLayers + 1.2), headW = colW * 1.15;
     const g = svg("g", { class: "heads" + (activeLayer === nLayers ? " active" : "") });
     const boardPx = Math.min(headW * 0.85, H * 0.5), cp = boardPx / rows;
     g.append(svg("text", { x: hx + headW / 2, y: 12, class: "layer-title", "text-anchor": "middle" }, ["policy head → move probabilities"]));

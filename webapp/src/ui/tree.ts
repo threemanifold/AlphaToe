@@ -40,7 +40,7 @@ export class TreeView {
     };
     const tree = build(root, 0);
     const levels = Math.min(this.maxDepth, depthOf(tree)) + 1;
-    const dy = (H - 60) / Math.max(levels - 1, 1), x0 = 30, usable = W - 60;
+    const dy = Math.min(120, (H - 60) / Math.max(levels - 1, 1)), x0 = 30, usable = W - 60;   // shallow trees stay compact
     const place = (l: L, left: number): void => {
       l.x = x0 + (left + l.width / 2) / tree.width * usable;
       let acc = left; for (const c of l.children) { place(c, acc); acc += c.width; }

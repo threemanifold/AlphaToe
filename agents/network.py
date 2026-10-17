@@ -82,23 +82,76 @@ class _PolicyValueBase(nn.Module):
         c = self.config
         if c.get("arch", "mlp") == "conv":
             return f"conv {c['n_layers']}x{c['channels']}ch"
-        return f"MLP {c['n_layers']}x{c['hidden']}"
+        tags = []
+        if c.get("residual"):
+            tags.append("res")
+        if c.get("norm"):
+            tags.append({"layer": "ln", "rms": "rms"}.get(c["norm"], c["norm"]))
+        if c.get("head_layers", 1) > 1:
+            tags.append(f"h{c['head_layers']}")
+        return f"MLP {c['n_layers']}x{c['hidden']}" + (f"+{'+'.join(tags)}" if tags else "")
+
+
+def _norm(kind: str | None, dim: int) -> nn.Module:
+    if kind in (None, "none"):
+        return nn.Identity()
+    if kind in ("layer", "ln"):
+        return nn.LayerNorm(dim)
+    if kind in ("rms",):
+        return nn.RMSNorm(dim)
+    raise ValueError(f"unknown norm {kind!r}")
+
+
+class _ResBlock(nn.Module):
+    """Pre-norm residual MLP block: h + Linear(ReLU(Linear(norm(h))))... kept to one linear:
+    h + ReLU(Linear(norm(h)))."""
+
+    def __init__(self, dim: int, norm: str | None):
+        super().__init__()
+        self.norm = _norm(norm, dim)
+        self.lin = nn.Linear(dim, dim)
+
+    def forward(self, h):
+        return h + F.relu(self.lin(self.norm(h)))
+
+
+def _head(in_dim: int, out_dim: int, layers: int, hidden: int) -> nn.Module:
+    """1 layer = a single linear map (AlphaZero-style on an MLP trunk); more = hidden ReLU layers first."""
+    mods: list[nn.Module] = []
+    d = in_dim
+    for _ in range(layers - 1):
+        mods += [nn.Linear(d, hidden), nn.ReLU()]
+        d = hidden
+    mods.append(nn.Linear(d, out_dim))
+    return nn.Sequential(*mods)
 
 
 class PolicyValueNet(_PolicyValueBase):
-    """MLP trunk over the flattened observation."""
+    """MLP trunk over the flattened observation.
 
-    def __init__(self, obs_shape: tuple[int, ...], action_size: int, hidden: int = 128, n_layers: int = 2):
+    Options: ``norm`` ("layer" | "rms" | None) and ``residual`` turn the trunk into a stack of
+    pre-norm residual blocks after an input projection; ``head_layers`` > 1 gives each head
+    its own hidden layer(s) of width ``head_hidden`` (default: trunk width) instead of a single
+    linear map, decoupling the two heads from the shared representation."""
+
+    def __init__(self, obs_shape: tuple[int, ...], action_size: int, hidden: int = 128, n_layers: int = 2,
+                 norm: str | None = None, residual: bool = False, head_layers: int = 1, head_hidden: int | None = None):
         super().__init__()
-        self.config = dict(arch="mlp", obs_shape=tuple(obs_shape), action_size=action_size,
-                           hidden=hidden, n_layers=n_layers)
+        head_hidden = head_hidden or hidden
+        self.config = dict(arch="mlp", obs_shape=tuple(obs_shape), action_size=action_size, hidden=hidden,
+                           n_layers=n_layers, norm=norm, residual=residual, head_layers=head_layers, head_hidden=head_hidden)
         in_dim = int(np.prod(obs_shape))
-        layers: list[nn.Module] = []
-        for i in range(n_layers):
-            layers += [nn.Linear(in_dim if i == 0 else hidden, hidden), nn.ReLU()]
-        self.trunk = nn.Sequential(nn.Flatten(), *layers)
-        self.policy_head = nn.Linear(hidden, action_size)
-        self.value_head = nn.Linear(hidden, 1)
+        layers: list[nn.Module] = [nn.Flatten()]
+        if residual:
+            layers += [nn.Linear(in_dim, hidden), nn.ReLU()]
+            layers += [_ResBlock(hidden, norm) for _ in range(n_layers - 1)]
+            layers.append(_norm(norm, hidden))
+        else:
+            for i in range(n_layers):
+                layers += [nn.Linear(in_dim if i == 0 else hidden, hidden), _norm(norm, hidden), nn.ReLU()]
+        self.trunk = nn.Sequential(*layers)
+        self.policy_head = _head(hidden, action_size, head_layers, head_hidden)
+        self.value_head = _head(hidden, 1, head_layers, head_hidden)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         h = self.trunk(x)
@@ -136,11 +189,13 @@ class ConvPolicyValueNet(_PolicyValueBase):
 ARCHS: dict[str, type[_PolicyValueBase]] = {"mlp": PolicyValueNet, "conv": ConvPolicyValueNet}
 
 
-def make_net(game: Game, arch: str = "mlp", hidden: int = 128, n_layers: int = 2, channels: int = 64) -> _PolicyValueBase:
-    """Build a fresh network for ``game``. MLP: ``hidden`` x ``n_layers``; conv: ``channels`` x ``n_layers``."""
+def make_net(game: Game, arch: str = "mlp", hidden: int = 128, n_layers: int = 2, channels: int = 64,
+             **mlp_options) -> _PolicyValueBase:
+    """Build a fresh network for ``game``. MLP: ``hidden`` x ``n_layers`` (+ ``norm``, ``residual``,
+    ``head_layers``); conv: ``channels`` x ``n_layers``."""
     obs_shape = game.encode(game.initial_state()).shape
     if arch == "mlp":
-        return PolicyValueNet(obs_shape, game.action_size, hidden=hidden, n_layers=n_layers)
+        return PolicyValueNet(obs_shape, game.action_size, hidden=hidden, n_layers=n_layers, **mlp_options)
     if arch == "conv":
         return ConvPolicyValueNet(obs_shape, game.action_size, channels=channels, n_layers=n_layers)
     raise ValueError(f"unknown arch {arch!r}; choose from {sorted(ARCHS)}")

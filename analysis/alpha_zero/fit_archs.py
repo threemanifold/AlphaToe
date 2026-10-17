@@ -15,7 +15,10 @@ trained with early stopping on the held-out total loss, and is reported at its b
   parameters, forward time per position (batch 1, 1 thread; what self-play pays per leaf)
 
 Presets: current = mlp:512x3, wider = mlp:1024x3, deeper = mlp:512x6, conv64 = conv:64x4,
-conv128 = conv:128x4.  Custom: ``mlp:<hidden>x<layers>`` or ``conv:<channels>x<layers>``.
+conv128 = conv:128x4, resln = mlp:512x3+res+ln (pre-norm residual trunk), resln_h2 = the same
+with 2-layer heads.  Custom: ``mlp:<hidden>x<layers>[+res][+ln|+rms][+h<k>]`` or
+``conv:<channels>x<layers>``.  Early stopping waits until *neither* head has improved on the
+held-out set for ``--patience`` epochs; each head is reported at its own best epoch.
 Outputs ``plots/fit_<dataset>.png`` and ``.json`` next to the other analysis plots.
 """
 from __future__ import annotations
@@ -36,14 +39,27 @@ from games import make_game
 OUT_ROOT = Path(os.environ["AZ_OUT_DIR"]) if os.environ.get("AZ_OUT_DIR") else Path(__file__).parent
 DATASETS = OUT_ROOT / "datasets"
 PLOTS = OUT_ROOT / "plots"
-PRESETS = {"current": "mlp:512x3", "wider": "mlp:1024x3", "deeper": "mlp:512x6", "conv64": "conv:64x4", "conv128": "conv:128x4"}
+PRESETS = {"current": "mlp:512x3", "wider": "mlp:1024x3", "deeper": "mlp:512x6", "conv64": "conv:64x4",
+           "conv128": "conv:128x4", "resln": "mlp:512x3+res+ln", "resln_h2": "mlp:512x3+res+ln+h2",
+           "heads2": "mlp:512x3+h2"}
 
 
 def parse_arch(spec: str) -> dict:
     spec = PRESETS.get(spec, spec)
-    kind, dims = spec.split(":")
+    kind, rest = spec.split(":")
+    dims, *opts = rest.split("+")
     width, depth = (int(x) for x in dims.split("x"))
-    return dict(arch=kind, n_layers=depth, **({"hidden": width} if kind == "mlp" else {"channels": width}))
+    kw = dict(arch=kind, n_layers=depth, **({"hidden": width} if kind == "mlp" else {"channels": width}))
+    for o in opts:
+        if o == "res":
+            kw["residual"] = True
+        elif o in ("ln", "rms"):
+            kw["norm"] = "layer" if o == "ln" else "rms"
+        elif o.startswith("h") and o[1:].isdigit():
+            kw["head_layers"] = int(o[1:])
+        else:
+            raise SystemExit(f"unknown arch option {o!r} in {spec}")
+    return kw
 
 
 def load_dataset(name: str):
@@ -101,6 +117,7 @@ def fit(net, train, test, epochs, patience, batch, lr, wd, value_weight, seed, l
     obs, pol, mask, z = train
     n = len(obs)
     best, best_state, bad, curve = None, None, 0, []
+    best_v = best_p = float("inf")
     for ep in range(1, epochs + 1):
         net.train(); perm = rng.permutation(n); tp = tv = 0.0; t0 = time.perf_counter()
         for i in range(0, n, batch):
@@ -120,11 +137,12 @@ def fit(net, train, test, epochs, patience, batch, lr, wd, value_weight, seed, l
         log(f"    ep {ep:2d}  train p {row['train_policy']:.3f} v {row['train_value']:.3f} | held-out p {te['policy']:.3f} "
             f"v {te['value']:.3f} total {te['total']:.3f}  ({row['seconds']:.0f}s)")
         if best is None or te["total"] < best["test_total"] - 1e-4:
-            best, best_state, bad = row, copy.deepcopy(net.state_dict()), 0
-        else:
-            bad += 1
-            if bad >= patience:
-                break
+            best, best_state = row, copy.deepcopy(net.state_dict())
+        improved = te["value"] < best_v - 1e-4 or te["policy"] < best_p - 1e-4
+        best_v, best_p = min(best_v, te["value"]), min(best_p, te["policy"])
+        bad = 0 if improved else bad + 1
+        if bad >= patience:
+            break
     net.load_state_dict(best_state)
     return best, curve
 
@@ -186,15 +204,18 @@ def main(argv=None):
         print(f"\n{spec} = {net.describe()}, {net.n_params():,} params, {fwd * 1e6:.0f} us/position")
         best, curve = fit(net, train, test, args.epochs, args.patience, args.batch, args.lr, args.wd,
                           args.value_weight, args.seed, print)
+        bv = min(curve, key=lambda c: c["test_value"]); bp = min(curve, key=lambda c: c["test_policy"])
         results.append({"spec": spec, "arch": net.describe(), "params": net.n_params(), "us_per_position": fwd * 1e6,
-                        "best": best, "kl": best["test_policy"] - H, "curve": curve})
+                        "best": best, "kl": best["test_policy"] - H, "curve": curve,
+                        "best_value": {"epoch": bv["epoch"], "value": bv["test_value"]},
+                        "best_policy": {"epoch": bp["epoch"], "policy": bp["test_policy"], "kl": bp["test_policy"] - H}})
 
-    print(f"\n{'arch':16s} {'params':>10s} {'us/pos':>7s} {'ep':>3s} | held-out: {'value':>6s} {'policy':>7s} {'KL':>6s} | train: {'value':>6s} {'policy':>7s}")
-    print(f"{'floor / H':16s} {'':>10s} {'':>7s} {'':>3s} |           {floor:6.3f} {H:7.3f} {0:6.3f} |")
+    print(f"\n{'arch':22s} {'params':>10s} {'us/pos':>7s} | best value head: {'ep':>3s} {'MSE':>6s} | best policy head: {'ep':>3s} {'CE':>6s} {'KL':>6s}")
+    print(f"{'floor / H':22s} {'':>10s} {'':>7s} |                  {'':>3s} {floor:6.3f} |                   {'':>3s} {H:6.3f} {0:6.3f}")
     for r in results:
-        b = r["best"]
-        print(f"{r['arch']:16s} {r['params']:>10,d} {r['us_per_position']:>7.0f} {b['epoch']:>3d} |           {b['test_value']:6.3f} "
-              f"{b['test_policy']:7.3f} {r['kl']:6.3f} |        {b['train_value']:6.3f} {b['train_policy']:7.3f}")
+        bv, bp = r["best_value"], r["best_policy"]
+        print(f"{r['arch']:22s} {r['params']:>10,d} {r['us_per_position']:>7.0f} |                  {bv['epoch']:>3d} {bv['value']:6.3f} "
+              f"|                   {bp['epoch']:>3d} {bp['policy']:6.3f} {bp['kl']:6.3f}")
 
     PLOTS.mkdir(parents=True, exist_ok=True)
     stem = args.name or f"fit_{path.stem}"

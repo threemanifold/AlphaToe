@@ -161,3 +161,15 @@ def test_conv_net_shapes_roundtrip_and_agent(tmp_path):
     assert action in g.legal_actions(s)
     with pytest.raises(ValueError):
         make_net(make_game("connect2"), arch="conv")       # 1-D board has no (planes, rows, cols)
+
+
+def test_mlp_options_residual_norm_heads(tmp_path):
+    g = make_game("ultimate")
+    for kw in (dict(norm="layer", residual=True), dict(norm="rms", residual=True, head_layers=2), dict(head_layers=2)):
+        net = make_net(g, arch="mlp", hidden=64, n_layers=3, **kw)
+        pri, v = NetworkEvaluator(net).evaluate(g, g.initial_state())
+        assert pri.shape == (81,) and np.isclose(pri.sum(), 1) and -1 <= v <= 1
+        net.save(tmp_path / "m.pt")
+        net2 = PolicyValueNet.load(tmp_path / "m.pt")
+        assert net2.describe() == net.describe() and net2.config == net.config
+    assert "h2" in net.describe()

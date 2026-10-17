@@ -1,0 +1,225 @@
+"""
+Offline architecture comparison on a fixed self-play dataset (from ``gen_dataset``).
+
+    uv run python -m analysis.alpha_zero.fit_archs --dataset uttt8_it90_1000g
+    uv run python -m analysis.alpha_zero.fit_archs --dataset uttt8_it90_1000g --archs current wider conv64 --epochs 40
+    uv run python -m analysis.alpha_zero.fit_archs --dataset uttt8_it90_1000g --archs mlp:256x2 conv:32x6
+
+Games are split into train / held-out *by game* (positions of one game share an outcome and
+symmetric copies share everything). The training side is symmetry-augmented, the held-out
+side is not. Every candidate gets the same optimizer (AdamW), batch size and schedule, is
+trained with early stopping on the held-out total loss, and is reported at its best epoch:
+
+  held-out value MSE  vs. the constant-per-phase predictor (Var(z) per 10-ply bucket)
+  held-out policy CE  vs. the entropy of the held-out search targets  (KL = CE - H)
+  parameters, forward time per position (batch 1, 1 thread; what self-play pays per leaf)
+
+Presets: current = mlp:512x3, wider = mlp:1024x3, deeper = mlp:512x6, conv64 = conv:64x4,
+conv128 = conv:128x4.  Custom: ``mlp:<hidden>x<layers>`` or ``conv:<channels>x<layers>``.
+Outputs ``plots/fit_<dataset>.png`` and ``.json`` next to the other analysis plots.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from agents.network import make_net, masked_log_softmax
+from games import make_game
+
+OUT_ROOT = Path(os.environ["AZ_OUT_DIR"]) if os.environ.get("AZ_OUT_DIR") else Path(__file__).parent
+DATASETS = OUT_ROOT / "datasets"
+PLOTS = OUT_ROOT / "plots"
+PRESETS = {"current": "mlp:512x3", "wider": "mlp:1024x3", "deeper": "mlp:512x6", "conv64": "conv:64x4", "conv128": "conv:128x4"}
+
+
+def parse_arch(spec: str) -> dict:
+    spec = PRESETS.get(spec, spec)
+    kind, dims = spec.split(":")
+    width, depth = (int(x) for x in dims.split("x"))
+    return dict(arch=kind, n_layers=depth, **({"hidden": width} if kind == "mlp" else {"channels": width}))
+
+
+def load_dataset(name: str):
+    path = Path(name) if Path(name).exists() else DATASETS / f"{name}.npz"
+    d = np.load(path)
+    return {k: d[k] for k in d.files if k != "meta"}, json.loads(str(d["meta"])), path
+
+
+def split_by_game(d, test_frac: float, seed: int):
+    games = np.unique(d["game"])
+    rng = np.random.default_rng(seed)
+    test_games = set(rng.choice(games, size=int(round(len(games) * test_frac)), replace=False).tolist())
+    test = np.array([g in test_games for g in d["game"]])
+    return ~test, test
+
+
+def augment(game, obs, pol, mask):
+    """8-fold (Ultimate / TTT) symmetry expansion, as the replay buffer does it."""
+    O, P, M = [], [], []
+    for o, p, m in zip(obs, pol, mask):
+        for (o2, p2), (_, m2) in zip(game.symmetries(o.astype(np.float32), p.astype(np.float32)),
+                                      game.symmetries(o.astype(np.float32), m.astype(np.float32))):
+            O.append(o2.astype(np.uint8)); P.append(p2.astype(np.float16)); M.append(m2 > 0.5)
+    return np.stack(O), np.stack(P), np.stack(M)
+
+
+def entropy(pol):
+    p = pol.astype(np.float64)
+    return float(-(p * np.log(np.where(p > 0, p, 1.0))).sum(-1).mean())
+
+
+def phase_floor(z, ply):
+    """MSE of predicting the mean outcome per 10-ply bucket (a position-blind baseline)."""
+    z = z.astype(np.float64); b = np.minimum(ply // 10, 5)
+    sq = np.concatenate([(z[b == k] - z[b == k].mean()) ** 2 for k in np.unique(b)])
+    return float(sq.mean())
+
+
+@torch.no_grad()
+def evaluate(net, obs, pol, mask, z, value_weight=1.0, batch=4096):
+    net.eval(); tot_p = tot_v = 0.0
+    for i in range(0, len(obs), batch):
+        X = torch.as_tensor(obs[i:i + batch], dtype=torch.float32); M = torch.as_tensor(mask[i:i + batch])
+        logits, v = net(X)
+        logp = masked_log_softmax(logits, M)
+        tot_p += float(-(torch.as_tensor(pol[i:i + batch], dtype=torch.float32) * logp.masked_fill(~M, 0)).sum(-1).sum())
+        tot_v += float(((v - torch.as_tensor(z[i:i + batch], dtype=torch.float32)) ** 2).sum())
+    n = len(obs)
+    return {"policy": tot_p / n, "value": tot_v / n, "total": tot_p / n + value_weight * tot_v / n}
+
+
+def fit(net, train, test, epochs, patience, batch, lr, wd, value_weight, seed, log):
+    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=wd)
+    rng = np.random.default_rng(seed)
+    obs, pol, mask, z = train
+    n = len(obs)
+    best, best_state, bad, curve = None, None, 0, []
+    for ep in range(1, epochs + 1):
+        net.train(); perm = rng.permutation(n); tp = tv = 0.0; t0 = time.perf_counter()
+        for i in range(0, n, batch):
+            idx = perm[i:i + batch]
+            X = torch.as_tensor(obs[idx], dtype=torch.float32); M = torch.as_tensor(mask[idx])
+            logits, v = net(X)
+            logp = masked_log_softmax(logits, M)
+            lp = -(torch.as_tensor(pol[idx], dtype=torch.float32) * logp.masked_fill(~M, 0)).sum(-1).mean()
+            lv = ((v - torch.as_tensor(z[idx], dtype=torch.float32)) ** 2).mean()
+            loss = lp + value_weight * lv
+            opt.zero_grad(); loss.backward(); opt.step()
+            tp += lp.item() * len(idx); tv += lv.item() * len(idx)
+        te = evaluate(net, *test, value_weight=value_weight)
+        row = {"epoch": ep, "train_policy": tp / n, "train_value": tv / n, **{f"test_{k}": v for k, v in te.items()},
+               "seconds": time.perf_counter() - t0}
+        curve.append(row)
+        log(f"    ep {ep:2d}  train p {row['train_policy']:.3f} v {row['train_value']:.3f} | held-out p {te['policy']:.3f} "
+            f"v {te['value']:.3f} total {te['total']:.3f}  ({row['seconds']:.0f}s)")
+        if best is None or te["total"] < best["test_total"] - 1e-4:
+            best, best_state, bad = row, copy.deepcopy(net.state_dict()), 0
+        else:
+            bad += 1
+            if bad >= patience:
+                break
+    net.load_state_dict(best_state)
+    return best, curve
+
+
+def forward_time(net, obs_shape, reps=200):
+    torch.set_num_threads(1); net.eval()
+    x = torch.zeros((1, *obs_shape))
+    with torch.no_grad():
+        for _ in range(20): net(x)
+        t = time.perf_counter()
+        for _ in range(reps): net(x)
+    return (time.perf_counter() - t) / reps
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dataset", required=True, help="datasets/<name>.npz or a path")
+    ap.add_argument("--game", default="ultimate")
+    ap.add_argument("--archs", nargs="+", default=["current", "wider", "deeper", "conv64", "conv128"])
+    ap.add_argument("--epochs", type=int, default=30)
+    ap.add_argument("--patience", type=int, default=4)
+    ap.add_argument("--batch", type=int, default=512)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--wd", type=float, default=1e-4)
+    ap.add_argument("--value-weight", type=float, default=1.0)
+    ap.add_argument("--test-frac", type=float, default=0.2)
+    ap.add_argument("--no-augment", action="store_true")
+    ap.add_argument("--threads", type=int, default=8, help="torch threads for training")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--name", default=None)
+    ap.add_argument("--show", action="store_true")
+    args = ap.parse_args(argv)
+
+    torch.manual_seed(args.seed)
+    game = make_game(args.game)
+    d, meta, path = load_dataset(args.dataset)
+    tr, te = split_by_game(d, args.test_frac, args.seed)
+    print(f"dataset {path.name}: {len(d['z'])} positions from {len(np.unique(d['game']))} games "
+          f"(checkpoint {Path(meta['checkpoint_resolved']).parent.name}/{Path(meta['checkpoint_resolved']).name}, {meta['sims']} sims)")
+    t0 = time.perf_counter()
+    if args.no_augment:
+        train = (d["obs"][tr], d["policy"][tr], d["mask"][tr], d["z"][tr].astype(np.float32))
+    else:
+        O, P, M = augment(game, d["obs"][tr], d["policy"][tr], d["mask"][tr])
+        train = (O, P, M, np.repeat(d["z"][tr].astype(np.float32), len(O) // tr.sum()))
+    test = (d["obs"][te], d["policy"][te], d["mask"][te], d["z"][te].astype(np.float32))
+    H = entropy(test[1]); floor = phase_floor(d["z"][te], d["ply"][te]); varz = float(np.var(test[3]))
+    print(f"train {len(train[0])} positions ({'augmented' if not args.no_augment else 'raw'}), held-out {len(test[0])} "
+          f"(prepared in {time.perf_counter() - t0:.0f}s)")
+    print(f"held-out references: target entropy H {H:.3f} | Var(z) {varz:.3f} | per-phase constant predictor MSE {floor:.3f}")
+
+    results = []
+    for spec in args.archs:
+        kw = parse_arch(spec)
+        torch.manual_seed(args.seed)
+        net = make_net(game, **kw)
+        fwd = forward_time(net, test[0].shape[1:])
+        torch.set_num_threads(args.threads)
+        print(f"\n{spec} = {net.describe()}, {net.n_params():,} params, {fwd * 1e6:.0f} us/position")
+        best, curve = fit(net, train, test, args.epochs, args.patience, args.batch, args.lr, args.wd,
+                          args.value_weight, args.seed, print)
+        results.append({"spec": spec, "arch": net.describe(), "params": net.n_params(), "us_per_position": fwd * 1e6,
+                        "best": best, "kl": best["test_policy"] - H, "curve": curve})
+
+    print(f"\n{'arch':16s} {'params':>10s} {'us/pos':>7s} {'ep':>3s} | held-out: {'value':>6s} {'policy':>7s} {'KL':>6s} | train: {'value':>6s} {'policy':>7s}")
+    print(f"{'floor / H':16s} {'':>10s} {'':>7s} {'':>3s} |           {floor:6.3f} {H:7.3f} {0:6.3f} |")
+    for r in results:
+        b = r["best"]
+        print(f"{r['arch']:16s} {r['params']:>10,d} {r['us_per_position']:>7.0f} {b['epoch']:>3d} |           {b['test_value']:6.3f} "
+              f"{b['test_policy']:7.3f} {r['kl']:6.3f} |        {b['train_value']:6.3f} {b['train_policy']:7.3f}")
+
+    PLOTS.mkdir(parents=True, exist_ok=True)
+    stem = args.name or f"fit_{path.stem}"
+    (PLOTS / f"{stem}.json").write_text(json.dumps({"dataset": str(path), "meta": meta, "args": vars(args),
+                                                    "H": H, "floor": floor, "var_z": varz, "results": results}, indent=1))
+    import matplotlib
+    if not args.show:
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 4.8))
+    for r in results:
+        ep = [c["epoch"] for c in r["curve"]]
+        a1.plot(ep, [c["test_value"] for c in r["curve"]], marker=".", label=f"{r['arch']} ({r['params'] / 1e6:.2f}M)")
+        a2.plot(ep, [c["test_policy"] for c in r["curve"]], marker=".", label=r["arch"])
+    a1.axhline(floor, color="#999", ls="--", lw=1, label="constant per phase (floor-ish)")
+    a2.axhline(H, color="#999", ls="--", lw=1, label="target entropy H (floor)")
+    a1.set_title("held-out value MSE"); a2.set_title("held-out policy cross-entropy")
+    for ax in (a1, a2):
+        ax.set_xlabel("epoch"); ax.grid(alpha=0.3); ax.legend(fontsize=8)
+    fig.suptitle(f"architectures fitted on {path.stem}: {len(train[0])} train / {len(test[0])} held-out positions", fontsize=10)
+    fig.tight_layout(); fig.savefig(PLOTS / f"{stem}.png", dpi=140)
+    print("saved", PLOTS / f"{stem}.png", "and .json")
+    if args.show:
+        plt.show()
+
+
+if __name__ == "__main__":
+    main()

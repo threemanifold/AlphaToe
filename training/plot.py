@@ -137,8 +137,10 @@ def plot_run(run_dir: str | Path, show: bool = False) -> Path:
     cfg = json.loads((run_dir / "config.json").read_text())
     for m in metrics:  # older runs did not record the game length; it is n_samples / games
         m.setdefault("game_length", m["n_samples"] / cfg["games_per_iter"])
+    arch = (f"conv {cfg['n_layers']}x{cfg['channels']}ch" if cfg.get("arch", "mlp") == "conv"
+            else f"MLP {cfg['n_layers']}x{cfg['hidden']}")
     title = (f"AlphaZero on {cfg['game']}: {cfg['games_per_iter']} games x {cfg['n_simulations']} sims / iteration, "
-             f"MLP {cfg['n_layers']}x{cfg['hidden']}  ({run_dir.name})")
+             f"{arch}  ({run_dir.name})")
     curves = LearningCurves(title, live=False)
     curves.update(metrics)
     out = run_dir / "curves.png"

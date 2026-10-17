@@ -1,8 +1,13 @@
 """
-Policy-value network for AlphaZero-style agents.
+Policy-value networks for AlphaZero-style agents.
 
-One shared trunk (a small MLP over the flattened canonical observation) and two
-heads:
+One shared trunk and two heads. Two trunks are available, selected by ``arch``:
+
+* ``"mlp"`` (:class:`PolicyValueNet`): an MLP over the flattened observation.
+* ``"conv"`` (:class:`ConvPolicyValueNet`): 3x3 convolutions over the (planes, rows, cols)
+  observation with AlphaZero-style 1x1 heads. Needs a 2-D board (Tic-Tac-Toe, Ultimate).
+
+Both share the heads' semantics:
 
 * **policy**: logits over the dense action space. Illegal moves are masked to
   -inf before the softmax, both when predicting and in the training loss.
@@ -31,22 +36,10 @@ def masked_log_softmax(logits: torch.Tensor, mask: torch.Tensor) -> torch.Tensor
     return F.log_softmax(logits.masked_fill(~mask, float("-inf")), dim=-1)
 
 
-class PolicyValueNet(nn.Module):
-    def __init__(self, obs_shape: tuple[int, ...], action_size: int, hidden: int = 128, n_layers: int = 2):
-        super().__init__()
-        self.config: dict[str, Any] = dict(obs_shape=tuple(obs_shape), action_size=action_size,
-                                           hidden=hidden, n_layers=n_layers)
-        in_dim = int(np.prod(obs_shape))
-        layers: list[nn.Module] = []
-        for i in range(n_layers):
-            layers += [nn.Linear(in_dim if i == 0 else hidden, hidden), nn.ReLU()]
-        self.trunk = nn.Sequential(nn.Flatten(), *layers)
-        self.policy_head = nn.Linear(hidden, action_size)
-        self.value_head = nn.Linear(hidden, 1)
+class _PolicyValueBase(nn.Module):
+    """Shared inference / persistence; subclasses define ``forward`` and ``self.config``."""
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        h = self.trunk(x)
-        return self.policy_head(h), torch.tanh(self.value_head(h)).squeeze(-1)
+    config: dict[str, Any]
 
     # ---- numpy-facing inference -----------------------------------------
     @torch.no_grad()
@@ -71,9 +64,12 @@ class PolicyValueNet(nn.Module):
         torch.save({"config": self.config, "state_dict": self.state_dict(), "meta": meta}, path)
 
     @classmethod
-    def load(cls, path: str | Path) -> "PolicyValueNet":
+    def load(cls, path: str | Path) -> "_PolicyValueBase":
+        """Loads any saved architecture (dispatches on ``config["arch"]``; old files are MLPs)."""
         ckpt = torch.load(Path(path), map_location="cpu", weights_only=False)
-        net = cls(**ckpt["config"])
+        config = dict(ckpt["config"])
+        arch = config.pop("arch", "mlp")
+        net = ARCHS[arch](**config)
         net.load_state_dict(ckpt["state_dict"])
         net.meta = ckpt.get("meta", {})
         net.eval()
@@ -82,7 +78,69 @@ class PolicyValueNet(nn.Module):
     def n_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
+    def describe(self) -> str:
+        c = self.config
+        if c.get("arch", "mlp") == "conv":
+            return f"conv {c['n_layers']}x{c['channels']}ch"
+        return f"MLP {c['n_layers']}x{c['hidden']}"
 
-def make_net(game: Game, hidden: int = 128, n_layers: int = 2) -> PolicyValueNet:
+
+class PolicyValueNet(_PolicyValueBase):
+    """MLP trunk over the flattened observation."""
+
+    def __init__(self, obs_shape: tuple[int, ...], action_size: int, hidden: int = 128, n_layers: int = 2):
+        super().__init__()
+        self.config = dict(arch="mlp", obs_shape=tuple(obs_shape), action_size=action_size,
+                           hidden=hidden, n_layers=n_layers)
+        in_dim = int(np.prod(obs_shape))
+        layers: list[nn.Module] = []
+        for i in range(n_layers):
+            layers += [nn.Linear(in_dim if i == 0 else hidden, hidden), nn.ReLU()]
+        self.trunk = nn.Sequential(nn.Flatten(), *layers)
+        self.policy_head = nn.Linear(hidden, action_size)
+        self.value_head = nn.Linear(hidden, 1)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        h = self.trunk(x)
+        return self.policy_head(h), torch.tanh(self.value_head(h)).squeeze(-1)
+
+
+class ConvPolicyValueNet(_PolicyValueBase):
+    """Convolutional trunk: ``n_layers`` 3x3 convs with ``channels`` filters (padding 1, ReLU),
+    then AlphaZero-style heads: policy = 1x1 conv to 2 planes -> flatten -> linear to actions;
+    value = 1x1 conv to 1 plane -> flatten -> linear(hidden) -> linear(1) -> tanh.
+    The final dense layers let the net learn the cell -> action index mapping."""
+
+    def __init__(self, obs_shape: tuple[int, ...], action_size: int, channels: int = 64, n_layers: int = 4,
+                 value_hidden: int = 64):
+        super().__init__()
+        if len(obs_shape) != 3:
+            raise ValueError(f"conv trunk needs a (planes, rows, cols) observation, got {obs_shape}")
+        self.config = dict(arch="conv", obs_shape=tuple(obs_shape), action_size=action_size,
+                           channels=channels, n_layers=n_layers, value_hidden=value_hidden)
+        planes, rows, cols = obs_shape
+        layers: list[nn.Module] = []
+        for i in range(n_layers):
+            layers += [nn.Conv2d(planes if i == 0 else channels, channels, 3, padding=1), nn.ReLU()]
+        self.trunk = nn.Sequential(*layers)
+        self.policy_head = nn.Sequential(nn.Conv2d(channels, 2, 1), nn.ReLU(), nn.Flatten(),
+                                         nn.Linear(2 * rows * cols, action_size))
+        self.value_head = nn.Sequential(nn.Conv2d(channels, 1, 1), nn.ReLU(), nn.Flatten(),
+                                        nn.Linear(rows * cols, value_hidden), nn.ReLU(), nn.Linear(value_hidden, 1))
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        h = self.trunk(x)
+        return self.policy_head(h), torch.tanh(self.value_head(h)).squeeze(-1)
+
+
+ARCHS: dict[str, type[_PolicyValueBase]] = {"mlp": PolicyValueNet, "conv": ConvPolicyValueNet}
+
+
+def make_net(game: Game, arch: str = "mlp", hidden: int = 128, n_layers: int = 2, channels: int = 64) -> _PolicyValueBase:
+    """Build a fresh network for ``game``. MLP: ``hidden`` x ``n_layers``; conv: ``channels`` x ``n_layers``."""
     obs_shape = game.encode(game.initial_state()).shape
-    return PolicyValueNet(obs_shape, game.action_size, hidden=hidden, n_layers=n_layers)
+    if arch == "mlp":
+        return PolicyValueNet(obs_shape, game.action_size, hidden=hidden, n_layers=n_layers)
+    if arch == "conv":
+        return ConvPolicyValueNet(obs_shape, game.action_size, channels=channels, n_layers=n_layers)
+    raise ValueError(f"unknown arch {arch!r}; choose from {sorted(ARCHS)}")

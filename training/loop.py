@@ -68,8 +68,10 @@ class TrainConfig:
     lr: float = 1e-3
     weight_decay: float = 1e-4
     value_weight: float = 1.0                  # weight of the value MSE in the loss (policy CE has weight 1)
-    hidden: int = 128
-    n_layers: int = 2
+    arch: str = "mlp"                          # "mlp" or "conv" (see agents/network.py)
+    hidden: int = 128                          # mlp width
+    n_layers: int = 2                          # mlp or conv depth
+    channels: int = 64                         # conv width
     eval_games: int = 0                        # arena games per evaluation (0 = skip)
     eval_every: int = 1                        # run the arena every n iterations (always on the last one)
     eval_sims: int | None = None               # sims for the arena agent (None -> n_simulations)
@@ -111,7 +113,7 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
     game = make_game(cfg.game)
-    net = make_net(game, hidden=cfg.hidden, n_layers=cfg.n_layers)
+    net = make_net(game, arch=cfg.arch, hidden=cfg.hidden, n_layers=cfg.n_layers, channels=cfg.channels)
     buffer = ReplayBuffer(game, window=cfg.window, augment=cfg.augment)
     trainer = Trainer(net, lr=cfg.lr, weight_decay=cfg.weight_decay, batch_size=cfg.batch_size,
                       value_weight=cfg.value_weight, seed=cfg.seed)
@@ -130,7 +132,7 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
     pool = make_pool(n_workers) if n_workers > 1 else None
     weights_path = str(out_dir / "latest.pt")
     if verbose:
-        print(f"{cfg.game}: net {net.n_params()} params, {len(solution) if solution else '?'} states, "
+        print(f"{cfg.game}: {net.describe()}, {net.n_params()} params, {len(solution) if solution else '?'} states, "
               f"{cfg.iterations} iterations x {cfg.games_per_iter} games x {cfg.n_simulations} sims, "
               f"{n_workers} worker(s) -> {out_dir}")
     t_start = time.perf_counter()

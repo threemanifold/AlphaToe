@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import torch
 
-from agents import AlphaZeroAgent, MinimaxAgent, NetAgent, NetworkEvaluator, PolicyValueNet, make_net, play_game
+from agents import AlphaZeroAgent, ConvPolicyValueNet, MinimaxAgent, NetAgent, NetworkEvaluator, PolicyValueNet, make_net, play_game
 from games import make_game
 from training import ReplayBuffer, Sample, TrainConfig, exact_eval, play_selfplay_game, solve, train
 from training.trainer import Trainer
@@ -142,3 +142,22 @@ def test_passes_budget_keeps_repetition_constant(tmp_path):
     assert steps == sorted(steps) and steps[-1] > steps[0]             # more data -> more steps
     for m in metrics:
         assert abs(m["passes_per_position"] - 0.5) < 0.5 / m["steps"] + 1e-6   # within one minibatch of the target
+
+
+def test_conv_net_shapes_roundtrip_and_agent(tmp_path):
+    g = make_game("ultimate")
+    net = make_net(g, arch="conv", channels=16, n_layers=2)
+    assert isinstance(net, ConvPolicyValueNet) and "conv" in net.describe()
+    s = g.initial_state()
+    pri, v = NetworkEvaluator(net).evaluate(g, s)
+    assert pri.shape == (81,) and np.isclose(pri.sum(), 1) and -1 <= v <= 1
+    net.save(tmp_path / "c.pt", iteration=1)
+    net2 = PolicyValueNet.load(tmp_path / "c.pt")          # dispatches on the saved arch
+    assert isinstance(net2, ConvPolicyValueNet)
+    x = torch.as_tensor(g.encode(s)[None])
+    for a, b in zip(net(x), net2(x)):
+        assert torch.allclose(a, b)
+    action, info = AlphaZeroAgent(net2, 20, seed=0).act(g, s)
+    assert action in g.legal_actions(s)
+    with pytest.raises(ValueError):
+        make_net(make_game("connect2"), arch="conv")       # 1-D board has no (planes, rows, cols)

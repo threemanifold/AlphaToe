@@ -109,12 +109,12 @@ class HumanAgent:
 
 from .evaluators import Evaluator, NetworkEvaluator, RolloutEvaluator, UniformEvaluator  # noqa: E402
 from .mcts import MCTS, MCTSAgent, Node  # noqa: E402
-from .network import PolicyValueNet, make_net  # noqa: E402
+from .network import ARCHS, ConvPolicyValueNet, PolicyValueNet, _PolicyValueBase, make_net  # noqa: E402
 
 
 def _load_net(net):
-    """Accept a PolicyValueNet or a checkpoint path."""
-    return net if isinstance(net, PolicyValueNet) else PolicyValueNet.load(net)
+    """Accept a network object (any architecture) or a checkpoint path."""
+    return net if isinstance(net, _PolicyValueBase) else PolicyValueNet.load(net)
 
 
 class NetAgent:

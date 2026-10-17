@@ -4,6 +4,8 @@ Offline architecture comparison on a fixed self-play dataset (from ``gen_dataset
     uv run python -m analysis.alpha_zero.fit_archs --dataset uttt8_it90_1000g
     uv run python -m analysis.alpha_zero.fit_archs --dataset uttt8_it90_1000g --archs current wider conv64 --epochs 40
     uv run python -m analysis.alpha_zero.fit_archs --dataset uttt8_it90_1000g --archs mlp:256x2 conv:32x6
+    uv run python -m analysis.alpha_zero.fit_archs --dataset uttt8_it90_1000g --archs current \
+        --lrs 1e-3 3e-4 1e-4 --schedules constant cosine --epochs 20 --name lr_sweep     # learning-rate sweep
 
 Games are split into train / held-out *by game* (positions of one game share an outcome and
 symmetric copies share everything). The training side is symmetry-augmented, the held-out
@@ -19,6 +21,10 @@ conv128 = conv:128x4, resln = mlp:512x3+res+ln (pre-norm residual trunk), resln_
 with 2-layer heads.  Custom: ``mlp:<hidden>x<layers>[+res][+ln|+rms][+h<k>]`` or
 ``conv:<channels>x<layers>``.  Early stopping waits until *neither* head has improved on the
 held-out set for ``--patience`` epochs; each head is reported at its own best epoch.
+Candidates are the product of ``--archs`` x ``--lrs`` x ``--schedules``; schedules: ``constant``,
+``cosine`` (linear warm-up over ``--warmup`` of the steps, then cosine to 0 over the full
+``--epochs``; no early stopping, since the schedule assumes the horizon) and ``step`` (x0.1 at
+50% and 75% of the epochs).
 Outputs ``plots/fit_<dataset>.png`` and ``.json`` next to the other analysis plots.
 """
 from __future__ import annotations
@@ -26,6 +32,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -111,11 +118,33 @@ def evaluate(net, obs, pol, mask, z, value_weight=1.0, batch=4096):
     return {"policy": tot_p / n, "value": tot_v / n, "total": tot_p / n + value_weight * tot_v / n}
 
 
-def fit(net, train, test, epochs, patience, batch, lr, wd, value_weight, seed, log):
+def make_scheduler(opt, schedule, steps_per_epoch, epochs, warmup_frac):
+    total = steps_per_epoch * epochs
+    warm = int(round(warmup_frac * total))
+    if schedule == "constant":
+        return None
+    if schedule == "cosine":
+        def f(step):
+            if step < warm:
+                return (step + 1) / max(warm, 1)
+            t = (step - warm) / max(total - warm, 1)
+            return 0.5 * (1 + math.cos(math.pi * min(t, 1.0)))
+    elif schedule == "step":
+        def f(step):
+            return 0.1 ** (int(step >= 0.5 * total) + int(step >= 0.75 * total))
+    else:
+        raise SystemExit(f"unknown schedule {schedule!r}")
+    return torch.optim.lr_scheduler.LambdaLR(opt, f)
+
+
+def fit(net, train, test, epochs, patience, batch, lr, wd, value_weight, seed, log,
+        schedule="constant", warmup_frac=0.05):
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=wd)
     rng = np.random.default_rng(seed)
     obs, pol, mask, z = train
     n = len(obs)
+    steps_per_epoch = math.ceil(n / batch)
+    sched = make_scheduler(opt, schedule, steps_per_epoch, epochs, warmup_frac)
     best, best_state, bad, curve = None, None, 0, []
     best_v = best_p = float("inf")
     for ep in range(1, epochs + 1):
@@ -129,19 +158,21 @@ def fit(net, train, test, epochs, patience, batch, lr, wd, value_weight, seed, l
             lv = ((v - torch.as_tensor(z[idx], dtype=torch.float32)) ** 2).mean()
             loss = lp + value_weight * lv
             opt.zero_grad(); loss.backward(); opt.step()
+            if sched is not None:
+                sched.step()
             tp += lp.item() * len(idx); tv += lv.item() * len(idx)
         te = evaluate(net, *test, value_weight=value_weight)
         row = {"epoch": ep, "train_policy": tp / n, "train_value": tv / n, **{f"test_{k}": v for k, v in te.items()},
-               "seconds": time.perf_counter() - t0}
+               "lr": opt.param_groups[0]["lr"], "seconds": time.perf_counter() - t0}
         curve.append(row)
-        log(f"    ep {ep:2d}  train p {row['train_policy']:.3f} v {row['train_value']:.3f} | held-out p {te['policy']:.3f} "
+        log(f"    ep {ep:2d}  lr {row['lr']:.1e}  train p {row['train_policy']:.3f} v {row['train_value']:.3f} | held-out p {te['policy']:.3f} "
             f"v {te['value']:.3f} total {te['total']:.3f}  ({row['seconds']:.0f}s)")
         if best is None or te["total"] < best["test_total"] - 1e-4:
             best, best_state = row, copy.deepcopy(net.state_dict())
         improved = te["value"] < best_v - 1e-4 or te["policy"] < best_p - 1e-4
         best_v, best_p = min(best_v, te["value"]), min(best_p, te["policy"])
         bad = 0 if improved else bad + 1
-        if bad >= patience:
+        if bad >= patience and schedule == "constant":   # a decaying schedule assumes its full horizon
             break
     net.load_state_dict(best_state)
     return best, curve
@@ -165,7 +196,9 @@ def main(argv=None):
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--patience", type=int, default=4)
     ap.add_argument("--batch", type=int, default=512)
-    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--lrs", type=float, nargs="+", default=[1e-3], help="learning rates to try (product with archs x schedules)")
+    ap.add_argument("--schedules", nargs="+", default=["constant"], choices=["constant", "cosine", "step"])
+    ap.add_argument("--warmup", type=float, default=0.05, help="warm-up fraction of the steps (cosine)")
     ap.add_argument("--wd", type=float, default=1e-4)
     ap.add_argument("--value-weight", type=float, default=1.0)
     ap.add_argument("--test-frac", type=float, default=0.2)
@@ -195,26 +228,31 @@ def main(argv=None):
     print(f"held-out references: target entropy H {H:.3f} | Var(z) {varz:.3f} | per-phase constant predictor MSE {floor:.3f}")
 
     results = []
+    sweep = len(args.lrs) > 1 or len(args.schedules) > 1
     for spec in args.archs:
-        kw = parse_arch(spec)
-        torch.manual_seed(args.seed)
-        net = make_net(game, **kw)
-        fwd = forward_time(net, test[0].shape[1:])
-        torch.set_num_threads(args.threads)
-        print(f"\n{spec} = {net.describe()}, {net.n_params():,} params, {fwd * 1e6:.0f} us/position")
-        best, curve = fit(net, train, test, args.epochs, args.patience, args.batch, args.lr, args.wd,
-                          args.value_weight, args.seed, print)
-        bv = min(curve, key=lambda c: c["test_value"]); bp = min(curve, key=lambda c: c["test_policy"])
-        results.append({"spec": spec, "arch": net.describe(), "params": net.n_params(), "us_per_position": fwd * 1e6,
-                        "best": best, "kl": best["test_policy"] - H, "curve": curve,
-                        "best_value": {"epoch": bv["epoch"], "value": bv["test_value"]},
-                        "best_policy": {"epoch": bp["epoch"], "policy": bp["test_policy"], "kl": bp["test_policy"] - H}})
+      for lr in args.lrs:
+        for schedule in args.schedules:
+            kw = parse_arch(spec)
+            torch.manual_seed(args.seed)
+            net = make_net(game, **kw)
+            fwd = forward_time(net, test[0].shape[1:])
+            torch.set_num_threads(args.threads)
+            label = net.describe() + (f" lr={lr:.0e} {schedule}" if sweep else "")
+            print(f"\n{spec} = {label}, {net.n_params():,} params, {fwd * 1e6:.0f} us/position")
+            best, curve = fit(net, train, test, args.epochs, args.patience, args.batch, lr, args.wd,
+                              args.value_weight, args.seed, print, schedule=schedule, warmup_frac=args.warmup)
+            bv = min(curve, key=lambda c: c["test_value"]); bp = min(curve, key=lambda c: c["test_policy"])
+            results.append({"spec": spec, "lr": lr, "schedule": schedule, "arch": label, "params": net.n_params(), "us_per_position": fwd * 1e6,
+                            "best": best, "kl": best["test_policy"] - H, "curve": curve,
+                            "best_value": {"epoch": bv["epoch"], "value": bv["test_value"]},
+                            "best_policy": {"epoch": bp["epoch"], "policy": bp["test_policy"], "kl": bp["test_policy"] - H}})
 
-    print(f"\n{'arch':22s} {'params':>10s} {'us/pos':>7s} | best value head: {'ep':>3s} {'MSE':>6s} | best policy head: {'ep':>3s} {'CE':>6s} {'KL':>6s}")
-    print(f"{'floor / H':22s} {'':>10s} {'':>7s} |                  {'':>3s} {floor:6.3f} |                   {'':>3s} {H:6.3f} {0:6.3f}")
+    w = max(22, max(len(r["arch"]) for r in results))
+    print(f"\n{'candidate':{w}s} {'params':>10s} {'us/pos':>7s} | best value head: {'ep':>3s} {'MSE':>6s} | best policy head: {'ep':>3s} {'CE':>6s} {'KL':>6s}")
+    print(f"{'floor / H':{w}s} {'':>10s} {'':>7s} |                  {'':>3s} {floor:6.3f} |                   {'':>3s} {H:6.3f} {0:6.3f}")
     for r in results:
         bv, bp = r["best_value"], r["best_policy"]
-        print(f"{r['arch']:22s} {r['params']:>10,d} {r['us_per_position']:>7.0f} |                  {bv['epoch']:>3d} {bv['value']:6.3f} "
+        print(f"{r['arch']:{w}s} {r['params']:>10,d} {r['us_per_position']:>7.0f} |                  {bv['epoch']:>3d} {bv['value']:6.3f} "
               f"|                   {bp['epoch']:>3d} {bp['policy']:6.3f} {bp['kl']:6.3f}")
 
     PLOTS.mkdir(parents=True, exist_ok=True)

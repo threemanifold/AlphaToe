@@ -1,0 +1,91 @@
+{
+ "name": "AlphaToe",
+ "game": "tictactoe",
+ "arch": "mlp",
+ "obs_shape": [
+  2,
+  3,
+  3
+ ],
+ "action_size": 9,
+ "hidden": 128,
+ "n_layers": 2,
+ "n_params": 20234,
+ "dtype": "float32",
+ "endian": "little",
+ "tensors": [
+  {
+   "name": "trunk1.W",
+   "shape": [
+    128,
+    18
+   ],
+   "offset": 0,
+   "length": 2304
+  },
+  {
+   "name": "trunk1.b",
+   "shape": [
+    128
+   ],
+   "offset": 9216,
+   "length": 128
+  },
+  {
+   "name": "trunk3.W",
+   "shape": [
+    128,
+    128
+   ],
+   "offset": 9728,
+   "length": 16384
+  },
+  {
+   "name": "trunk3.b",
+   "shape": [
+    128
+   ],
+   "offset": 75264,
+   "length": 128
+  },
+  {
+   "name": "policy.W",
+   "shape": [
+    9,
+    128
+   ],
+   "offset": 75776,
+   "length": 1152
+  },
+  {
+   "name": "policy.b",
+   "shape": [
+    9
+   ],
+   "offset": 80384,
+   "length": 9
+  },
+  {
+   "name": "value.W",
+   "shape": [
+    1,
+    128
+   ],
+   "offset": 80420,
+   "length": 128
+  },
+  {
+   "name": "value.b",
+   "shape": [
+    1
+   ],
+   "offset": 80932,
+   "length": 1
+  }
+ ],
+ "source": {
+  "checkpoint": "checkpoints/ttt/latest.pt",
+  "iteration": 30,
+  "run": "ttt"
+ }
+}

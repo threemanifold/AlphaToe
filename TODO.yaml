@@ -1,0 +1,42 @@
+# Project TODO (AlphaZero playground). Status: todo | doing | done
+- id: 1
+  title: Finish uttt_9 and run the standard analysis
+  status: doing
+  details: >
+    Wait for the 100-iteration run (400 games/iter, window 20) to finish; pull checkpoints,
+    re-plot learning curves (training.plot), score iterations 50/100 vs pure MCTS at
+    200/800/1600/3200 sims next to uttt_6 (analysis.alpha_zero.vs_mcts, 50 games/point).
+- id: 2
+  title: Offline architecture check on the 8000-game window
+  status: todo
+  details: >
+    The resume bundle of uttt_9 holds the full replay window; fit the current MLP vs a wider
+    one on it (analysis.alpha_zero.fit_archs) to see whether capacity binds at 10x the data
+    of the 1000-game dataset. Also test the search root value as the value target.
+- id: 3
+  title: Decide whether to resume uttt_9 with a bigger game pool
+  status: todo
+  details: >
+    Resume allows changing --games (e.g. 800/iter) and adding an LR step-down when held-out
+    losses stall. Cost ~9 min/iteration on Modal's 32-core tier; weigh against remaining credit.
+- id: 4
+  title: Profile self-play to find the per-simulation bottleneck
+  status: todo
+  details: >
+    ~550 us of core time per simulation, of which the network forward is ~40 us; the rest is
+    Python (tree traversal, Ultimate move generation / state construction, encode). Profile one
+    search and trim; cheaper games are the enabler for every data-hungry step above.
+- id: 5
+  title: GPU, async actor/learner, batching and virtual loss
+  status: todo
+  details: >
+    Only worthwhile with a heavier network and a harder game than Ultimate TicTacToe; plan the
+    upgrade to a more challenging problem first, then batched inference (across games, then
+    virtual loss within a search) and an async self-play / training split.
+- id: 6
+  title: AlphaToe web app
+  status: doing
+  details: >
+    Browser app in webapp/: play Ultimate TicTacToe (and TicTacToe) against the trained agent,
+    inspection mode with animated search tree and network internals, selectable simulation
+    budget and animation speed. Uses an exported MLP checkpoint; swap in uttt_9 when done.

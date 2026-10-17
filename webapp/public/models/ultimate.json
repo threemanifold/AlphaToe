@@ -1,0 +1,108 @@
+{
+ "name": "AlphaToe",
+ "game": "ultimate",
+ "arch": "mlp",
+ "obs_shape": [
+  5,
+  9,
+  9
+ ],
+ "action_size": 81,
+ "hidden": 512,
+ "n_layers": 3,
+ "n_params": 775250,
+ "dtype": "float32",
+ "endian": "little",
+ "tensors": [
+  {
+   "name": "trunk1.W",
+   "shape": [
+    512,
+    405
+   ],
+   "offset": 0,
+   "length": 207360
+  },
+  {
+   "name": "trunk1.b",
+   "shape": [
+    512
+   ],
+   "offset": 829440,
+   "length": 512
+  },
+  {
+   "name": "trunk3.W",
+   "shape": [
+    512,
+    512
+   ],
+   "offset": 831488,
+   "length": 262144
+  },
+  {
+   "name": "trunk3.b",
+   "shape": [
+    512
+   ],
+   "offset": 1880064,
+   "length": 512
+  },
+  {
+   "name": "trunk5.W",
+   "shape": [
+    512,
+    512
+   ],
+   "offset": 1882112,
+   "length": 262144
+  },
+  {
+   "name": "trunk5.b",
+   "shape": [
+    512
+   ],
+   "offset": 2930688,
+   "length": 512
+  },
+  {
+   "name": "policy.W",
+   "shape": [
+    81,
+    512
+   ],
+   "offset": 2932736,
+   "length": 41472
+  },
+  {
+   "name": "policy.b",
+   "shape": [
+    81
+   ],
+   "offset": 3098624,
+   "length": 81
+  },
+  {
+   "name": "value.W",
+   "shape": [
+    1,
+    512
+   ],
+   "offset": 3098948,
+   "length": 512
+  },
+  {
+   "name": "value.b",
+   "shape": [
+    1
+   ],
+   "offset": 3100996,
+   "length": 1
+  }
+ ],
+ "source": {
+  "checkpoint": "checkpoints/uttt_6/iter_060.pt",
+  "iteration": 60,
+  "run": "uttt_6"
+ }
+}

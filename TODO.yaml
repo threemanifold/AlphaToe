@@ -15,7 +15,7 @@
     of the 1000-game dataset. Also test the search root value as the value target.
 - id: 3
   title: Decide whether to resume uttt_9 with a bigger game pool
-  status: todo
+  status: doing  # uttt_10 = uttt_9 resumed locally from it 91 (it80 vs it90 tied vs 3200-sim MCTS at 0.64; it90 won head-to-head), 800 games/iter, window 30, arena 50 games vs 1600-sim MCTS; overnight 2026-10-18
   details: >
     Resume allows changing --games (e.g. 800/iter) and adding an LR step-down when held-out
     losses stall. Cost ~9 min/iteration on Modal's 32-core tier; weigh against remaining credit.

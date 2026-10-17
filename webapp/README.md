@@ -21,7 +21,10 @@ npm run build      # static site in dist/ (deploy anywhere, e.g. GitHub Pages)
 * **Inspect mode** opens the model's internals:
   * the **search tree** (top children per level; size = visits, colour = value for the side to
     move at the root; hover a node to see its board position and statistics), which is
-    re-rooted when either side moves (the subtree is reused, as in training);
+    re-rooted when either side moves (the subtree is reused, as in training). The animated
+    path is always drawn down to its leaf. Wheel / buttons zoom (zooming in reveals more depth
+    and more children), drag pans, double-click or "fit" resets, and "focus" gives the tree
+    the whole window (Esc to leave);
   * the **network**: input planes → hidden layers (units "firing") → policy heat-map and value
     gauge, with the layer currently being computed highlighted;
   * an **animation** of every search step — selection (with the PUCT score), leaf, each network

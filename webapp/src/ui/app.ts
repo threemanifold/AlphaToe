@@ -316,7 +316,11 @@ export class App {
     pauseBtn.addEventListener("click", () => { this.paused = !this.paused; pauseBtn.textContent = this.paused ? "Resume" : "Pause"; });
     const finishBtn = el("button", { class: "ctl", text: "Finish search" }); finishBtn.addEventListener("click", () => { this.finishRequested = true; this.paused = false; pauseBtn.textContent = "Pause"; });
     this.eventLine = el("div", { class: "event-line", text: "Inspection mode: every selection, network layer, expansion and backup step is animated." });
-    const treeBox = el("div", { class: "panel tree-box" }, [el("h2", { text: "search tree" })]);
+    const focusBtn = el("button", { class: "ctl mini focus-btn", text: "⤢ focus", title: "give the tree the whole window (Esc to leave)" });
+    const treeBox = el("div", { class: "panel tree-box" }, [el("h2", { text: "search tree" }), focusBtn]);
+    const setFocus = (on: boolean) => { this.rootEl.classList.toggle("tree-focus", on); focusBtn.textContent = on ? "⤡ back" : "⤢ focus"; this.tree.fit(); };
+    focusBtn.addEventListener("click", () => setFocus(!this.rootEl.classList.contains("tree-focus")));
+    window.addEventListener("keydown", (e) => { if (e.key === "Escape" && this.rootEl.classList.contains("tree-focus")) setFocus(false); });
     const netBox = el("div", { class: "panel net-box" }, [el("h2", { text: "policy-value network" })]);
     this.inspectPane = el("section", { class: "inspect-pane" }, [
       el("div", { class: "speed-row" }, [el("span", { class: "ctl-label", text: "instant" }), speed, el("span", { class: "ctl-label", text: "slow" }), pauseBtn, finishBtn]),

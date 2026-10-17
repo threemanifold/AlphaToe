@@ -25,6 +25,13 @@ await page.evaluate(() => { window.alphatoe.inspect = true; window.alphatoe.root
 await page.evaluate(() => window.alphatoe.humanMove(window.alphatoe.game.legalActions(window.alphatoe.state)[0]));
 await page.waitForTimeout(2500);
 await page.screenshot({ path: `${out}/02_inspect_midsearch.png` });
+// focus mode + zoom while the search animates
+await page.click(".focus-btn");
+await page.waitForTimeout(300);
+await page.click(".zoom-bar button:nth-child(1)"); await page.click(".zoom-bar button:nth-child(1)");
+await page.waitForTimeout(1500);
+await page.screenshot({ path: `${out}/05_focus_zoom.png` });
+await page.keyboard.press("Escape");
 await page.evaluate(() => { window.alphatoe.speed = 0; });
 await page.waitForFunction(() => !window.alphatoe.thinking, null, { timeout: 60000 });
 await page.waitForTimeout(300);

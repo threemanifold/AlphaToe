@@ -11,6 +11,12 @@ The AlphaZero iteration loop.
 
 No arena gating: the newest weights always generate the next iteration's games.
 
+Resume: after every iteration a bundle ``resume.pt`` (weights, optimizer, replay window,
+RNG states, metrics) is written atomically to the run directory. Starting the same
+command again continues from it, so a preempted / interrupted run picks up where it
+stopped and a finished run can be extended with a larger ``iterations``. An existing
+run directory without a bundle is never overwritten unless ``fresh`` is set.
+
 Self-play and arena games run on a process pool (``workers``; 1 = in-process).
 The pool lives for the whole run; each game is one task seeded by (run seed,
 iteration, game index), and results are sorted by game index before they enter
@@ -80,6 +86,7 @@ class TrainConfig:
     eval_opp_rollouts: int = 1
     workers: int | None = None                 # processes for self-play / arena (None = AZ_WORKERS or all cores, 1 = in-process)
     ckpt_every: int = 1                        # keep iter_XXX.pt every n iterations (latest.pt is always written)
+    fresh: bool = False                        # start over even if the run directory holds a resume bundle
     run_name: str | None = None
     seed: int = 0
     extra: dict = field(default_factory=dict)
@@ -106,10 +113,23 @@ def arena(game, net, n_games: int, n_simulations: int, seed: int, opponent: str 
             "eval_opponent": f"mcts({opp_sims}x{opp_rollouts})" if opponent == "mcts" else opponent}
 
 
+ARCH_KEYS = ("game", "arch", "hidden", "n_layers", "channels")   # must match to resume
+
+
+def save_resume(path: Path, it: int, cfg, net, trainer, buffer, rng, visited, metrics, t_elapsed: float) -> None:
+    """Atomic write of everything needed to continue the run after iteration ``it``."""
+    bundle = {"iteration": it, "config": asdict(cfg), "net": net.state_dict(), "trainer": trainer.state_dict(),
+              "buffer": buffer.state(), "rng": rng.bit_generator.state, "torch_rng": torch.get_rng_state(),
+              "visited": list(visited), "metrics": metrics, "t_elapsed": t_elapsed}
+    tmp = path.with_suffix(".tmp")
+    torch.save(bundle, tmp)
+    os.replace(tmp, path)
+
+
 def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
           out_dir: Path | None = None, verbose: bool = True) -> tuple[PolicyValueNet, list[dict]]:
-    """Runs the loop; returns (net, metrics). Checkpoints + metrics.json go to ``out_dir``
-    (default ``checkpoints/<run name>/``)."""
+    """Runs the loop; returns (net, metrics). Checkpoints, metrics.json and the resume bundle go to
+    ``out_dir`` (default ``checkpoints/<run name>/``). Resumes automatically if a bundle is there."""
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
     game = make_game(cfg.game)
@@ -122,10 +142,27 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
         raise ValueError(f"minimax arena is not feasible on {cfg.game}; use eval_opponent='mcts'")
     out_dir = Path(out_dir) if out_dir else CHECKPOINTS / cfg.name
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
+    resume_path = out_dir / "resume.pt"
 
     metrics: list[dict] = []
     visited: set = set()  # states seen in self-play so far, for the "visited" exact-eval metrics
+    start_it, t_done = 1, 0.0
+    if resume_path.exists() and not cfg.fresh:
+        b = torch.load(resume_path, map_location="cpu", weights_only=False)
+        saved = b["config"]
+        bad = [k for k in ARCH_KEYS if saved.get(k) != getattr(cfg, k)]
+        if bad:
+            raise ValueError(f"cannot resume {out_dir}: {bad} differ from the saved run ({ {k: saved.get(k) for k in bad} })")
+        net.load_state_dict(b["net"]); trainer.load_state_dict(b["trainer"]); buffer.load_state(b["buffer"])
+        rng.bit_generator.state = b["rng"]; torch.set_rng_state(b["torch_rng"])
+        visited = set(b["visited"]); metrics = b["metrics"]
+        start_it, t_done = b["iteration"] + 1, b["t_elapsed"]
+        if verbose:
+            print(f"resuming {out_dir.name} from iteration {b['iteration']} ({len(buffer)} positions in the window, "
+                  f"{t_done / 60:.1f} min done)")
+    elif (out_dir / "metrics.json").exists() and not cfg.fresh:
+        raise FileExistsError(f"{out_dir} already holds a run without a resume bundle; pass fresh=True / --fresh to overwrite")
+    (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
     sp_kwargs = dict(n_simulations=cfg.n_simulations, c=cfg.c, dirichlet_alpha=cfg.dirichlet_alpha,
                      dirichlet_eps=cfg.dirichlet_eps, temperature_moves=cfg.temperature_moves)
     n_workers = cfg.workers or default_workers()
@@ -135,11 +172,11 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
         print(f"{cfg.game}: {net.describe()}, {net.n_params()} params, {len(solution) if solution else '?'} states, "
               f"{cfg.iterations} iterations x {cfg.games_per_iter} games x {cfg.n_simulations} sims, "
               f"{n_workers} worker(s) -> {out_dir}")
-    t_start = time.perf_counter()
+    t_start = time.perf_counter() - t_done      # elapsed time continues across resumes
     try:
-        for it in range(1, cfg.iterations + 1):
+        for it in range(start_it, cfg.iterations + 1):
             _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, rng, sp_kwargs,
-                       pool, weights_path, out_dir, verbose, on_iteration, t_start)
+                       pool, weights_path, out_dir, verbose, on_iteration, t_start, resume_path)
     finally:
         if pool is not None:
             pool.shutdown(cancel_futures=True)
@@ -171,7 +208,7 @@ def _selfplay(it, cfg, game, net, rng, sp_kwargs, pool, weights_path, want_state
 
 
 def _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, rng, sp_kwargs,
-               pool, weights_path, out_dir, verbose, on_iteration, t_start):
+               pool, weights_path, out_dir, verbose, on_iteration, t_start, resume_path):
     t0 = time.perf_counter()
     samples, outcomes, states = _selfplay(it, cfg, game, net, rng, sp_kwargs, pool, weights_path,
                                           want_states=solution is not None)
@@ -184,12 +221,12 @@ def _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, 
     buffer.add_iteration(samples)
     # repetition is held constant: the step count follows the buffer size (few steps while the window fills)
     steps = cfg.steps if cfg.steps is not None else max(cfg.min_steps, round(cfg.passes * buffer.n_distinct / cfg.batch_size))
-    losses = trainer.train(*buffer.arrays(), steps=steps)
+    losses = trainer.train(buffer, steps=steps)
     t_train = time.perf_counter() - t0 - t_play
     pols = fresh[1]
     target_entropy = float(-(pols * np.log(np.where(pols > 0, pols, 1.0))).sum(-1).mean())
     m = {"iteration": it, "n_samples": len(samples), "buffer_size": len(buffer), "buffer_distinct": buffer.n_distinct,
-         "steps": steps,
+         "buffer_mb": buffer.nbytes / 1e6, "steps": steps,
          "passes_per_position": losses["samples_seen"] / buffer.n_distinct,   # symmetric copies count as the same position
          **heldout,
          "selfplay_draw_rate": float(np.mean(np.array(outcomes) == 0)),
@@ -212,8 +249,11 @@ def _iteration(it, cfg, game, net, buffer, trainer, solution, visited, metrics, 
         net.save(out_dir / f"iter_{it:03d}.pt", iteration=it, config=asdict(cfg), metrics=m)
     net.save(out_dir / "latest.pt", iteration=it, config=asdict(cfg), metrics=m)
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
+    t2 = time.perf_counter()
+    save_resume(resume_path, it, cfg, net, trainer, buffer, rng, visited, metrics, time.perf_counter() - t_start)
+    m["t_resume_save"] = time.perf_counter() - t2
     if verbose:
-        line = (f"it {it:3d}  buf {len(buffer):6d} ({steps} steps, {m['passes_per_position']:.2f} passes/pos)  "
+        line = (f"it {it:3d}  buf {len(buffer):6d} pos/{m['buffer_mb']:.0f}MB ({steps} steps, {m['passes_per_position']:.2f} passes/pos)  "
                 f"loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}  held-out p {m['heldout_loss_policy']:.3f} "
                 f"v {m['heldout_loss_value']:.3f} (H {m['target_entropy']:.2f})  draws {m['selfplay_draw_rate']:.2f}")
         if solution is not None:

@@ -60,7 +60,16 @@ and results are re-ordered by game index, so a run is identical for any worker c
 Workers reload the weights from `latest.pt` once per iteration and run torch
 single-threaded.
 
-Checkpoints, `metrics.json`, `config.json` and `curves.png` go to `checkpoints/<run>/`.
+Checkpoints, `metrics.json`, `config.json`, `curves.png` and a resume bundle `resume.pt`
+(weights, optimizer, replay window, RNG states, metrics; written atomically every
+iteration) go to `checkpoints/<run>/`. **Re-running the same command resumes** from the
+bundle, so a crash or a Modal preemption costs one iteration, and a finished run is
+extended by passing a larger `--iters`. A run directory without a bundle is never
+overwritten unless `--fresh` is given.
+
+The replay buffer stores each position once, as bytes (all observation planes are 0/1)
+with float16 policies, and applies a random board symmetry per sample when a minibatch
+is drawn. The full window of an 8000-game Ultimate run is about 300 MB.
 
 On the solved games the loop also reports **exact accuracy**: for every reachable
 non-terminal state, is the raw net's argmax move minimax-optimal, and does

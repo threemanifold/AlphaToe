@@ -44,20 +44,28 @@ def test_selfplay_samples_have_mover_perspective_targets():
         assert np.array_equal(smp.obs, g.encode(state))
 
 
-def test_buffer_window_and_augmentation():
+def test_buffer_window_and_sampled_symmetries():
     g = make_game("tictactoe")
     buf = ReplayBuffer(g, window=2, augment=True)
-    s = g.play(g.initial_state(), [0])
-    pol = np.zeros(9); pol[4] = 1.0
+    s = g.play(g.initial_state(), [0])                       # X in the top-left corner
+    pol = np.zeros(9); pol[4] = 0.5; pol[8] = 0.5
     smp = Sample(g.encode(s), pol, g.legal_mask(s), -1.0)
     buf.add_iteration([smp])
-    assert len(buf) == 8 and buf.n_iterations == 1          # 8 symmetries
-    obs, P, M, Z = buf.arrays()
-    assert (P.argmax(-1) == 4).all()                          # centre is fixed by every symmetry
-    assert (~M[:, 4] == False).all() and (M.sum(-1) == 8).all()
-    assert (Z == -1).all()
+    assert len(buf) == 1 and buf.n_iterations == 1 and buf.n_sym == 8
+    obs, P, M, Z = buf.sample(64, np.random.default_rng(0))   # one position, random symmetry each
+    assert obs.shape == (64, 2, 3, 3) and obs.dtype == np.float32
+    assert (P[:, 4] == 0.5).all()                             # centre is fixed by every symmetry
+    assert (M.sum(-1) == 8).all() and (Z == -1).all()
+    corners = {0, 2, 6, 8}
+    assert set(obs[:, 0].reshape(64, 9).argmax(-1).tolist()) <= corners      # X stays a corner
+    assert set(P[:, [0, 2, 6, 8]].argmax(-1).tolist()) == {0, 1, 2, 3}      # ...and all 4 corners occur
+    # the sampled copies are exactly the game's symmetries of the stored position
+    sym = {tuple(o.reshape(-1)) for o, _ in g.symmetries(g.encode(s), pol)}
+    assert {tuple(o.reshape(-1)) for o in obs} <= sym
     buf.add_iteration([smp]); buf.add_iteration([smp])
-    assert buf.n_iterations == 2 and len(buf) == 16          # window drops the oldest
+    assert buf.n_iterations == 2 and len(buf) == 2            # window drops the oldest
+    st = buf.state(); buf2 = ReplayBuffer(g, window=2); buf2.load_state(st)
+    assert len(buf2) == 2 and buf2.n_iterations == 2 and np.array_equal(buf2.arrays()[0], buf.arrays()[0])
 
 
 def test_trainer_fits_a_single_target():
@@ -69,9 +77,10 @@ def test_trainer_fits_a_single_target():
     masks = np.repeat(g.legal_mask(s)[None], 8, 0)
     vals = np.full(8, 0.7, dtype=np.float32)
     tr = Trainer(net, lr=1e-2, batch_size=8)
-    first = tr.train(obs, pol, masks, vals, steps=1)
-    tr.train(obs, pol, masks, vals, steps=100)
-    last = tr.train(obs, pol, masks, vals, steps=5)   # losses are averaged over the steps of a call
+    data = (obs, pol, masks, vals)
+    first = tr.train(data, steps=1)
+    tr.train(data, steps=100)
+    last = tr.train(data, steps=5)   # losses are averaged over the steps of a call
     assert last["loss"] < first["loss"] and last["loss_policy"] < 0.05
     p, v = net.predict(g.encode(s), g.legal_mask(s))
     assert p.argmax() == 1 and abs(v - 0.7) < 0.1
@@ -110,7 +119,7 @@ def test_train_connect2_end_to_end(tmp_path):
 def test_parallel_selfplay_matches_serial(tmp_path):
     """Games are seeded by (run seed, iteration, game index) and sorted back by index,
     so any number of workers must give the same buffer, losses and metrics."""
-    skip = {"t_selfplay", "t_train", "t_eval", "t_elapsed"}
+    skip = {"t_selfplay", "t_train", "t_eval", "t_elapsed", "t_resume_save"}
     runs = []
     for workers in (1, 2):
         cfg = TrainConfig(game="connect2", iterations=3, games_per_iter=8, n_simulations=20, steps=20,
@@ -130,7 +139,7 @@ def test_ckpt_every_and_heldout_metrics(tmp_path):
     m = metrics[-1]
     for k in ("heldout_loss_policy", "heldout_loss_value", "heldout_loss", "target_entropy", "passes_per_position"):
         assert k in m
-    assert m["buffer_distinct"] * 2 == m["buffer_size"]                # connect2 has 2 symmetries
+    assert m["buffer_distinct"] == m["buffer_size"]                    # one entry per position
 
 
 def test_passes_budget_keeps_repetition_constant(tmp_path):
@@ -181,3 +190,29 @@ def test_plain_mlp_state_dict_keys_are_stable():
     keys = set(net.state_dict())
     assert {"policy_head.weight", "policy_head.bias", "value_head.weight", "value_head.bias",
             "trunk.1.weight", "trunk.3.weight"} <= keys
+
+
+def test_resume_is_exact(tmp_path):
+    """3 iterations + resume for 3 more == 6 iterations straight (weights, optimizer, buffer, RNGs restored)."""
+    skip = {"t_selfplay", "t_train", "t_eval", "t_elapsed", "t_resume_save"}
+    base = dict(game="connect2", games_per_iter=8, n_simulations=20, passes=0.5, min_steps=5, batch_size=16,
+                eval_games=2, eval_every=3, workers=1, seed=11)
+    _, straight = train(TrainConfig(iterations=6, **base), out_dir=tmp_path / "a", verbose=False)
+    _, first = train(TrainConfig(iterations=3, **base), out_dir=tmp_path / "b", verbose=False)
+    assert len(first) == 3 and (tmp_path / "b" / "resume.pt").exists()
+    _, resumed = train(TrainConfig(iterations=6, **base), out_dir=tmp_path / "b", verbose=False)
+    assert [m["iteration"] for m in resumed] == [1, 2, 3, 4, 5, 6]
+    strip = lambda ms: [{k: v for k, v in m.items() if k not in skip} for m in ms]
+    assert strip(resumed) == strip(straight)
+    assert resumed[-1]["t_elapsed"] > resumed[2]["t_elapsed"]           # elapsed time continues
+
+
+def test_refuses_to_overwrite_without_bundle_and_rejects_arch_change(tmp_path):
+    base = dict(game="connect2", iterations=1, games_per_iter=4, n_simulations=10, min_steps=1, workers=1, seed=1)
+    train(TrainConfig(**base), out_dir=tmp_path, verbose=False)
+    (tmp_path / "resume.pt").unlink()
+    with pytest.raises(FileExistsError):
+        train(TrainConfig(**base), out_dir=tmp_path, verbose=False)
+    train(TrainConfig(fresh=True, **base), out_dir=tmp_path, verbose=False)      # explicit overwrite is fine
+    with pytest.raises(ValueError):
+        train(TrainConfig(**{**base, "iterations": 2, "hidden": 7}), out_dir=tmp_path, verbose=False)

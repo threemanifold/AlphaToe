@@ -8,7 +8,9 @@ Train an AlphaZero-style agent by self-play.
     uv run play tictactoe --x az --o human --checkpoint checkpoints/ttt_a/latest.pt
     uv run play tictactoe --x net --o minimax --checkpoint checkpoints/ttt_a/latest.pt --ui text
 
-Outputs go to checkpoints/<run>/: iter_XXX.pt, latest.pt, metrics.json, config.json, curves.png.
+Outputs go to checkpoints/<run>/: iter_XXX.pt, latest.pt, metrics.json, config.json, curves.png and
+resume.pt. Re-running the same command resumes from resume.pt (after a crash / preemption, or with a
+larger --iters to extend); --fresh starts over. A run directory without a bundle is never overwritten.
 """
 from __future__ import annotations
 
@@ -54,6 +56,7 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--workers", type=int, default=None, help="processes for self-play / arena (default: all cores; 1 = in-process)")
     p.add_argument("--ckpt-every", type=int, default=1, help="keep iter_XXX.pt every n iterations (latest.pt always)")
+    p.add_argument("--fresh", action="store_true", help="start over even if checkpoints/<run>/ holds a resume bundle")
     p.add_argument("--no-plot", action="store_true", help="do not open the live learning-curve window")
     args = p.parse_args(argv)
 
@@ -64,7 +67,7 @@ def main(argv=None):
                       eval_games=args.eval_games, eval_every=args.eval_every, eval_sims=args.eval_sims,
                       eval_opponent=args.eval_opponent or ("minimax" if args.game in SOLVABLE else "mcts"),
                       eval_opp_sims=args.eval_opp_sims, eval_opp_rollouts=args.eval_opp_rollouts,
-                      workers=args.workers, ckpt_every=args.ckpt_every, run_name=args.run, seed=args.seed)
+                      workers=args.workers, ckpt_every=args.ckpt_every, fresh=args.fresh, run_name=args.run, seed=args.seed)
     out_dir = CHECKPOINTS / cfg.name
 
     from training.plot import LearningCurves

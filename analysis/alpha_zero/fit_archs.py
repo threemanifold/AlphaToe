@@ -6,6 +6,8 @@ Offline architecture comparison on a fixed self-play dataset (from ``gen_dataset
     uv run python -m analysis.alpha_zero.fit_archs --dataset uttt8_it90_1000g --archs mlp:256x2 conv:32x6
     uv run python -m analysis.alpha_zero.fit_archs --dataset uttt8_it90_1000g --archs current \
         --lrs 1e-3 3e-4 1e-4 --schedules constant cosine --epochs 20 --name lr_sweep     # learning-rate sweep
+    uv run python -m analysis.alpha_zero.fit_archs --dataset uttt8_it90_1000g --archs current --lrs 3e-4 \
+        --train-games 100 200 400 800 --name data_curve      # held-out optimum vs amount of training data
 
 Games are split into train / held-out *by game* (positions of one game share an outcome and
 symmetric copies share everything). The training side is symmetry-augmented, the held-out
@@ -202,6 +204,8 @@ def main(argv=None):
     ap.add_argument("--wd", type=float, default=1e-4)
     ap.add_argument("--value-weight", type=float, default=1.0)
     ap.add_argument("--test-frac", type=float, default=0.2)
+    ap.add_argument("--train-games", type=int, nargs="+", default=None,
+                    help="subsample the training games to these sizes (same held-out set); plots a learning curve vs data")
     ap.add_argument("--no-augment", action="store_true")
     ap.add_argument("--threads", type=int, default=8, help="torch threads for training")
     ap.add_argument("--seed", type=int, default=0)
@@ -212,37 +216,46 @@ def main(argv=None):
     torch.manual_seed(args.seed)
     game = make_game(args.game)
     d, meta, path = load_dataset(args.dataset)
-    tr, te = split_by_game(d, args.test_frac, args.seed)
+    tr_all, te = split_by_game(d, args.test_frac, args.seed)
     print(f"dataset {path.name}: {len(d['z'])} positions from {len(np.unique(d['game']))} games "
           f"(checkpoint {Path(meta['checkpoint_resolved']).parent.name}/{Path(meta['checkpoint_resolved']).name}, {meta['sims']} sims)")
-    t0 = time.perf_counter()
-    if args.no_augment:
-        train = (d["obs"][tr], d["policy"][tr], d["mask"][tr], d["z"][tr].astype(np.float32))
-    else:
-        O, P, M = augment(game, d["obs"][tr], d["policy"][tr], d["mask"][tr])
-        train = (O, P, M, np.repeat(d["z"][tr].astype(np.float32), len(O) // tr.sum()))
     test = (d["obs"][te], d["policy"][te], d["mask"][te], d["z"][te].astype(np.float32))
     H = entropy(test[1]); floor = phase_floor(d["z"][te], d["ply"][te]); varz = float(np.var(test[3]))
-    print(f"train {len(train[0])} positions ({'augmented' if not args.no_augment else 'raw'}), held-out {len(test[0])} "
-          f"(prepared in {time.perf_counter() - t0:.0f}s)")
-    print(f"held-out references: target entropy H {H:.3f} | Var(z) {varz:.3f} | per-phase constant predictor MSE {floor:.3f}")
+    print(f"held-out {len(test[0])} positions: target entropy H {H:.3f} | Var(z) {varz:.3f} | per-phase constant predictor MSE {floor:.3f}")
+    train_games_all = np.unique(d["game"][tr_all])
+    sizes = args.train_games or [len(train_games_all)]
+    train_sets = {}
+    for n_games in sizes:
+        t0 = time.perf_counter()
+        chosen = set(np.random.default_rng(args.seed).permutation(train_games_all)[:n_games].tolist())
+        tr = np.array([g in chosen for g in d["game"]])
+        if args.no_augment:
+            train = (d["obs"][tr], d["policy"][tr], d["mask"][tr], d["z"][tr].astype(np.float32))
+        else:
+            O, P, M = augment(game, d["obs"][tr], d["policy"][tr], d["mask"][tr])
+            train = (O, P, M, np.repeat(d["z"][tr].astype(np.float32), len(O) // tr.sum()))
+        train_sets[n_games] = train
+        print(f"train set {n_games} games: {len(train[0])} positions ({'augmented' if not args.no_augment else 'raw'}, "
+              f"prepared in {time.perf_counter() - t0:.0f}s)")
 
     results = []
     sweep = len(args.lrs) > 1 or len(args.schedules) > 1
     for spec in args.archs:
       for lr in args.lrs:
         for schedule in args.schedules:
+          for n_games, train in train_sets.items():
             kw = parse_arch(spec)
             torch.manual_seed(args.seed)
             net = make_net(game, **kw)
             fwd = forward_time(net, test[0].shape[1:])
             torch.set_num_threads(args.threads)
-            label = net.describe() + (f" lr={lr:.0e} {schedule}" if sweep else "")
+            label = net.describe() + (f" lr={lr:.0e} {schedule}" if sweep else "") + (f" {n_games} games" if len(sizes) > 1 else "")
             print(f"\n{spec} = {label}, {net.n_params():,} params, {fwd * 1e6:.0f} us/position")
             best, curve = fit(net, train, test, args.epochs, args.patience, args.batch, lr, args.wd,
                               args.value_weight, args.seed, print, schedule=schedule, warmup_frac=args.warmup)
             bv = min(curve, key=lambda c: c["test_value"]); bp = min(curve, key=lambda c: c["test_policy"])
-            results.append({"spec": spec, "lr": lr, "schedule": schedule, "arch": label, "params": net.n_params(), "us_per_position": fwd * 1e6,
+            results.append({"spec": spec, "lr": lr, "schedule": schedule, "train_games": n_games, "arch": label,
+                            "params": net.n_params(), "us_per_position": fwd * 1e6,
                             "best": best, "kl": best["test_policy"] - H, "curve": curve,
                             "best_value": {"epoch": bv["epoch"], "value": bv["test_value"]},
                             "best_policy": {"epoch": bp["epoch"], "policy": bp["test_policy"], "kl": bp["test_policy"] - H}})
@@ -273,9 +286,23 @@ def main(argv=None):
     a1.set_title("held-out value MSE"); a2.set_title("held-out policy cross-entropy")
     for ax in (a1, a2):
         ax.set_xlabel("epoch"); ax.grid(alpha=0.3); ax.legend(fontsize=8)
-    fig.suptitle(f"architectures fitted on {path.stem}: {len(train[0])} train / {len(test[0])} held-out positions", fontsize=10)
+    fig.suptitle(f"fits on {path.stem}: {len(test[0])} held-out positions", fontsize=10)
     fig.tight_layout(); fig.savefig(PLOTS / f"{stem}.png", dpi=140)
     print("saved", PLOTS / f"{stem}.png", "and .json")
+    if len(sizes) > 1:   # learning curve: best held-out metric vs number of training games
+        fig2, (b1, b2) = plt.subplots(1, 2, figsize=(11, 4.2))
+        for spec in args.archs:
+            rows = sorted([r for r in results if r["spec"] == spec], key=lambda r: r["train_games"])
+            xs = [r["train_games"] for r in rows]
+            b1.plot(xs, [r["best_value"]["value"] for r in rows], marker="o", label=rows[0]["arch"].split(" lr=")[0].split(" games")[0])
+            b2.plot(xs, [r["best_policy"]["kl"] for r in rows], marker="o", label=rows[0]["arch"].split(" lr=")[0].split(" games")[0])
+        b1.axhline(floor, color="#999", ls="--", lw=1, label="constant per phase")
+        b1.set_title("best held-out value MSE vs training games"); b2.set_title("best held-out policy KL (CE - H) vs training games")
+        for ax in (b1, b2):
+            ax.set_xscale("log", base=2); ax.set_xticks(sizes); ax.set_xticklabels([str(x) for x in sizes])
+            ax.set_xlabel("training games"); ax.grid(alpha=0.3); ax.legend(fontsize=8)
+        fig2.tight_layout(); fig2.savefig(PLOTS / f"{stem}_curve.png", dpi=140)
+        print("saved", PLOTS / f"{stem}_curve.png")
     if args.show:
         plt.show()
 

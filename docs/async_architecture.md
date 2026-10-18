@@ -203,3 +203,23 @@ Build order (proposal): game & search core with the coroutine interface → acto
 server + transport on one machine, parity test in sync mode → replay buffer service and
 controller → parameter store with pull, then push → evaluator and metrics → compiled game
 core → multi-node transport.
+
+## Measurements
+
+**Step 3 (2026-10-19), Ultimate, 100 sims, MLP 3x512 on CPU, server in its own process,
+queue transport, 48 games per actor** (`analysis/async_az/throughput.py`):
+
+| config | games/s | actor idle | mean batch |
+|---|---|---|---|
+| serial loop (reference) | 1.35 | – | – |
+| 1 actor, G=1, K=1 | 0.71 | 69 % | 1.0 |
+| 1 actor, G=8, K=2 | 1.60 | 34 % | 7.0 |
+| 1 actor, G=32, K=2 | 2.13 | 18 % | 23 |
+| 1 actor, G=64, K=2 | 2.24 | 12 % | 37 |
+| 1 actor, G=64, K=4 | 2.25 | 9 % | 25 |
+| 2 actors, G=32, K=2 | 3.88 | 15 % | 17 |
+
+One game per actor halves throughput (the core waits on every round trip); ~8 games recover
+the serial speed; 32–64 games give 1.6× serial on one core because the forward pass moves
+to the server process. Remaining idle time at large G is the per-request cost of the queue
+transport (pickling, pipes), which is what the shared-memory variant would remove.

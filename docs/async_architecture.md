@@ -132,9 +132,11 @@ response = { actor_id, request_id, priors[n, A], values[n], version_start, versi
   uses both.
 - Inboxes are bounded: an actor cannot have more requests in flight than inbox slots, which is
   the backpressure mechanism.
-- Single machine: the actor's request region is shared memory; the server reads states in
-  place and writes results back in place, then sets a flag (zero copy). Multi-node: the same
-  message over a socket.
+- First implementation (2026-10-18, `async_az/transport.py`): plain queues, in-process and
+  `multiprocessing`, messages pickled. Chosen for simplicity and generality (variable-length
+  requests later). Shared memory (actor-owned slot regions, small descriptors, zero copy
+  on the host side) is a later optimisation behind the same interface, to be measured
+  against the queue version. Multi-node: the same message over a socket.
 
 ## Weight pickup
 

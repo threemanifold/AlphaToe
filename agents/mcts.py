@@ -13,11 +13,16 @@ Conventions
 * Terminal nodes return the exact game result and are never expanded.
 * The policy returned to the caller is the root visit distribution; the move is
   its argmax (temperature 0) or a sample from ``N^(1/T)``.
+* The search is written as a coroutine (``MCTS.search``): it yields the leaf state whenever
+  it needs ``(priors, value)`` and resumes when they are sent back. ``MCTS.run`` drives it
+  with the local evaluator (the classic blocking search). An actor that owns many games
+  drives many searches at once and answers the yields in batches; the evaluation order
+  and the rng draws within one search are identical either way.
 """
 from __future__ import annotations
 
 import math
-from typing import Any, Callable
+from typing import Any, Callable, Generator
 
 import numpy as np
 
@@ -51,6 +56,17 @@ class Node:
         return f"Node(N={self.visit_count}, V={self.value():+.3f}, P={self.prior:.2f}, children={len(self.children)})"
 
 
+def drive(search: Generator[State, tuple[np.ndarray, float], Node],
+          evaluate: Callable[[State], tuple[np.ndarray, float]]) -> Node:
+    """Run a search coroutine to completion, answering every request on the spot."""
+    try:
+        request = next(search)
+        while True:
+            request = search.send(evaluate(request))
+    except StopIteration as done:
+        return done.value
+
+
 class MCTS:
     def __init__(self, game: Game, evaluator: Evaluator | None = None, rule: str = "puct", c: float = 1.4,
                  dirichlet_alpha: float | None = None, dirichlet_eps: float = 0.25,
@@ -66,21 +82,31 @@ class MCTS:
         self.rng = np.random.default_rng(seed)
 
     # ------------------------------------------------------------ the 4 phases
-    def run(self, root: Node, n_simulations: int,
-            on_progress: Callable[[dict[str, Any], int], None] | None = None,
-            progress_every: int = 10) -> Node:
-        """Grow ``root`` by ``n_simulations`` simulations and return it."""
+    def search(self, root: Node, n_simulations: int,
+               on_progress: Callable[[dict[str, Any], int], None] | None = None,
+               progress_every: int = 10) -> Generator[State, tuple[np.ndarray, float], Node]:
+        """The search as a coroutine. Yields a leaf ``State`` each time it needs
+        ``(priors, value)`` for it; the caller sends them back and the search continues.
+        Terminal leaves never yield. Returns ``root`` when ``n_simulations`` are done."""
         if not root.expanded and not root.is_terminal:
-            self._expand(root)  # value of the root itself is irrelevant; children matter
+            priors, _ = yield root.state  # value of the root itself is irrelevant; children matter
+            self._expand(root, priors)
         if self.dirichlet_alpha is not None:
             self._add_root_noise(root)
         for i in range(1, n_simulations + 1):
-            self._simulate(root)
+            yield from self._simulate(root)
             if on_progress is not None and (i % progress_every == 0 or i == n_simulations):
                 on_progress(self.root_info(root, i), i)
         return root
 
-    def _simulate(self, root: Node) -> None:
+    def run(self, root: Node, n_simulations: int,
+            on_progress: Callable[[dict[str, Any], int], None] | None = None,
+            progress_every: int = 10) -> Node:
+        """Grow ``root`` by ``n_simulations`` simulations with the local evaluator and return it."""
+        return drive(self.search(root, n_simulations, on_progress, progress_every),
+                     lambda state: self.evaluator.evaluate(self.game, state))
+
+    def _simulate(self, root: Node) -> Generator[State, tuple[np.ndarray, float], None]:
         node, path = root, [root]
         # 1. select: descend while the node has children
         while node.expanded:
@@ -90,18 +116,18 @@ class MCTS:
         if node.is_terminal:
             value = self.game.reward_for_mover(node.state)
         else:
-            value = self._expand(node)
+            priors, value = yield node.state
+            self._expand(node, priors)
         # 4. backup, flipping sign each ply (value is for the player to move at `node`)
+        value = float(value)
         for n in reversed(path):
             n.visit_count += 1
             n.value_sum += value
             value = -value
 
-    def _expand(self, node: Node) -> float:
-        priors, value = self.evaluator.evaluate(self.game, node.state)
+    def _expand(self, node: Node, priors: np.ndarray) -> None:
         for a in self.game.legal_actions(node.state):
             node.children[a] = Node(self.game.next_state(node.state, a), float(priors[a]))
-        return float(value)
 
     def _select_child(self, node: Node) -> Node:
         best, best_score = None, -math.inf

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from agents import MCTS, MCTSAgent, MinimaxAgent, Node, RolloutEvaluator, UniformEvaluator, play_game
+from agents import MCTS, MCTSAgent, MinimaxAgent, Node, RolloutEvaluator, UniformEvaluator, drive, play_game
 from games import make_game
 
 
@@ -126,3 +126,74 @@ def test_tree_plot(tmp_path):
     a.act(g, g.initial_state())
     ax = draw_tree(g, a.last_root, max_depth=3, top_k=3)
     ax.figure.savefig(tmp_path / "tree.png")
+
+
+# ----------------------------------------------------------------- search as a coroutine
+
+def _drive_counting(search, game, ev):
+    """Drive a search coroutine by hand; return (root, number of requests)."""
+    n = 0
+    try:
+        req = next(search)
+        while True:
+            n += 1
+            req = search.send(ev.evaluate(game, req))
+    except StopIteration as done:
+        return done.value, n
+
+
+def test_search_coroutine_matches_run():
+    g = make_game("tictactoe")
+    s = g.play(g.initial_state(), [4, 0])
+    ev = UniformEvaluator()
+    a = MCTS(g, ev, dirichlet_alpha=0.3, seed=3).run(Node(s, 1.0), 150)
+    m = MCTS(g, ev, dirichlet_alpha=0.3, seed=3)
+    b, n_requests = _drive_counting(m.search(Node(s, 1.0), 150), g, ev)
+    ia, ib = MCTS(g, ev).root_info(a), m.root_info(b)
+    assert np.array_equal(ia["visits"], ib["visits"])
+    assert np.allclose(ia["q"], ib["q"], equal_nan=True)
+    assert ia["value"] == pytest.approx(ib["value"])
+    # one request for the root expansion + at most one per simulation (terminal leaves do not ask)
+    assert n_requests <= 151
+    assert drive(m.search(Node(s, 1.0), 0), lambda st: ev.evaluate(g, st)).expanded
+
+
+def test_terminal_leaves_never_yield():
+    g = make_game("connect2")
+    s = g.play(g.initial_state(), [1, 2])  # X to move; 0 wins at once
+    m = MCTS(g, UniformEvaluator(), seed=0)
+    root, n_requests = _drive_counting(m.search(Node(s, 1.0), 200), g, UniformEvaluator())
+    assert root.visit_count == 200
+    assert n_requests < 200  # many simulations end on terminal children
+    terminal = g.play(g.initial_state(), [1, 2, 0])
+    root, n_requests = _drive_counting(m.search(Node(terminal, 1.0), 10), g, UniformEvaluator())
+    assert n_requests == 0 and root.visit_count == 10
+
+
+def test_many_searches_driven_in_batches_match_serial():
+    """G independent searches advanced round-robin, their pending requests answered as one
+    batch per round (the actor pattern), give exactly the serial results."""
+    g = make_game("tictactoe")
+    ev = UniformEvaluator()
+    starts = [g.initial_state(), g.play(g.initial_state(), [4]), g.play(g.initial_state(), [0, 4]),
+              g.play(g.initial_state(), [0, 4, 8])]
+    serial = [MCTS(g, ev, dirichlet_alpha=0.3, seed=i).run(Node(s, 1.0), 120) for i, s in enumerate(starts)]
+    searches = {i: MCTS(g, ev, dirichlet_alpha=0.3, seed=i) for i in range(len(starts))}
+    gens = {i: searches[i].search(Node(s, 1.0), 120) for i, s in enumerate(starts)}
+    pending = {i: next(gen) for i, gen in gens.items()}  # first request of every game
+    roots, rounds = {}, 0
+    while pending:
+        rounds += 1
+        batch = [ev.evaluate(g, st) for st in pending.values()]  # one "forward pass" for all games
+        answers = dict(zip(list(pending), batch))
+        pending = {}
+        for i, ans in answers.items():
+            try:
+                pending[i] = gens[i].send(ans)
+            except StopIteration as done:
+                roots[i] = done.value
+    assert rounds > 1
+    for i, root in roots.items():
+        a, b = searches[i].root_info(serial[i]), searches[i].root_info(root)
+        assert np.array_equal(a["visits"], b["visits"]), i
+        assert np.allclose(a["q"], b["q"], equal_nan=True), i

@@ -51,3 +51,12 @@
     inspection mode with animated search tree and network internals, selectable simulation
     budget and animation speed. Ultimate model = uttt_10/iter_200 (exported 2026-10-18 with
     webapp/tools/export_model.py; parity fixtures regenerated, 20 tests pass).
+- id: 7
+  title: Async, GPU-accelerated training system
+  status: doing
+  details: >
+    Branch async-architecture. Reference design in docs/async_architecture.md (principles,
+    flow, components, actor/server protocol, knobs and invariants, build order). Game TBD
+    (Othello / Hex / Connect Four candidates); eventual models are 3B-7B LLMs. Next: specify
+    the actor state machine and batching protocol, then build the single-machine version with
+    a sync-mode parity test against training/loop.py.

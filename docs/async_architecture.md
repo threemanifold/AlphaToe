@@ -1,0 +1,203 @@
+# Async AlphaZero architecture
+
+Reference design for the GPU-accelerated, asynchronous version of the training system.
+Agreed 2026-10-18. The game is deliberately unspecified; the eventual models are 3B–7B
+LLMs, so the design is inference-bound by construction.
+
+## Principles
+
+1. **Async by default, sync as a mode.** Game generation and training never wait for each
+   other. The off-policiness this creates is a measured, bounded quantity (version lag), and
+   lag = 0 is a supported mode that must reproduce the existing serial loop (`training/loop.py`)
+   exactly. That parity is the correctness test.
+2. **Three resource pools.** Many CPU cores for search, a set of GPUs for inference, a set of
+   GPUs for training. Each pool scales independently.
+3. **Batching is the design.** A GPU needs hundreds of states per forward pass. Every
+   interface is shaped so that batches form without anyone waiting on anyone else.
+4. **Nothing precludes multi-GPU.** The trainer is one module (sampler in, versioned weights
+   out) so data-parallel training drops in. An inference server is a service behind a handle;
+   what is behind it (one GPU, a tensor-parallel group, a node, a vLLM instance) is its own
+   business.
+5. **Transport is a layer.** Shared memory on one machine, sockets across machines, same
+   protocol.
+
+## Flow
+
+```mermaid
+flowchart LR
+    subgraph CPU["CPU pool"]
+        A1["Actor 1<br/>G games, coroutine per game"]
+        A2["Actor 2"]
+        An["Actor N"]
+    end
+    subgraph INF["Inference pool (GPUs)"]
+        S1["Inference server 1<br/>coalesce → forward → scatter"]
+        Sk["Inference server k"]
+    end
+    subgraph TRN["Training pool (GPUs)"]
+        T["Trainer<br/>sampler in, weights out"]
+    end
+    RB[("Replay buffer<br/>sliding window, versions")]
+    PS[("Parameter store<br/>versioned weights")]
+    C["Controller<br/>replay ratio, lag bound"]
+    E["Evaluator<br/>arena / head-to-head"]
+
+    A1 -- "leaf batches (tagged)" --> S1
+    A2 -- "leaf batches" --> S1
+    An -- "leaf batches" --> Sk
+    S1 -- "priors, values, version<br/>→ per-actor inbox" --> A1
+    S1 --> A2
+    Sk --> An
+    A1 -- "finished games<br/>(one unit, version-stamped)" --> RB
+    A2 --> RB
+    An --> RB
+    RB -- "minibatches at replay ratio" --> T
+    T -- "publish v+1" --> PS
+    PS -- "fetch at own pace<br/>or push on publish" --> S1
+    PS --> Sk
+    PS --> E
+    E -- "uses same servers" --> Sk
+    C -. "pause / resume" .-> A1
+    C -. "pause / resume" .-> T
+    RB -. "arrival rate, lag" .-> C
+```
+
+ASCII version of the same picture:
+
+```
+   CPU pool                      Inference pool (GPUs)          Training pool (GPUs)
+ ┌──────────────┐  leaf batches ┌──────────────────────┐        ┌──────────────────┐
+ │ Actor 1      │──────────────▶│ Inference server 1   │        │ Trainer          │
+ │  G games     │◀──────────────│  coalesce/forward/   │        │  sampler → w_v   │
+ │  coroutines  │  inbox        │  scatter             │        └───────┬──────────┘
+ ├──────────────┤               ├──────────────────────┤  publish v+1   │
+ │ Actor 2 … N  │◀─────────────▶│ Inference server k   │◀───────────────┤
+ └──────┬───────┘               └──────────▲───────────┘   ┌────────────▼─────────┐
+        │ finished games                   │ fetch/push    │ Parameter store      │
+        ▼ (version-stamped)                └───────────────│  versioned weights   │
+ ┌──────────────┐  minibatches @ replay ratio              └────────────┬─────────┘
+ │ Replay buffer│──────────────────────────────────────────▶ Trainer    │
+ │ window, lag  │                                                       ▼
+ └──────┬───────┘                                            ┌──────────────────┐
+        │ arrival rate, lag                                  │ Evaluator        │
+        ▼                                                    │ arena / h2h      │
+ ┌──────────────┐  pause/resume actors or trainer            └──────────────────┘
+ │ Controller   │
+ └──────────────┘
+```
+
+Step by step:
+
+1. Each actor advances each of its G games to the next leaf that needs the network, collects
+   the G states into one batch, tags it, and sends it. It never waits for another actor.
+2. An inference server coalesces batches from several actors up to `max_batch` or `max_wait`,
+   runs the forward pass, splits the results by actor id into per-actor **inboxes**. It never
+   waits for an actor.
+3. The actor drains its inbox when its scheduling loop comes round, matches results to games
+   by request id, and resumes the searches. Each position is stamped with the weight version
+   that produced its search.
+4. A finished game is written to the replay buffer as **one unit** (all positions, outcome,
+   versions). Half-written games never exist.
+5. The trainer samples from the buffer at the replay ratio and publishes versioned weights to
+   the parameter store at a chosen cadence.
+6. Inference servers and the evaluator pick up new versions, by polling at their own pace or
+   by push on publish (including mid-decode swap for LLM servers; see "Weight pickup").
+7. The controller keeps the generation/training invariant (see "Knobs and invariants").
+
+## Components
+
+| # | Component | Owns | Never does |
+|---|-----------|------|------------|
+| 1 | **Actor** (one per core) | G concurrent games as coroutines; local batch formation; version stamping; writing finished games | wait on another actor; hold network weights |
+| 2 | **Inference server** (one per GPU / TP group / node) | coalescing, forward pass, scatter to inboxes; weight swap | wait on an actor; know what a game or tree is |
+| 3 | **Replay buffer** | sliding window of games; insert / sample / evict; per-position version; lag statistics; compact storage + symmetry sampling (as `training/buffer.py`) | train; decide the replay ratio |
+| 4 | **Trainer** | optimiser state, gradient steps, emitting `(version, weights)` | talk to actors; sample without the controller's budget |
+| 5 | **Parameter store** | canonical versioned weights; publish event; pull and push delivery | block the trainer |
+| 6 | **Controller** | the invariant: samples consumed = replay ratio × positions generated; sampled lag ≤ `max_lag`; pauses whichever side is ahead; lag 0 = sync mode | touch data |
+| 7 | **Evaluator** | arena vs fixed opponents, head-to-head between versions with opening diversity; one game per worker (latency matters here) | run its own network; it uses the inference servers |
+| 8 | **Transport** | request/response framing, actor tags, bounded inboxes (backpressure); shared memory ↔ sockets | leak into any other component's logic |
+| 9 | **Metrics & checkpointing** | throughput per stage, queue depths, inbox occupancy, batch fill, lag histogram; save/resume of buffer + trainer + version + controller counters | — |
+| 10 | **Game & search core** | `Game` API and MCTS with a coroutine interface (yield leaf request, resume with result) | depend on anything above; this is what moves to a compiled language or a vectorised GPU game |
+
+## Protocol between actor and inference server
+
+```
+request  = { actor_id, request_id, n, states[n, ...] , masks[n, A] }
+response = { actor_id, request_id, priors[n, A], values[n], version_start, version_end }
+```
+
+- `actor_id` routes the response to the right inbox; `request_id` resumes the right game.
+- `version_start == version_end` for single-forward-pass evaluation. They differ only when a
+  leaf evaluation is a multi-token generation that spanned a hot weight swap; lag accounting
+  uses both.
+- Inboxes are bounded: an actor cannot have more requests in flight than inbox slots, which is
+  the backpressure mechanism.
+- Single machine: the actor's request region is shared memory; the server reads states in
+  place and writes results back in place, then sets a flag (zero copy). Multi-node: the same
+  message over a socket.
+
+## Weight pickup
+
+- **Pull** (default): a server checks the store between batches and swaps at a batch boundary.
+- **Push**: the store notifies on publish; the server pauses in-flight work, loads, resumes
+  (the vLLM weight-update pattern). For 3B–7B models the transfer should be a GPU-to-GPU
+  broadcast from the trainer; the store still holds the canonical copy for late joiners,
+  evaluators and resume.
+- Publication cadence is a knob and part of lag control; "every step" is not viable at 14 GB
+  per copy.
+
+## Knobs and invariants
+
+| knob | meaning | sync-loop equivalent |
+|------|---------|----------------------|
+| `replay_ratio` r | samples consumed / samples generated; each position is used r times on average | `--passes` (0.5 on Ultimate; AlphaZero ≈ 1) |
+| `window` W | games kept in the buffer; sets how stale targets are (avg age ≈ W/2 regardless of r) | `--window` |
+| `max_lag` | upper bound on the version age of sampled data; 0 = sync mode | implicit: window × 1 iteration |
+| `publish_every` | trainer steps between weight publications | 1 iteration |
+| `G` | games per actor; ≈ round-trip latency / CPU work per simulation to keep a core busy | 1 |
+| `max_batch`, `max_wait` | server coalescing limits | — |
+
+Invariants the controller enforces:
+
+- trainer steps = r × new positions / batch size (trainer pauses when ahead);
+- sampled version lag ≤ `max_lag` (actors pause when ahead);
+- with `max_lag = 0`, `G = 1`, one actor, the system reproduces `training/loop.py` bit for bit
+  (same seeds ⇒ same games, same minibatches, same weights). This is the correctness test, in
+  the spirit of the serial/process-pool parity test we already have.
+
+Three knobs, three effects: the window sets target staleness, the replay ratio sets how hard
+each position is fitted (overfitting lever), the lag bound keeps staleness from drifting when
+generation and training run at independent speeds. AlphaZero training is supervised
+regression on search targets, so staleness costs target quality and value-target drift, not
+gradient correctness (no importance weights needed).
+
+## Why these choices (short)
+
+- **Many games per actor, not one.** One game per actor blocks the core for the whole
+  round trip at every leaf (≈ 15 % busy on Ultimate with a local GPU, < 1 % with a 7B model)
+  and gives batch size 1 per request. Cross-game parallelism hides latency and forms batches
+  at zero cost to search quality. Virtual loss is the second lever and costs quality; it is
+  used only if the required batch size cannot be reached otherwise.
+- **Buffer, not queue.** A queue is replay ratio 1 FIFO; we need a window sampled at a chosen
+  ratio.
+- **Servers never wait on actors.** The GPU is the scarcest resource; an actor that is busy
+  advancing other games must not stall it.
+- **Controller as a component.** Without it, generation and training run at independent
+  speeds and either the trainer overfits the window or lag grows without bound.
+
+## Hardware and staging
+
+Current: a 14-core Mac, a few dollars of Modal credit. First version is single machine with
+the transport layer abstracted. Reference sizes: AlphaZero's net was ≈ 24M parameters and
+it used 5,000 TPUs for self-play against 16 for training; with a 7B model each leaf costs
+≈ 300× more, so simulations per move will be tens, not hundreds.
+
+Test games, in order of difficulty: Connect Four (solved; exact-play diagnostic),
+Othello 6x6 → 8x8 (primary system test; Edax as external reference; OpenSpiel/PGX
+implementations for parity and a vectorised variant), Hex (alternative; no draws, trivially
+vectorisable, MoHex reference), Go 9x9 (stretch).
+
+Build order (proposal): game & search core with the coroutine interface → actor + inference
+server + transport on one machine, parity test in sync mode → replay buffer service and
+controller → parameter store with pull, then push → evaluator and metrics → compiled game
+core → multi-node transport.

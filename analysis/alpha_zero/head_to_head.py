@@ -33,15 +33,27 @@ def _net(path):
     return _NETS[path]
 
 
-def play_one(game_name, a_path, b_path, sims_a, sims_b, i, seed):
-    from agents import AlphaZeroAgent, play_game
+def play_one(game_name, a_path, b_path, sims_a, sims_b, i, seed, temp_moves=0):
+    """One game; returns the outcome from A's view. With ``temp_moves`` > 0 both agents sample
+    their first ``temp_moves`` plies from the visit counts (temperature 1) so that two
+    deterministic agents do not replay the same two games over and over."""
+    from agents import AlphaZeroAgent
     from games import make_game
     game = make_game(game_name)
     a = AlphaZeroAgent(_net(a_path), sims_a, seed=seed)
     b = AlphaZeroAgent(_net(b_path), sims_b, seed=seed + 1)
-    if i % 2 == 0:
-        outcome, _ = play_game(game, {1: a, -1: b}); return int(outcome)
-    outcome, _ = play_game(game, {1: b, -1: a}); return int(-outcome)
+    agents = {1: a, -1: b} if i % 2 == 0 else {1: b, -1: a}
+    state = game.initial_state()
+    for ag in agents.values():
+        ag.reset()
+    ply = 0
+    while not state.is_terminal:
+        ag = agents[state.player]
+        ag.temperature = 1.0 if ply < temp_moves else 0.0
+        action, _ = ag.act(game, state)
+        state = game.next_state(state, action)
+        ply += 1
+    return int(state.outcome) if i % 2 == 0 else int(-state.outcome)
 
 
 def main(argv=None):
@@ -52,13 +64,15 @@ def main(argv=None):
     ap.add_argument("--sims-a", type=int, default=None); ap.add_argument("--sims-b", type=int, default=None)
     ap.add_argument("--games", type=int, default=100)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--temp-moves", type=int, default=0,
+                    help="sample the first N plies from the visit counts (temperature 1); 0 = greedy throughout")
     ap.add_argument("--workers", type=int, default=None)
     args = ap.parse_args(argv)
     sa, sb = args.sims_a or args.sims, args.sims_b or args.sims
     workers = args.workers or int(os.environ.get("AZ_WORKERS") or 0) or os.cpu_count()
     t0 = time.time(); tally = {"wins": 0, "draws": 0, "losses": 0}
     with ProcessPoolExecutor(workers, initializer=_init) as ex:
-        futs = [ex.submit(play_one, args.game, args.a, args.b, sa, sb, i, args.seed * 1_000_003 + 2 * i) for i in range(args.games)]
+        futs = [ex.submit(play_one, args.game, args.a, args.b, sa, sb, i, args.seed * 1_000_003 + 2 * i, args.temp_moves) for i in range(args.games)]
         for k, f in enumerate(as_completed(futs), 1):
             o = f.result(); tally["wins" if o == 1 else "draws" if o == 0 else "losses"] += 1
             if k % max(1, args.games // 10) == 0 or k == args.games:
@@ -69,7 +83,8 @@ def main(argv=None):
     print(f"{la} ({sa} sims) vs {lb} ({sb} sims): W {tally['wins']} D {tally['draws']} L {tally['losses']}  "
           f"score {score:.2f} (A's view, SE ~{(0.5 / n ** 0.5):.2f})  in {time.time() - t0:.0f}s")
     PLOTS.mkdir(parents=True, exist_ok=True)
-    out = PLOTS / f"h2h_{args.game}_{Path(args.a).parent.name}_{Path(args.a).stem}_vs_{Path(args.b).parent.name}_{Path(args.b).stem}_g{n}.json"
+    stem = f"h2h_{args.game}_{Path(args.a).parent.name}_{Path(args.a).stem}_vs_{Path(args.b).parent.name}_{Path(args.b).stem}_g{n}"
+    out = PLOTS / (stem + (f"_t{args.temp_moves}" if args.temp_moves else "") + ".json")
     out.write_text(json.dumps({**vars(args), **tally, "score_a": score}, indent=1))
     print("saved", out)
 

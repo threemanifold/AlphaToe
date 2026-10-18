@@ -15,10 +15,20 @@
     of the 1000-game dataset. Also test the search root value as the value target.
 - id: 3
   title: Decide whether to resume uttt_9 with a bigger game pool
-  status: doing  # uttt_10 = uttt_9 resumed locally from it 91 (it80 vs it90 tied vs 3200-sim MCTS at 0.64; it90 won head-to-head), 800 games/iter, window 30, arena 50 games vs 1600-sim MCTS; overnight 2026-10-18
+  status: done  # uttt_10 = uttt_9 resumed locally from it 91 (it80/it90 tied 0.64 vs 3200-sim MCTS over 100 games; it90 won head-to-head), 800 games/iter, window 30 (~1.24M positions / 809 MB), 14 workers, 4.5 min/iteration, stopped at it 203 on 2026-10-18 09:30
   details: >
-    Resume allows changing --games (e.g. 800/iter) and adding an LR step-down when held-out
-    losses stall. Cost ~9 min/iteration on Modal's 32-core tier; weigh against remaining credit.
+    Result: doubling the pool kept both held-out losses falling with no overfitting gap for
+    112 more iterations. Per 20-iteration windows, held-out value MSE 0.45 (it 72-91) ->
+    0.42 / 0.40 / 0.37 / 0.35 / 0.35 / 0.35 (it 92-203); policy KL gap 0.37 -> 0.34 / 0.33 /
+    0.31 / 0.30 / 0.29 / 0.29. Arena vs 1600-sim MCTS (50 games, every 5): +0.50 at it 95
+    -> +0.80 by 130 -> +0.88..+1.00 from it 170 on (+0.92 at 200). Self-play draw rate rose
+    0.45 -> 0.57, game length 52 plies. Both losses were still improving slowly (~0.01/20 it)
+    when stopped; the value head is the slower one. Strength (100 games, az 400 sims):
+    vs 1600-sim MCTS uttt_9 it90 0.75 -> uttt_10 it150 0.94 -> it200 0.96 (0 losses);
+    vs 3200-sim MCTS 0.64 -> 0.87 -> 0.92. Head-to-head it200 vs uttt_9 it90 with 6
+    sampled opening plies: 77 W / 16 D / 7 L (score 0.85); fully greedy play collapses to
+    2 distinct games (50/50, whoever is X wins), hence the new --temp-moves option.
+    Plots: analysis/alpha_zero/plots/vs_mcts_ultimate_u9_u10_az400_g100.png, checkpoints/uttt_10/curves.png.
 - id: 4
   title: Profile self-play to find the per-simulation bottleneck
   status: todo

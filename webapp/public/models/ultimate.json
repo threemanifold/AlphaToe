@@ -1,5 +1,5 @@
 {
- "name": "AlphaToe",
+ "name": "AlphaToe (uttt_10 iter 200)",
  "game": "ultimate",
  "arch": "mlp",
  "obs_shape": [
@@ -101,8 +101,8 @@
   }
  ],
  "source": {
-  "checkpoint": "checkpoints/uttt_6/iter_060.pt",
-  "iteration": 60,
-  "run": "uttt_6"
+  "checkpoint": "checkpoints/uttt_10/iter_200.pt",
+  "iteration": 200,
+  "run": "uttt_10"
  }
 }

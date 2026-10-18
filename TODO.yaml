@@ -49,5 +49,5 @@
   details: >
     Browser app in webapp/: play Ultimate TicTacToe (and TicTacToe) against the trained agent,
     inspection mode with animated search tree and network internals, selectable simulation
-    budget and animation speed. Uses an exported MLP checkpoint; next: export uttt_9/iter_090.pt
-    (uv run python webapp/tools/export_model.py ...) and regenerate the parity fixtures.
+    budget and animation speed. Ultimate model = uttt_10/iter_200 (exported 2026-10-18 with
+    webapp/tools/export_model.py; parity fixtures regenerated, 20 tests pass).

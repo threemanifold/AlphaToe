@@ -18,13 +18,17 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Generator
 
 import numpy as np
 
-from games.base import Game
+from games.base import Game, State
 from .selfplay import GameRecord, game_seed, selfplay_game
 from .transport import ActorEndpoint, Response
+
+
+# a self-play game coroutine: yields the state to evaluate, resumed with (priors, value, version)
+GameGen = Generator[State, tuple[np.ndarray, float, int], GameRecord]
 
 
 @dataclass
@@ -60,7 +64,7 @@ class Actor:
         self.stats = ActorStats()
         self._next_game = 0
 
-    def _new_game(self):
+    def _new_game(self) -> tuple[GameGen, State]:
         j = self._next_game
         self._next_game += 1
         gen = selfplay_game(self.game, self.cfg.n_simulations, self.cfg.c, self.cfg.dirichlet_alpha,
@@ -73,7 +77,8 @@ class Actor:
         t0 = time.time()
         n_slots = cfg.games if n_games is None else min(cfg.games, n_games)
         # slot -> (generator, pending state); group g owns slots g, g+groups, ...
-        gens, pending = {}, {}
+        gens: dict[int, GameGen] = {}
+        pending: dict[int, State] = {}
         for s in range(n_slots):
             gens[s], pending[s] = self._new_game()
         in_flight: dict[int, list[int]] = {}   # request_id -> slots in that batch
@@ -112,7 +117,9 @@ class Actor:
         st.t_total += time.time() - t0
         return st
 
-    def _absorb(self, r: Response, slots: list[int], gens, pending, busy, n_games, stop):
+    def _absorb(self, r: Response, slots: list[int], gens: dict[int, GameGen], pending: dict[int, State],
+                busy: set[int], n_games: int | None, stop: Callable[[], bool] | None) -> None:
+        """Feed one response into the games of ``slots``; finished games go to the sink and are replaced."""
         st = self.stats
         for k, s in enumerate(slots):
             busy.discard(s)

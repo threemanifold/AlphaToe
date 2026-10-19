@@ -10,8 +10,12 @@ Pure state, no process. Two counters and two bounds:
 * ``trainer_version - actor_version <= max_version_lag`` is the generation bound. Actors
   holding weights older than that stop until they have reloaded. ``None`` = unbounded.
 
-Samples are counted when they are drawn from the buffer, so a learner that keeps a few
-batches prefetched is a few batches ahead of the count; that is deliberate and small.
+Two optional guards for the free-running driver: ``min_positions`` holds the trainer until
+the buffer has something to learn from, and ``max_owed_batches`` is the brake on the other
+side: when the trainer falls that far behind the budget, generation pauses (the replay
+process stops taking games, the actors block on the full ingest queue) so positions do not
+leave the window under-trained. Samples are counted when they are granted, so a learner
+that keeps a few batches prefetched is a few batches ahead of the count; deliberate and small.
 
 The synchronous loop is a *phasing* of the same components (play N games, then train, then
 publish), not a value of these bounds: its data staleness is set by the window, its
@@ -27,6 +31,8 @@ class ControllerConfig:
     replay_ratio: float                 # samples consumed per position generated
     batch_size: int
     max_version_lag: int | None = None  # actors may be at most this many versions behind the trainer
+    min_positions: int = 0              # the trainer waits until the buffer holds this many positions
+    max_owed_batches: int | None = None # generation pauses while the trainer is this many batches behind
 
 
 class Controller:
@@ -57,6 +63,16 @@ class Controller:
 
     def trainer_may_step(self) -> bool:
         return self.steps_available() >= 1
+
+    @property
+    def generation_blocked(self) -> bool:
+        """True while the trainer is more than ``max_owed_batches`` behind the budget."""
+        cap = self.cfg.max_owed_batches
+        return cap is not None and self.samples_owed > cap * self.cfg.batch_size
+
+    def counters(self) -> dict:
+        return {"positions_generated": self.positions_generated, "samples_consumed": self.samples_consumed,
+                "samples_owed": float(self.samples_owed), "trainer_version": self.trainer_version}
 
     def actor_may_generate(self, actor_version: int) -> bool:
         lag = self.cfg.max_version_lag

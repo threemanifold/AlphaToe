@@ -114,10 +114,10 @@ Step by step:
 | 3 | **Replay buffer** (own process) | sliding window of games; insert / sample / evict; per-position version; lag statistics; compact storage + symmetry augmentation at sampling time (as `training/buffer.py`); serves ready-to-train minibatches to each learner over that learner's own pipe | train; decide the replay ratio |
 | 4 | **Trainer** | optimiser state, gradient steps, emitting `(version, weights)` | talk to actors; sample without the controller's budget |
 | 5 | **Parameter store** (a directory + shared version counter, not a process) | canonical versioned weights, version inside the file; publish; pull at batch boundaries, later push (notify, GPU-to-GPU) | block the trainer |
-| 6 | **Controller** (pure bookkeeping) | the budget: samples consumed = replay ratio × positions generated; the generation bound: actors at most `max_version_lag` versions behind the trainer; pauses whichever side is ahead | touch data |
+| 6 | **Controller** (pure bookkeeping, lives inside the replay process) | the budget: samples consumed = replay ratio × positions generated, enforced by granting minibatches only when owed, in rounds across learners; the brake: generation pauses when the trainer is `max_owed_batches` behind; the generation bound (`max_version_lag`) is checked by the servers against the store | touch data; run as a process |
 | 7 | **Evaluator** | arena vs fixed opponents, head-to-head between versions with opening diversity; one game per worker (latency matters here) | run its own network; it uses the inference servers |
 | 8 | **Transport** | request/response framing, actor tags, bounded inboxes (backpressure); shared memory ↔ sockets | leak into any other component's logic |
-| 9 | **Metrics & checkpointing** | throughput per stage, queue depths, inbox occupancy, batch fill, lag histogram; save/resume of buffer + trainer + version + controller counters | — |
+| 9 | **Metrics & checkpointing** | every process emits cumulative snapshots on a timer (`async_az/stats.py`); the driver differences them per publish cycle: throughput per stage, idle shares, batch fill, lag statistics, budget; save/resume of buffer + trainer + version + controller counters | — |
 | 10 | **Game & search core** | `Game` API and MCTS with a coroutine interface (yield leaf request, resume with result) | depend on anything above; this is what moves to a compiled language or a vectorised GPU game |
 
 ## Protocol between actor and inference server
@@ -155,15 +155,20 @@ response = { actor_id, request_id, priors[n, A], values[n], version_start, versi
 |------|---------|----------------------|
 | `replay_ratio` r | samples consumed / samples generated; each position is used r times on average | `passes × window` (steps are computed over the whole window every iteration: 0.5 × 30 = 15 on uttt_10; AlphaZero ≈ 1) |
 | `window` W | games kept in the buffer; sets how stale targets are (avg age ≈ W/2 regardless of r) | `--window × games_per_iter` |
-| `max_version_lag` | how many versions behind the trainer an actor may still generate with | 0 by phasing: actors never play while the trainer trains |
+| `max_version_lag` | how many versions behind the trainer a server may still answer with (checked by the server; with pull at every round boundary it only bites when a load fails) | 0 by phasing: actors never play while the trainer trains |
+| `max_owed_batches` | how far the trainer may fall behind the budget before generation pauses (the replay process stops taking games; actors block on the full ingest queue) | — (phasing) |
+| `min_positions` | buffer size before the trainer's first step | games_per_iter × game length |
 | `publish_every` | trainer steps between weight publications | 1 iteration |
 | `G` | games per actor; ≈ round-trip latency / CPU work per simulation to keep a core busy | 1 |
 | `max_batch`, `max_wait` | server coalescing limits | — |
 
-Invariants the controller enforces:
+Invariants enforced:
 
-- trainer steps = r × new positions / batch size (trainer pauses when ahead);
-- actor weights ≤ `max_version_lag` behind the trainer (actors pause when ahead);
+- trainer steps = r × new positions / batch size (trainer pauses when ahead; the replay
+  process simply does not answer its batch request until it is owed);
+- generation pauses when the trainer is more than `max_owed_batches` behind;
+- server weights ≤ `max_version_lag` behind the trainer (the server stops answering until it
+  has reloaded; its actors block on their inboxes);
 - the synchronous phasing reproduces `training/loop.py` bit for bit (same seeds ⇒ same games,
   same minibatches, same weights) for any G, K, number of actors and servers, in one process
   or many, when the server evaluates one state per forward pass (`tests/test_sync_loop.py`).
@@ -203,9 +208,9 @@ vectorisable, MoHex reference), Go 9x9 (stretch).
 Build order: game & search core with the coroutine interface (step 1, done) → protocol and
 queue transport (step 2, done) → actor + inference server, throughput (step 3, done) → replay
 buffer process, parameter store with pull, controller, sync driver with the parity test
-(step 4, done) → transport v2 (per-pair pipes, shared-memory payload) → async driver,
-periodic metrics, first async run (step 5) → evaluator → push weights → compiled game core →
-multi-node transport.
+(step 4, done) → async driver, periodic metrics, steady-state benchmark, first async run
+(step 5, done) → transport v2 (per-pair pipes, shared-memory payload; after discussion) →
+evaluator → push weights → compiled game core → multi-node transport.
 
 ## Step 4 (2026-10-19): the loop rebuilt from the components
 
@@ -232,6 +237,81 @@ multi-node transport.
 - Trap recorded: with `spawn`, the parent must keep every queue/semaphore it hands to a child
   referenced until the child has imported and opened it by name; `Process.start()` drops the
   parent's references to the arguments.
+
+## Step 5 (2026-10-19): the free-running driver
+
+- `async_az/async_loop.py`: `train_async(cfg)`. Actors play forever on whatever version
+  their server holds, the replay process inserts games on arrival, servers pull at every
+  round boundary, the trainer (the driver process) receives a batch, steps, and publishes
+  every `publish_every` steps until a step or wall-clock budget is spent. Metrics per
+  published version; a resume bundle every `ckpt_every` versions.
+- Controller placement: inside the replay process (`run_replay_process(controller=...)`).
+  It sees every position that enters and every batch that leaves, so the budget is a local
+  inequality: a sample request is queued and answered only when owed, in *rounds* (one
+  batch to every connected learner or none), so data-parallel learners agree on their step
+  count by construction. The trainer never asks permission; its request just takes longer.
+  Learners stay symmetric, no new shared state, and it degrades to a network service with the
+  rest of the replay service on several nodes. The brake on the other side is
+  `max_owed_batches`: when the trainer is that far behind, the service stops taking games
+  and the actors block on the full ingest queue. `max_version_lag` is checked by each server
+  against the store (it refuses to answer until reloaded); with pull at every round boundary
+  it only bites when a load fails.
+- `async_az/stats.py`: `Snapshot`, `Reporter`, `StatsLog`. Every process emits cumulative
+  counters on a timer, checked at the top of its own loop; every blocking wait is bounded by
+  the report period so a stalled process still reports. Step-based emission was rejected:
+  the loops' steps differ in meaning and rate by orders of magnitude and the rate depends on
+  load (an idle server round takes microseconds), and a process blocked in a wait does not
+  step. Cumulative counters, never deltas: the collector differences consecutive snapshots.
+- Steady-state benchmark mode (`throughput.py --steady WARMUP WINDOW`): slots always
+  refilled, numbers are snapshot differences over the window; the fixed-count tables above
+  include a ramp-down tail where slots empty one by one.
+- Trap recorded: a child with unflushed `mp.Queue` puts blocks at exit until a reader takes
+  them, and its feeder thread holds the queue's write lock meanwhile, so every other writer
+  of that queue blocks too. It bit at shutdown with 8 actors: the actors' last requests
+  (17 KB each on Ultimate) overflowed the 64 KB request pipe after the servers had stopped
+  on the same event. Shutdown order is therefore: stop the actors and let them exit while
+  the servers still drain requests, the replay process the ingest queue and the collector
+  the reports; then stop the replay service and the servers. One actor never hit it (two
+  requests fit in the pipe), which is why the fixed-count benchmark never showed it.
+
+**Step 5 (2026-10-19), steady state (10 s warm-up, 30 s window, slots always refilled),
+Ultimate, 100 sims, MLP 3x512, queue transport:**
+
+| actors | servers | config | games/s | pos/s | actor idle | server idle / transport / forward | mean batch |
+|---|---|---|---|---|---|---|---|
+| 1 | 1 | G=48, K=2 | 1.82 | 104 | 12 % | 67 / 24 / 8 % | 46 |
+| 1 | 1 | G=48, K=4 | 1.75 | 100 | 11 % | 61 / 30 / 8 % | 40 |
+| 4 | 1 | G=32, K=2 | 6.82 | 381 | 22 % | 8 / 56 / 35 % | 28 |
+| 4 | 2 | G=32, K=2 | 6.22 | 347 | 22 % | 35 / 45 / 20 % | 28 |
+| 8 | 1 | G=32, K=2 | 8.60 | 492 | 46 % | 24 / 37 / 38 % | 40 |
+| 8 | 2 | G=32, K=2 | 8.59 | 492 | 47 % | 40 / 37 / 22 % | 38 |
+
+Same picture as the fixed-count tables, with the tail removed: one actor is 1.3× the serial
+loop here (the fixed-count 2.2 was flattered by the single-actor server having the machine
+to itself; this run shared it with nothing either, so the difference is run-to-run noise of
+about 15 %, which is the resolution of a 30 s window). Eight actors plateau at 8.6 games/s with
+the actors idle half the time and a second server changing nothing: the shared request queue
+again. Transport v2 is the next thing to measure against this table.
+
+**First async run (2026-10-19), Ultimate, 8 min wall clock each, same machine, scored on the
+fixed 1000-game dataset from uttt_8 it90 (400-sim targets):** MLP 2x256, 100 sims, batch 256,
+window 1500 games, replay ratio 4 (serial: 100 games/iteration, window 15, passes 4/15).
+
+| | processes | positions generated | steps | games/s | held-out policy CE | held-out value MSE |
+|---|---|---|---|---|---|---|
+| serial loop | 12 self-play workers, each with its own net | 359k | 5021 | 14.4 | 1.886 | 0.648 |
+| async driver | 8 actors (G=32, K=2), 2 servers, replay, trainer | 224k | 3500 | 9.7 | 1.914 | 0.634 |
+
+Same learning per wall clock within noise, from 60 % more data on the serial side. The
+async budget held exactly (3500 steps = 4 × 224k / 256); the trainer waited 96 % of the
+time, the actors 44 %, the servers were idle 53 %: the shared request queue is the limit,
+as the steady-state table says, and on a CPU-only box 12 workers each running their own
+small net simply have no transport. Lag statistics behaved: mean sampled age 13–14
+versions at a publish every 50 steps, i.e. about a window's worth. Found on the way: the
+replay process spent 6.5 ms per minibatch re-concatenating the whole window because every
+game arrival invalidated the buffer's cached view (the serial loop only inserts between
+iterations); sampling now gathers rows block by block when insertions are interleaved
+(`training/buffer.py`), identical values, no concatenation.
 
 ## Measurements
 

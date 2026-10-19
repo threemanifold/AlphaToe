@@ -25,6 +25,7 @@ import numpy as np
 
 from games.base import Game, State
 from .selfplay import GameRecord, game_seed, selfplay_game
+from .stats import Reporter, counters
 from .transport import ActorEndpoint, Response
 
 
@@ -66,6 +67,14 @@ class Actor:
         self._next_game = 0                 # games started over the actor's life (default seeding)
         self._run_games: list[tuple[int, int]] | None = None
         self._run_started = 0
+        self._t0: float | None = None
+
+    def snapshot(self) -> dict:
+        """Cumulative counters, with the running time of the current ``run`` included."""
+        d = counters(self.stats)
+        if self._t0 is not None:
+            d["t_total"] += time.time() - self._t0
+        return d
 
     def _new_game(self) -> tuple[GameGen, State, int]:
         """Next game of the current run: ``(generator, first pending state, game index)``."""
@@ -82,15 +91,19 @@ class Actor:
 
     def run(self, n_games: int | None = None, stop: Callable[[], bool] | None = None,
             on_block: Callable[[], None] | None = None,
-            games: list[tuple[int, int]] | None = None) -> ActorStats:
+            games: list[tuple[int, int]] | None = None, reporter: Reporter | None = None) -> ActorStats:
         """Play until ``n_games`` finished (or ``stop()`` is true). Finished games go to ``sink``.
 
         ``games``: explicit ``(index, seed)`` pairs to play instead of the actor's own seeding
         (the sync driver hands out the serial loop's seeds this way). ``on_block`` is called
         whenever the actor is about to block on its inbox; a single-process setup passes the
-        inference server's ``step`` here so the server runs exactly when the actor cannot."""
+        inference server's ``step`` here so the server runs exactly when the actor cannot.
+        ``stop()`` is checked at the top of every loop: a true value abandons the games in
+        flight (they are not recorded). ``reporter`` emits a snapshot every period; the inbox
+        wait is bounded by that period so a stalled actor still reports."""
         cfg, ep, st = self.cfg, self.ep, self.stats
-        t0 = time.time()
+        self._t0 = t0 = time.time()
+        rep = reporter or Reporter(None, "actor", ep.actor_id)
         self._run_games, self._run_started = games, 0
         n_games = len(games) if games is not None else n_games
         n_slots = cfg.games if n_games is None else min(cfg.games, n_games)
@@ -122,6 +135,9 @@ class Actor:
         # that hides latency is between absorbing one group's answer here and the server working
         # on the other groups' requests meanwhile.
         while gens:
+            rep.maybe(self.snapshot)
+            if stop is not None and stop():
+                break
             for g in groups:
                 post(g)
             if not in_flight:   # unreachable while games are alive (every live slot is busy or just posted);
@@ -129,12 +145,14 @@ class Actor:
             if on_block is not None:
                 on_block()
             t = time.time()
-            responses = ep.wait(timeout=None)
+            responses = ep.wait(timeout=rep.every if rep.enabled else None)
             st.t_wait += time.time() - t
             for r in responses:
                 self._absorb(r, in_flight.pop(r.request_id), gens, pending, index, busy, n_games, stop)
         st.t_total += time.time() - t0
+        self._t0 = None
         self._run_games = None
+        rep.final(self.snapshot)
         return st
 
     def _absorb(self, r: Response, slots: list[int], gens: dict[int, GameGen], pending: dict[int, State],
@@ -161,19 +179,23 @@ class Actor:
 
 
 def run_actor_process(game_name: str, endpoint: ActorEndpoint, config: ActorConfig, seed: int,
-                      n_games: int | None, sink_queue, stats_queue=None, cmd_queue=None):
+                      n_games: int | None, sink_queue, stats_queue=None, cmd_queue=None,
+                      stop_event=None, report_queue=None, report_every: float = 1.0):
     """Process entry point: finished ``GameRecord``s go to ``sink_queue``.
 
-    Without ``cmd_queue``: one run of ``n_games`` (``None`` = forever), stats at the end.
-    With ``cmd_queue``: a persistent actor serving commands until ``("stop",)``:
+    Without ``cmd_queue``: one run of ``n_games`` (``None`` = until ``stop_event``), stats at
+    the end. With ``cmd_queue``: a persistent actor serving commands until ``("stop",)``:
     ``("play", [(index, seed), ...])`` plays exactly those games, ``("run", n)`` plays ``n`` of
-    its own; stats are reported after each command as ``(actor_id, ActorStats)``."""
+    its own; stats are reported after each command as ``(actor_id, ActorStats)``.
+    ``report_queue``: periodic ``Snapshot``s (see ``stats.py``)."""
     import torch
     torch.set_num_threads(1)
     from games import make_game
     actor = Actor(make_game(game_name), endpoint, config, seed, sink_queue.put)
+    rep = Reporter(report_queue, "actor", endpoint.actor_id, report_every)
+    stop = stop_event.is_set if stop_event is not None else None
     if cmd_queue is None:
-        stats = actor.run(n_games)
+        stats = actor.run(n_games, stop=stop, reporter=rep)
         if stats_queue is not None:
             stats_queue.put((endpoint.actor_id, stats))
         return

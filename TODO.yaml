@@ -64,6 +64,10 @@
     writers and caps 8 actors at ~8 games/s, per-pair pipes do not); step 4 game-granular replay
     buffer + replay process (per-learner pipes, prefetch), ParameterStore (versioned files, shared
     version, server pull), Controller (replay-ratio budget, generation lag bound), sync driver in
-    local and mp modes, bit-for-bit parity with training/loop.py (tests/test_sync_loop.py).
-    Next: transport v2 (per-pair pipes, shared-memory payload) after discussion; step 5 async
-    driver on the controller's rate invariant, periodic metrics, first async run on Ultimate.
+    local and mp modes, bit-for-bit parity with training/loop.py (tests/test_sync_loop.py);
+    step 5 async driver (async_az/async_loop.py: controller inside the replay process grants
+    minibatches on the budget in rounds across learners, owed cap brakes generation, servers check
+    the lag bound, every process emits cumulative snapshots on a timer, steady-state benchmark
+    mode), first async run on Ultimate vs the serial loop at equal wall clock.
+    Next: transport v2 (per-pair pipes, shared-memory payload) after discussion; then evaluator,
+    push weights, compiled game core, multi-node.

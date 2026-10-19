@@ -14,6 +14,12 @@ ask for minibatches over their own pipe (one writer, one reader, no shared lock)
 ready-to-train float32 arrays back, so sampling and augmentation happen on the service's
 core, not the learner's. ``PrefetchSampler`` keeps a few requests in flight so the learner
 never waits on the round trip; it plugs into ``Trainer.train`` as the sampler.
+
+The controller lives here (step 5): the service sees every position that enters and every
+batch that leaves, so the training budget is a local inequality. With a ``ControllerConfig``
+a sample request is answered only when it is owed, in *rounds* (one batch to every connected
+learner, or none), so data-parallel learners agree on their step count by construction. The
+learner does not ask permission: its request just takes longer when nothing is owed.
 """
 from __future__ import annotations
 
@@ -26,7 +32,9 @@ import numpy as np
 
 from games.base import Game
 from training.buffer import ReplayBuffer
+from .controller import Controller, ControllerConfig
 from .selfplay import GameRecord
+from .stats import Reporter
 
 
 class GameReplayBuffer(ReplayBuffer):
@@ -128,6 +136,11 @@ class ReplayClient:
     def info(self, current_version: int | None = None) -> dict:
         return self._call("info", current_version)
 
+    def published(self, version: int) -> dict:
+        """Tell the service (its controller and lag statistics) that ``version`` is the trainer's
+        newest; returns ``info(version)``."""
+        return self._call("published", version)
+
     def commit(self, n_games: int) -> dict:
         """Staged mode: wait for ``n_games`` staged games, insert them in index order, and return
         them as fresh arrays ``{obs, policy, mask, z, outcomes}`` (the serial loop's held-out set)."""
@@ -145,11 +158,18 @@ class PrefetchSampler:
     """``sample(batch_size, rng)`` for ``Trainer.train`` with ``depth`` requests kept in flight.
     ``plan(steps)`` caps the requests of the coming ``train`` call so that exactly ``steps``
     batches are drawn (no leftover prefetched batch, and the service RNG sequence stays equal
-    to a single-process run)."""
+    to a single-process run).
 
-    def __init__(self, client: ReplayClient, depth: int = 2):
+    ``on_wait`` (optional) is called every ``wait_timeout`` seconds while a batch is not there
+    yet (the async driver checks its processes are alive); ``t_wait`` accumulates that time,
+    which is the learner's idle time: waiting for the budget, i.e. for the actors."""
+
+    def __init__(self, client: ReplayClient, depth: int = 2, on_wait=None, wait_timeout: float = 1.0):
         self.client, self.depth = client, depth
         self.to_request: int | None = None
+        self.on_wait, self.wait_timeout = on_wait, wait_timeout
+        self.t_wait = 0.0
+        self.batches = 0
 
     def plan(self, steps: int) -> None:
         self.to_request = steps
@@ -160,6 +180,12 @@ class PrefetchSampler:
             c.request(batch_size)
             if self.to_request is not None:
                 self.to_request -= 1
+        t = time.time()
+        while not c.conn.poll(self.wait_timeout):
+            if self.on_wait is not None:
+                self.on_wait()
+        self.t_wait += time.time() - t
+        self.batches += 1
         return c.receive()
 
 
@@ -173,14 +199,25 @@ def _fresh_arrays(records: list[GameRecord]) -> dict:
 
 
 def run_replay_process(game_name: str, window: int, augment: bool, seed: int, ingest_queue,
-                       conns: list[Connection], staged: bool = False, poll: float = 0.001):
+                       conns: list[Connection], staged: bool = False, poll: float = 0.001,
+                       controller: ControllerConfig | None = None, report_queue=None,
+                       report_every: float = 1.0):
     """Process entry point. ``ingest_queue``: finished ``GameRecord``s from the actors.
     ``conns``: one pipe end per learner. ``staged``: hold arriving games until a learner's
-    ``commit(n)`` inserts them in index order (sync mode); otherwise insert on arrival."""
+    ``commit(n)`` inserts them in index order (sync mode); otherwise insert on arrival.
+    ``controller``: grant minibatches on the training budget (see the module docstring);
+    without it every sample request is answered at once. ``report_queue``: periodic
+    ``Snapshot``s of the buffer and controller counters."""
     from games import make_game
     buf = GameReplayBuffer(make_game(game_name), window, augment)
     rng = np.random.default_rng(seed)
     staging: list[GameRecord] = []
+    ctl = Controller(controller) if controller is not None else None
+    current_version = 0
+    t_sample = 0.0
+    rounds = 0
+    pending: dict[Connection, deque[int]] = {}    # per learner: queued sample requests awaiting the budget
+    rep = Reporter(report_queue, "replay", 0, report_every)
 
     def ingest() -> None:
         while True:
@@ -192,20 +229,67 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
                 staging.append(rec)
             else:
                 buf.add_game(rec)
+                if ctl is not None:
+                    ctl.on_generated(len(rec.samples))
+
+    def sample(bs: int):
+        nonlocal t_sample
+        t = time.time()
+        out = buf.sample(bs, rng)
+        t_sample += time.time() - t
+        return out
+
+    def info() -> dict:
+        d = buf.lag_stats(current_version)
+        if ctl is not None:
+            d.update(ctl.counters(), generation_blocked=ctl.generation_blocked)
+        return d
+
+    def snapshot() -> dict:
+        d = {k: v for k, v in info().items() if isinstance(v, (int, float))}
+        d.update(t_sample=t_sample, rounds=rounds, pending=sum(len(q) for q in pending.values()))
+        return d
+
+    def grant() -> None:
+        """One round: every live learner has a request queued and the budget covers them all."""
+        nonlocal rounds
+        if ctl is None or not live or not all(pending.get(c) for c in live):
+            return
+        need = sum(pending[c][0] for c in live)
+        if ctl.samples_owed < need or len(buf) < max(ctl.cfg.min_positions, 1):
+            return
+        for c in live:
+            bs = pending[c].popleft()
+            c.send(sample(bs))
+            ctl.on_consumed(bs)
+        rounds += 1
 
     live = list(conns)
     while live:
-        ingest()
+        rep.maybe(snapshot)
+        if ctl is None or not ctl.generation_blocked:
+            ingest()
         for c in wait(live, timeout=poll):
             try:
                 cmd, arg = c.recv()
             except EOFError:
                 live.remove(c)
+                pending.pop(c, None)
                 continue
             if cmd == "sample":
-                c.send(buf.sample(arg, rng))
+                if ctl is None:
+                    c.send(sample(arg))
+                else:
+                    pending.setdefault(c, deque()).append(arg)
             elif cmd == "info":
-                c.send(buf.lag_stats(arg if arg is not None else 0))
+                if arg is not None:
+                    current_version = arg
+                c.send(info())
+            elif cmd == "published":
+                current_version = arg
+                if ctl is not None:
+                    ctl.on_published(arg)
+                c.send(info())
             elif cmd == "commit":
                 while len(staging) < arg:
                     time.sleep(poll)
@@ -219,5 +303,8 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
                 c.send(buf.state())
             elif cmd == "stop":
                 live.remove(c)
+                pending.pop(c, None)
             else:
                 raise ValueError(f"unknown replay command {cmd!r}")
+        grant()
+    rep.final(snapshot)

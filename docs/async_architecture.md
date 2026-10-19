@@ -206,20 +206,78 @@ core → multi-node transport.
 
 ## Measurements
 
-**Step 3 (2026-10-19), Ultimate, 100 sims, MLP 3x512 on CPU, server in its own process,
-queue transport, 48 games per actor** (`analysis/async_az/throughput.py`):
+All on the 14-core Mac (10 performance cores), Ultimate, 100 sims, MLP 3x512 on CPU, queue
+transport (`MPTransport`), 48 games per actor (so G is capped at 48 live games),
+`analysis/async_az/throughput.py`. "Server idle / transport / forward" splits a server
+process's time into rounds that found nothing, pickling + unpickling + splitting, and the
+forward pass. Actor idle is time blocked on the inbox with nothing to advance.
+
+**Step 3a (2026-10-19), one actor, one server: how many games hide the round trip?**
 
 | config | games/s | actor idle | mean batch |
 |---|---|---|---|
 | serial loop (reference) | 1.35 | – | – |
-| 1 actor, G=1, K=1 | 0.71 | 69 % | 1.0 |
-| 1 actor, G=8, K=2 | 1.60 | 34 % | 7.0 |
-| 1 actor, G=32, K=2 | 2.13 | 18 % | 23 |
-| 1 actor, G=64, K=2 | 2.24 | 12 % | 37 |
-| 1 actor, G=64, K=4 | 2.25 | 9 % | 25 |
-| 2 actors, G=32, K=2 | 3.88 | 15 % | 17 |
+| G=1, K=1 | 0.71 | 69 % | 1.0 |
+| G=8, K=2 | 1.60 | 34 % | 7.0 |
+| G=32, K=2 | 2.13 | 18 % | 23 |
+| G=48, K=2 | 2.24 | 12 % | 37 |
+| G=48, K=4 | 2.25 | 9 % | 25 |
 
 One game per actor halves throughput (the core waits on every round trip); ~8 games recover
-the serial speed; 32–64 games give 1.6× serial on one core because the forward pass moves
-to the server process. Remaining idle time at large G is the per-request cost of the queue
-transport (pickling, pipes), which is what the shared-memory variant would remove.
+the serial speed; 32–48 games give 1.6× serial on one core because the forward pass moves
+to the server process.
+
+**Step 3b (2026-10-19), K sweep and server time split, one actor:**
+
+| config | games/s | actor idle | server idle / transport / forward | mean batch | requests |
+|---|---|---|---|---|---|
+| G=48, K=2 | 1.91 | 13 % | 55 / 34 / 11 % | 33 | 12.5k |
+| G=48, K=8 | 1.91 | 7 % | 32 / 52 / 16 % | 20 | 47.7k |
+| G=48, K=48 (a request per state) | 1.47 | 16 % | 36 / 50 / 14 % | 18 | 255k |
+
+- Deeper pipelining (K=8) removes the actor's wait but costs 4× the messages for the same
+  throughput; a request per state (K=G) costs 23 % throughput. Message *count*, not message
+  size, is the cost, so K stays a knob and G/K ≈ 6–16 states per request is the useful range.
+- The server spends more time in transport (pickle/unpickle) than in the forward pass, even
+  on CPU. With a GPU the forward pass shrinks and transport dominates completely: a server is
+  then bounded by messages per second, not states per second. Few large messages, and
+  payload in shared memory, is the answer.
+
+**Step 3c (2026-10-19), many actors and servers, G=32, K=2:**
+
+| actors | servers | request queue | games/s | actor idle | server idle / transport / forward | mean batch |
+|---|---|---|---|---|---|---|
+| 1 | 1 | shared | 2.13 | 18 % | – | 23 |
+| 2 | 1 | shared | 3.88 | 15 % | – | 17 |
+| 4 | 1 | shared | 5.82 | 27 % | 9 / 46 / 45 % | 20 |
+| 4 | 2 | shared | 5.76 | 27 % | 30 / 44 / 26 % | 20 |
+| 8 | 1 | shared | 7.62 | 50 % | – | 34 |
+| 8 | 2 | shared | 7.90 | 47 % | 45 / 34 / 21 % | 31 |
+| 8 | 2 | one per server | 10.76 | 29 % | 8 / 48 / 44 % | 22 |
+| 8 | 4 | one per server | 11.16 | 24 % | 17 / 51 / 31 % | 19 |
+
+With one shared request queue, throughput plateaus around 8 actors while actors sit idle
+half the time and the servers are idle too, whatever K, request size or server count. A
+second server does not help, so the servers are not the bottleneck: the shared
+`multiprocessing.Queue` is. Its write lock serialises the actors' feeder threads
+(`analysis/async_az/transport_bench.py`):
+
+| transport | message | 1 → 1 | 4 → 1 | 8 → 1 | 8 → 2 |
+|---|---|---|---|---|---|
+| one shared `mp.Queue` | 17 KB request | 84k/s | 15k/s | 7.7k/s | 8.9k/s |
+| one shared `mp.Queue` | 40 B descriptor | 108k/s | 24k/s | 12.5k/s | 12.2k/s |
+| one `Pipe` per pair + `connection.wait` | 17 KB request | 120k/s | – | 20k/s (one reader unpickles everything) | 139k/s |
+| one `Pipe` per pair + `connection.wait` | 40 B descriptor | 207k/s | – | 156k/s | 162k/s |
+
+(producers → consumers). The rate of the shared queue falls 10× from one writer to eight,
+and tiny messages do not rescue it: shared memory *behind the same shared queue* would hit
+the same wall. Giving each server its own queue (actors assigned round-robin, no load
+balancing) already lifts 8 actors from 7.9 to 10.8–11.2 games/s.
+
+**Transport v2 (design note, to implement after step 4):** one pipe per (actor, server)
+pair, single writer and single reader each, so no shared lock; servers multiplex their
+actors' pipes with `connection.wait`; the actor chooses a server per request (round-robin
+or least loaded), which restores load balancing without a shared queue; descriptors over
+the pipes, observations and results in per-actor shared-memory slots. Same `ActorEndpoint`
+/ `ServerEndpoint` interface, measured against the tables above. Multi-node: a socket per
+pair carries the payload too.

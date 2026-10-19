@@ -22,7 +22,9 @@ class ServerStats:
     states: int = 0
     requests: int = 0
     t_total: float = 0.0
-    t_eval: float = 0.0
+    t_eval: float = 0.0     # forward pass
+    t_io: float = 0.0       # rest of a non-empty round: take (unpickle) + split + reply (pickle)
+    t_idle: float = 0.0     # rounds that found nothing waiting
 
     @property
     def mean_batch(self) -> float:
@@ -54,7 +56,14 @@ class InferenceServer:
 
     def step(self) -> int:
         """One round; returns states served (0 if nothing was waiting within ``max_wait``)."""
+        t = time.time()
+        e0 = self.stats.t_eval
         n = serve_once(self.ep, self._evaluate, self.version, self.max_requests, self.max_wait)
+        dt = time.time() - t
+        if n == 0:
+            self.stats.t_idle += dt
+        else:
+            self.stats.t_io += dt - (self.stats.t_eval - e0)
         return n
 
     def serve(self, stop) -> ServerStats:

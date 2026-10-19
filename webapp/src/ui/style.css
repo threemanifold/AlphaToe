@@ -7,13 +7,16 @@
 html, body { margin: 0; background: var(--bg); color: var(--text); }
 body { padding: 0 16px 24px; }
 #app { max-width: 1500px; margin: 0 auto; }
-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 0 10px; border-bottom: 1px solid var(--line); }
-.brand { display: flex; align-items: baseline; gap: 10px; }
-.brand h1 { margin: 0; font-size: 24px; letter-spacing: 0.5px; }
-.brand .logo { font-size: 22px; color: var(--accent); }
-.brand .sub { color: var(--muted); font-size: 13px; }
-.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+header { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 22px 0 16px; border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: center; gap: 16px; }
+.brand h1 { margin: 0; font-size: 44px; letter-spacing: 1px; line-height: 1; }
+.brand .logo { font-size: 40px; line-height: 1; color: var(--accent); }
+.controls { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; align-items: center; }
 .ctl { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font-size: 13px; cursor: pointer; }
+/* custom chevron so the arrow keeps a margin from the right edge */
+select.ctl { appearance: none; -webkit-appearance: none; padding-right: 30px;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'><path d='M1 1.5l5 5 5-5' fill='none' stroke='%238b95a7' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  background-repeat: no-repeat; background-position: right 11px center; }
 .ctl:hover { border-color: var(--accent); }
 .ctl.primary { background: var(--accent); color: #06202b; border-color: var(--accent); font-weight: 600; }
 .ctl.toggle.on { background: var(--warm); color: #2b1a00; border-color: var(--warm); font-weight: 600; }
@@ -75,8 +78,6 @@ svg.network { width: 100%; height: 360px; display: block; }
 .layer-title { fill: var(--text); font-size: 10.5px; font-weight: 600; } .layer-label { fill: var(--muted); font-size: 9.5px; }
 .plane.active .plane-bg, .layer.active .layer-bg, .heads.active .plane-bg, .heads.active .gauge-bg { stroke: var(--warm); stroke-width: 2.5; filter: drop-shadow(0 0 8px rgba(255, 179, 71, 0.6)); }
 .gauge-bg { fill: var(--panel-2); stroke: var(--line); } .gauge-mid { stroke: var(--muted); }
-footer { margin-top: 18px; padding-top: 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
-footer a { color: var(--accent); text-decoration: none; }
 @media (max-width: 900px) { #app.inspect main.layout { grid-template-columns: 1fr; } }
 
 /* tree zoom / focus */
@@ -86,4 +87,16 @@ footer a { color: var(--accent); text-decoration: none; }
 svg.tree { cursor: grab; touch-action: none; } svg.tree:active { cursor: grabbing; }
 #app.tree-focus .tree-box { position: fixed; inset: 12px; z-index: 20; display: flex; flex-direction: column; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.7); }
 #app.tree-focus .tree-box svg.tree { flex: 1; height: auto; }
-#app.tree-focus .net-box, #app.tree-focus .board-pane, #app.tree-focus header, #app.tree-focus footer { filter: blur(2px); pointer-events: none; }
+#app.tree-focus .net-box, #app.tree-focus .board-pane, #app.tree-focus header { filter: blur(2px); pointer-events: none; }
+
+/* how to play overlay (centred over the board) */
+.board-wrap { position: relative; }
+.howto { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(15, 18, 24, 0.72); border-radius: 10px; z-index: 10; }
+.howto.hidden { display: none; }
+.howto-card { position: relative; width: min(92%, 420px); max-height: 96%; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px 16px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6); display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 13px; }
+.howto-card h2 { margin: 0 0 4px; font-size: 18px; align-self: flex-start; }
+.howto-close { position: absolute; top: 10px; right: 10px; }
+svg.howto-board { width: 190px; height: 190px; display: block; }
+.howto-caption { font-size: 12px; margin-top: -2px; }
+.howto-rules { margin: 6px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; line-height: 1.4; align-self: stretch; }
+.howto-hint { font-size: 12px; align-self: flex-start; }

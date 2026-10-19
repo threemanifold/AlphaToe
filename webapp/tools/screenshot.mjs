@@ -20,27 +20,26 @@ const click = async (a) => { await page.evaluate((a) => window.alphatoe.humanMov
 await click(4 * 9 + 4);
 await click(await page.evaluate(() => window.alphatoe.game.legalActions(window.alphatoe.state)[0]));
 await page.screenshot({ path: `${out}/01_play.png` });
+// how-to-play overlay
+await page.click("header .controls button:has-text('How to play')");
+await page.waitForTimeout(200);
+await page.screenshot({ path: `${out}/06_how_to_play.png` });
+await page.keyboard.press("Escape");
 // inspection mode, slow animation, capture mid-search
 await page.evaluate(() => { window.alphatoe.inspect = true; window.alphatoe.rootEl.classList.add("inspect"); window.alphatoe.speed = 0.5; window.alphatoe.sims = 100; });
 await page.evaluate(() => window.alphatoe.humanMove(window.alphatoe.game.legalActions(window.alphatoe.state)[0]));
 await page.waitForTimeout(2500);
 await page.screenshot({ path: `${out}/02_inspect_midsearch.png` });
-// focus mode + zoom while the search animates
+// full-tree mode while the search animates (speed up so the tree has grown when the shot is taken)
 await page.click(".focus-btn");
-await page.waitForTimeout(300);
-await page.click(".zoom-bar button:nth-child(1)"); await page.click(".zoom-bar button:nth-child(1)");
-await page.waitForTimeout(1500);
-await page.screenshot({ path: `${out}/05_focus_zoom.png` });
+await page.evaluate(() => { window.alphatoe.speed = 0.12; });
+await page.waitForTimeout(5000);
+await page.screenshot({ path: `${out}/05_full_tree.png` });
 await page.keyboard.press("Escape");
 await page.evaluate(() => { window.alphatoe.speed = 0; });
 await page.waitForFunction(() => !window.alphatoe.thinking, null, { timeout: 60000 });
 await page.waitForTimeout(300);
 await page.screenshot({ path: `${out}/03_inspect_after_move.png` });
-// tic-tac-toe in inspection mode
-await page.evaluate(async () => { window.alphatoe.speed = 0.4; await window.alphatoe.setGame("tictactoe"); });
-await page.waitForFunction(() => document.querySelector(".status")?.textContent?.includes("Your move"), null, { timeout: 20000 });
-await page.evaluate(() => window.alphatoe.humanMove(4));
-await page.waitForTimeout(1500);
-await page.screenshot({ path: `${out}/04_ttt_inspect.png` });
+// (TicTacToe is hidden from the UI for now; its screenshot is skipped.)
 console.log("errors:", errors.length ? errors : "none");
 await browser.close(); server.kill();

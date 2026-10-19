@@ -1,6 +1,6 @@
 import { Game, GameState, Player } from "../games/types";
 import { TicTacToe } from "../games/tictactoe";
-import { UltimateTicTacToe } from "../games/ultimate";
+import { UltimateState, UltimateTicTacToe } from "../games/ultimate";
 import { Activations, MLP } from "../net/mlp";
 import { MCTS, Node, SearchEvent } from "../search/mcts";
 import { drawBoard } from "./board";
@@ -45,6 +45,7 @@ export class App {
   private stats!: HTMLElement;
   private spark!: SVGSVGElement;
   private inspectPane!: HTMLElement;
+  private howTo!: HTMLElement;
   private eventLine!: HTMLElement;
   private tree!: TreeView;
   private network!: NetworkView;
@@ -245,15 +246,16 @@ export class App {
   private renderStats(): void {
     clear(this.stats);
     const info = this.lastInfo;
-    const model = this.net ? `${this.net.describe()}, ${(this.net.nParams / 1e3).toFixed(0)}k params` : "";
-    const src = this.net?.manifest.source; const trained = src?.run ? ` · trained run ${src.run}${src.iteration ? ` it ${src.iteration}` : ""}` : "";
-    this.stats.append(el("div", { class: "muted", text: `AlphaToe · ${model}${trained}` }));
+    const model = this.net ? `a ${(this.net.nParams / 1e3).toFixed(0)}k params MLP` : "";
+    this.stats.append(el("div", { class: "muted", text: `AlphaToe · ${model}` }));
     if (info) {
       const v = info.value;
-      this.stats.append(el("div", { class: "stat-row" }, [el("span", { text: "AlphaToe's view of the position it just played from" }), el("b", { text: `${v >= 0 ? "+" : ""}${v.toFixed(2)}` })]));
+      // value in [-1, 1] for AlphaToe at the root → shown as its expected chance of winning
+      this.stats.append(el("div", { class: "stat-row" }, [el("span", { text: "How likely AlphaToe thinks it is to win" }), el("b", { text: `${Math.round(50 * (v + 1))}%` })]));
       const bar = el("div", { class: "value-bar" }); const fill = el("div", { class: "value-fill" });
       fill.style.left = v >= 0 ? "50%" : `${50 + 50 * v}%`; fill.style.width = `${Math.abs(v) * 50}%`; fill.style.background = v >= 0 ? "#4caf78" : "#e0604f";
       bar.append(fill); this.stats.append(bar);
+      this.stats.append(el("div", { class: "muted", text: "AlphaToe's analysis of the move it just played" }));
       const top = [...info.visits].map((n, a) => ({ a, n, q: info.q[a], p: info.priors[a] })).filter((x) => x.n > 0).sort((x, y) => y.n - x.n).slice(0, 5);
       const table = el("table", { class: "moves" }, [el("tr", {}, ["move", "visits", "Q", "prior"].map((h) => el("th", { text: h })))]);
       for (const t of top) table.append(el("tr", {}, [el("td", { text: this.game.actionToString(t.a) }), el("td", { text: String(t.n) }),
@@ -290,23 +292,27 @@ export class App {
     inspectBtn.addEventListener("click", () => { this.inspect = !this.inspect; inspectBtn.classList.toggle("on", this.inspect); this.rootEl.classList.toggle("inspect", this.inspect); this.renderAll(); });
     const newBtn = el("button", { class: "ctl primary", text: "New game" }); newBtn.addEventListener("click", () => this.newGame());
     const undoBtn = el("button", { class: "ctl", text: "Undo" }); undoBtn.addEventListener("click", () => this.undo());
-    const instinct = el("input", { type: "checkbox", id: "instinct", checked: true }) as HTMLInputElement;
+    const instinct = el("input", { type: "checkbox", id: "instinct" }) as HTMLInputElement;
     instinct.addEventListener("change", () => this.renderAll());
     Object.assign(c, { gameSel, sideSel, simSel, inspectBtn, instinct });
 
+    const howToBtn = el("button", { class: "ctl", text: "How to play" });
+    howToBtn.addEventListener("click", () => this.toggleHowTo());
     const header = el("header", {}, [
-      el("div", { class: "brand" }, [el("span", { class: "logo", text: "⨉○" }), el("h1", { text: "AlphaToe" }), el("span", { class: "sub", text: "an AlphaZero-style agent, running in your browser" })]),
-      el("div", { class: "controls" }, [gameSel, sideSel, el("label", { class: "ctl-label", text: "simulations" }), simSel, newBtn, undoBtn, inspectBtn]),
+      el("div", { class: "brand" }, [el("span", { class: "logo", text: "⨉○" }), el("h1", { text: "AlphaToe" })]),
+      // TicTacToe is hidden for now (only Ultimate is supported): `gameSel` stays out of the header.
+      el("div", { class: "controls" }, [/* gameSel, */ sideSel, el("label", { class: "ctl-label", text: "simulation budget" }), simSel, newBtn, undoBtn, inspectBtn, howToBtn]),
     ]);
     this.boardSvg = svg("svg", { class: "board" });
     this.status = el("div", { class: "status" });
     this.progress = el("span", { class: "progress" });
     this.stats = el("div", { class: "stats" });
     this.spark = svg("svg", { class: "sparkline" });
+    this.howTo = this.buildHowTo();
     const boardPane = el("section", { class: "board-pane" }, [
       el("div", { class: "status-row" }, [this.status, this.progress]),
-      this.boardSvg,
-      el("label", { class: "check" }, [instinct, el("span", { text: "show AlphaToe's instinct (raw policy) on my turn" })]),
+      el("div", { class: "board-wrap" }, [this.boardSvg, this.howTo]),
+      el("label", { class: "check" }, [instinct, el("span", { text: "show AlphaToe's instinct on my turn" })]),
       this.stats, this.spark,
     ]);
     // inspection pane
@@ -316,9 +322,9 @@ export class App {
     pauseBtn.addEventListener("click", () => { this.paused = !this.paused; pauseBtn.textContent = this.paused ? "Resume" : "Pause"; });
     const finishBtn = el("button", { class: "ctl", text: "Finish search" }); finishBtn.addEventListener("click", () => { this.finishRequested = true; this.paused = false; pauseBtn.textContent = "Pause"; });
     this.eventLine = el("div", { class: "event-line", text: "Inspection mode: every selection, network layer, expansion and backup step is animated." });
-    const focusBtn = el("button", { class: "ctl mini focus-btn", text: "⤢ focus", title: "give the tree the whole window (Esc to leave)" });
+    const focusBtn = el("button", { class: "ctl mini focus-btn", text: "⤢ Full tree", title: "give the tree the whole window and show as much of it as fits (Esc to leave)" });
     const treeBox = el("div", { class: "panel tree-box" }, [el("h2", { text: "search tree" }), focusBtn]);
-    const setFocus = (on: boolean) => { this.rootEl.classList.toggle("tree-focus", on); focusBtn.textContent = on ? "⤡ back" : "⤢ focus"; this.tree.fit(); };
+    const setFocus = (on: boolean) => { this.rootEl.classList.toggle("tree-focus", on); focusBtn.textContent = on ? "⤡ Exit full tree" : "⤢ Full tree"; this.tree.setFocus(on); };
     focusBtn.addEventListener("click", () => setFocus(!this.rootEl.classList.contains("tree-focus")));
     window.addEventListener("keydown", (e) => { if (e.key === "Escape" && this.rootEl.classList.contains("tree-focus")) setFocus(false); });
     const netBox = el("div", { class: "panel net-box" }, [el("h2", { text: "policy-value network" })]);
@@ -329,10 +335,44 @@ export class App {
     this.tree = new TreeView(treeBox, this.game);
     this.network = new NetworkView(netBox, this.game, { trunk: [], manifest: { n_layers: 0, hidden: 0 } } as unknown as MLP);
     const main = el("main", { class: "layout" }, [boardPane, this.inspectPane]);
-    const footer = el("footer", {}, [el("span", { text: "Hover a tree node to see its position · node size = visits, colour = value for the side to move at the root · " }),
-      el("a", { href: "https://github.com", text: "AlphaZero playground" })]);
-    this.rootEl.append(header, main, footer);
+    this.rootEl.append(header, main);
     window.addEventListener("resize", () => { if (this.inspect) { this.tree.render(this.root, {}); this.network.render(this.lastActs, null); } });
+  }
+
+  // ------------------------------------------------------------------ how to play
+  private toggleHowTo(force?: boolean): void {
+    const on = force ?? this.howTo.classList.contains("hidden");
+    this.howTo.classList.toggle("hidden", !on);
+  }
+
+  /** Overlay shown over the board: a finished game won by X plus the rules in three lines. */
+  private buildHowTo(): HTMLElement {
+    const game = new UltimateTicTacToe();
+    const board = new Int8Array(81), macro = new Int8Array(9);
+    const put = (b: number, cells: number[], who: 1 | -1) => { for (const c of cells) board[b * 9 + c] = who; };
+    put(0, [0, 4, 8], 1); put(0, [1, 5], -1);           // X wins the top-left grid on the diagonal
+    put(1, [3, 4, 5], 1); put(1, [0, 8], -1);           // X wins the top-middle grid on the middle row
+    put(2, [2, 4, 6], 1); put(2, [0, 1], -1);           // X wins the top-right grid on the anti-diagonal
+    put(4, [0, 1, 2], -1); put(4, [3, 7], 1);           // O took the centre grid
+    put(3, [4], -1); put(5, [8], -1); put(6, [2], 1); put(7, [6], -1); put(8, [4], 1);
+    macro[0] = macro[1] = macro[2] = 1; macro[4] = -1;
+    const state = new UltimateState(board, macro, -1, -1);
+    const demo = svg("svg", { class: "howto-board" });
+    drawBoard(demo, game as unknown as Game<GameState>, state as unknown as GameState, 270, { lastAction: 2 * 9 + 6 });
+    const rules = el("ol", { class: "howto-rules" }, [
+      el("li", {}, [el("b", { text: "Each small 3×3 grid is a normal TicTacToe." }), " Three in a row wins that grid."]),
+      el("li", {}, [el("b", { text: "The goal is to win the big grid." }), " Win three small grids in a row, like X above."]),
+      el("li", {}, [el("b", { text: "Your move decides where your opponent plays." }), " The cell you take sends them to the small grid in that same position. If that grid is already decided, they may play anywhere open."]),
+    ]);
+    const closeBtn = el("button", { class: "ctl mini howto-close", text: "✕", title: "close" });
+    closeBtn.addEventListener("click", () => this.toggleHowTo(false));
+    const box = el("div", { class: "howto hidden" }, [
+      el("div", { class: "howto-card" }, [closeBtn, el("h2", { text: "How to play" }), demo, el("div", { class: "muted howto-caption", text: "X wins: the three top grids" }), rules,
+        el("div", { class: "muted howto-hint", text: "The highlighted grid is where the side to move must play." })]),
+    ]);
+    box.addEventListener("click", (e) => { if (e.target === box) this.toggleHowTo(false); });
+    window.addEventListener("keydown", (e) => { if (e.key === "Escape" && !box.classList.contains("hidden")) this.toggleHowTo(false); });
+    return box;
   }
 
   private refreshControls(): void {

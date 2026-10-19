@@ -13,18 +13,21 @@ npm run build      # static site in dist/ (deploy anywhere, e.g. GitHub Pages)
 
 ## Features
 
-* **Play** Ultimate TicTacToe or TicTacToe as X or O, or watch AlphaToe play itself.
-  Simulation budget per move is selectable; undo returns to your previous position.
-* **AlphaToe's instinct**: on your turn the raw policy head (one forward pass, no search) is
-  shown as a faint heat-map. After AlphaToe moves, its visit distribution and per-move Q values
+* **Play** Ultimate TicTacToe as X or O, or watch AlphaToe play itself. Simulation budget per
+  move is selectable; undo returns to your previous position. "How to play" shows the rules over
+  the board. (TicTacToe is still in the code and tests but hidden from the UI for now.)
+* **AlphaToe's instinct** (opt-in checkbox): on your turn the raw policy head (one forward pass,
+  no search) is shown as a faint heat-map. After AlphaToe moves, its visit distribution and per-move Q values
   are shown, plus a confidence sparkline over the game.
 * **Inspect mode** opens the model's internals:
   * the **search tree** (top children per level; size = visits, colour = value for the side to
     move at the root; hover a node to see its board position and statistics), which is
     re-rooted when either side moves (the subtree is reused, as in training). The animated
-    path is always drawn down to its leaf. Wheel / buttons zoom (zooming in reveals more depth
-    and more children), drag pans, double-click or "fit" resets, and "focus" gives the tree
-    the whole window (Esc to leave);
+    path is always drawn down to its leaf. Wheel zooms (zooming in reveals more depth and more
+    children), drag pans, double-click resets. "Full tree" gives the tree the whole
+    window and shows as many of the most visited nodes as fit (Esc to leave); the normal view
+    keeps tracking the live search with a fixed top-k budget. The corner label shows the max
+    depth and the number of visited nodes of the current tree;
   * the **network**: input planes → hidden layers (units "firing") → policy heat-map and value
     gauge, with the layer currently being computed highlighted;
   * an **animation** of every search step — selection (with the PUCT score), leaf, each network

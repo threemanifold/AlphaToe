@@ -1,0 +1,109 @@
+"""
+Parameter store (step 4): the canonical, versioned weights.
+
+A directory of ``v000012.pt`` files written atomically, a ``latest`` pointer, and two pieces
+of shared memory so that processes can coordinate without touching the files:
+
+* ``version``: the newest published version (servers compare it with theirs between rounds
+  and reload when it moved: the *pull* path);
+* a per-server slot holding the version that server has loaded, so a driver can wait until
+  every server serves version v (the sync driver needs that before each generation phase).
+
+The version lives inside the weight file (``net.meta["version"]``); whoever loads a file
+takes the number from there, never from a local counter. Push delivery (notify on publish,
+GPU-to-GPU transfer for large models) is a later addition; the directory stays the canonical
+copy for late joiners, evaluators and resume either way. Not a process.
+"""
+from __future__ import annotations
+
+import multiprocessing as mp
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+from agents.network import PolicyValueNet
+
+MAX_SERVERS = 64
+
+
+class ParameterStore:
+    def __init__(self, root: str | Path, ctx: mp.context.BaseContext | None = None):
+        ctx = ctx or mp.get_context("spawn")
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._version = ctx.Value("i", -1)                  # -1: nothing published yet
+        self._loaded = ctx.Array("i", MAX_SERVERS)          # version each registered server has loaded
+        self._n_servers = ctx.Value("i", 0)
+        for i in range(MAX_SERVERS):
+            self._loaded[i] = -1
+        latest = self.root / "latest"
+        if latest.exists():                                 # resume: pick up where the directory is
+            self._version.value = int(latest.read_text())
+
+    # ------------------------------------------------------------------ versions
+    @property
+    def version(self) -> int:
+        return int(self._version.value)
+
+    def path(self, version: int) -> Path:
+        return self.root / f"v{version:06d}.pt"
+
+    def publish(self, net, version: int, **meta: Any) -> Path:
+        """Write ``net`` as ``version`` (must increase) and announce it."""
+        if version <= self.version:
+            raise ValueError(f"version {version} is not newer than the published {self.version}")
+        path = self.path(version)
+        tmp = path.with_name(path.name + ".tmp")
+        net.save(tmp, version=version, **meta)
+        os.replace(tmp, path)
+        tmp_latest = self.root / "latest.tmp"
+        tmp_latest.write_text(str(version))
+        os.replace(tmp_latest, self.root / "latest")
+        self._version.value = version
+        return path
+
+    def load(self, version: int | None = None) -> tuple[PolicyValueNet, int]:
+        """``(net, version)`` for ``version`` (default: the newest published)."""
+        if version is None:
+            version = self.version
+        if version < 0:
+            raise FileNotFoundError(f"{self.root}: nothing published")
+        net = PolicyValueNet.load(self.path(version))
+        return net, version_of(net)
+
+    # ------------------------------------------------------------------ servers
+    def register_server(self) -> int:
+        """Reserve a slot for a server (call in the parent, hand the slot to the server process)."""
+        with self._n_servers.get_lock():
+            slot = self._n_servers.value
+            if slot >= MAX_SERVERS:
+                raise RuntimeError(f"more than {MAX_SERVERS} servers")
+            self._n_servers.value = slot + 1
+        return slot
+
+    def report_loaded(self, slot: int, version: int) -> None:
+        self._loaded[slot] = version
+
+    def servers_loaded(self) -> list[int]:
+        return [int(self._loaded[i]) for i in range(int(self._n_servers.value))]
+
+    def servers_at(self, version: int) -> bool:
+        return all(v >= version for v in self.servers_loaded())
+
+    def wait_servers(self, version: int, timeout: float = 60.0, poll: float = 0.002) -> bool:
+        """Block until every registered server has loaded ``version`` (or newer)."""
+        t0 = time.time()
+        while not self.servers_at(version):
+            if time.time() - t0 > timeout:
+                return False
+            time.sleep(poll)
+        return True
+
+
+def version_of(net) -> int:
+    """The version recorded inside a loaded weight file."""
+    meta = getattr(net, "meta", {}) or {}
+    if "version" not in meta:
+        raise ValueError("weights carry no version: they did not come from a ParameterStore")
+    return int(meta["version"])

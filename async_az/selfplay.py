@@ -31,6 +31,7 @@ class GameRecord:
                                 #   answer it used, or the game's last version if it needed none (terminal leaves)
     seed: int
     n_requests: int             # leaf evaluations this game asked for
+    index: int = -1             # game index given by the actor (the sync driver inserts games in this order)
 
 
 def game_seed(actor_seed: int, game_index: int) -> int:

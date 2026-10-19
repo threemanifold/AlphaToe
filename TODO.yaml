@@ -56,7 +56,14 @@
   status: doing
   details: >
     Branch async-architecture. Reference design in docs/async_architecture.md (principles,
-    flow, components, actor/server protocol, knobs and invariants, build order). Game TBD
-    (Othello / Hex / Connect Four candidates); eventual models are 3B-7B LLMs. Next: specify
-    the actor state machine and batching protocol, then build the single-machine version with
-    a sync-mode parity test against training/loop.py.
+    flow, components, actor/server protocol, knobs and invariants, build order, measurements).
+    Game TBD (Othello / Hex / Connect Four candidates); eventual models are 3B-7B LLMs.
+    Done: step 1 MCTS as a coroutine; step 2 Request/Response protocol + queue transports;
+    step 3 self-play coroutine, Actor (G games, K requests in flight), InferenceServer, throughput
+    benchmark (one actor 1.6x the serial loop; a single shared mp.Queue serialises the actors'
+    writers and caps 8 actors at ~8 games/s, per-pair pipes do not); step 4 game-granular replay
+    buffer + replay process (per-learner pipes, prefetch), ParameterStore (versioned files, shared
+    version, server pull), Controller (replay-ratio budget, generation lag bound), sync driver in
+    local and mp modes, bit-for-bit parity with training/loop.py (tests/test_sync_loop.py).
+    Next: transport v2 (per-pair pipes, shared-memory payload) after discussion; step 5 async
+    driver on the controller's rate invariant, periodic metrics, first async run on Ultimate.

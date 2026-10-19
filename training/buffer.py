@@ -53,6 +53,7 @@ class ReplayBuffer:
         self.n_sym = len(self.obs_perms) if augment else 1
         self._blocks: deque[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = deque(maxlen=window)
         self._cache: tuple | None = None   # concatenated view, rebuilt lazily after add_iteration
+        self.last_idx: np.ndarray | None = None   # positions drawn by the last sample() (for lag accounting)
 
     # ---------------------------------------------------------------- writing
     def add_iteration(self, samples: list[Sample]) -> None:
@@ -93,6 +94,7 @@ class ReplayBuffer:
         obs, pol, mask, z = self._all()
         n = len(z)
         idx = rng.integers(0, n, size=batch_size)   # with replacement; the batch is never capped by n
+        self.last_idx = idx
         o, p, m = obs[idx], pol[idx], mask[idx]
         if self.augment:
             k = rng.integers(0, self.n_sym, size=len(idx))

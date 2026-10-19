@@ -7,9 +7,10 @@ LLMs, so the design is inference-bound by construction.
 ## Principles
 
 1. **Async by default, sync as a mode.** Game generation and training never wait for each
-   other. The off-policiness this creates is a measured, bounded quantity (version lag), and
-   lag = 0 is a supported mode that must reproduce the existing serial loop (`training/loop.py`)
-   exactly. That parity is the correctness test.
+   other. The off-policiness this creates is a measured, bounded quantity (version lag). A
+   synchronous *phasing* of the same components (play N games, then train, then publish) is a
+   supported mode that must reproduce the existing serial loop (`training/loop.py`) exactly.
+   That parity is the correctness test.
 2. **Three resource pools.** Many CPU cores for search, a set of GPUs for inference, a set of
    GPUs for training. Each pool scales independently.
 3. **Batching is the design.** A GPU needs hundreds of states per forward pass. Every
@@ -110,10 +111,10 @@ Step by step:
 |---|-----------|------|------------|
 | 1 | **Actor** (one per core) | G concurrent games as coroutines; local batch formation; version stamping; writing finished games | wait on another actor; hold network weights |
 | 2 | **Inference server** (one per GPU / TP group / node) | coalescing, forward pass, scatter to inboxes; weight swap | wait on an actor; know what a game or tree is |
-| 3 | **Replay buffer** | sliding window of games; insert / sample / evict; per-position version; lag statistics; compact storage + symmetry sampling (as `training/buffer.py`) | train; decide the replay ratio |
+| 3 | **Replay buffer** (own process) | sliding window of games; insert / sample / evict; per-position version; lag statistics; compact storage + symmetry augmentation at sampling time (as `training/buffer.py`); serves ready-to-train minibatches to each learner over that learner's own pipe | train; decide the replay ratio |
 | 4 | **Trainer** | optimiser state, gradient steps, emitting `(version, weights)` | talk to actors; sample without the controller's budget |
-| 5 | **Parameter store** | canonical versioned weights; publish event; pull and push delivery | block the trainer |
-| 6 | **Controller** | the invariant: samples consumed = replay ratio × positions generated; sampled lag ≤ `max_lag`; pauses whichever side is ahead; lag 0 = sync mode | touch data |
+| 5 | **Parameter store** (a directory + shared version counter, not a process) | canonical versioned weights, version inside the file; publish; pull at batch boundaries, later push (notify, GPU-to-GPU) | block the trainer |
+| 6 | **Controller** (pure bookkeeping) | the budget: samples consumed = replay ratio × positions generated; the generation bound: actors at most `max_version_lag` versions behind the trainer; pauses whichever side is ahead | touch data |
 | 7 | **Evaluator** | arena vs fixed opponents, head-to-head between versions with opening diversity; one game per worker (latency matters here) | run its own network; it uses the inference servers |
 | 8 | **Transport** | request/response framing, actor tags, bounded inboxes (backpressure); shared memory ↔ sockets | leak into any other component's logic |
 | 9 | **Metrics & checkpointing** | throughput per stage, queue depths, inbox occupancy, batch fill, lag histogram; save/resume of buffer + trainer + version + controller counters | — |
@@ -152,9 +153,9 @@ response = { actor_id, request_id, priors[n, A], values[n], version_start, versi
 
 | knob | meaning | sync-loop equivalent |
 |------|---------|----------------------|
-| `replay_ratio` r | samples consumed / samples generated; each position is used r times on average | `--passes` (0.5 on Ultimate; AlphaZero ≈ 1) |
-| `window` W | games kept in the buffer; sets how stale targets are (avg age ≈ W/2 regardless of r) | `--window` |
-| `max_lag` | upper bound on the version age of sampled data; 0 = sync mode | implicit: window × 1 iteration |
+| `replay_ratio` r | samples consumed / samples generated; each position is used r times on average | `passes × window` (steps are computed over the whole window every iteration: 0.5 × 30 = 15 on uttt_10; AlphaZero ≈ 1) |
+| `window` W | games kept in the buffer; sets how stale targets are (avg age ≈ W/2 regardless of r) | `--window × games_per_iter` |
+| `max_version_lag` | how many versions behind the trainer an actor may still generate with | 0 by phasing: actors never play while the trainer trains |
 | `publish_every` | trainer steps between weight publications | 1 iteration |
 | `G` | games per actor; ≈ round-trip latency / CPU work per simulation to keep a core busy | 1 |
 | `max_batch`, `max_wait` | server coalescing limits | — |
@@ -162,14 +163,14 @@ response = { actor_id, request_id, priors[n, A], values[n], version_start, versi
 Invariants the controller enforces:
 
 - trainer steps = r × new positions / batch size (trainer pauses when ahead);
-- sampled version lag ≤ `max_lag` (actors pause when ahead);
-- with `max_lag = 0`, `G = 1`, one actor, the system reproduces `training/loop.py` bit for bit
-  (same seeds ⇒ same games, same minibatches, same weights). This is the correctness test, in
-  the spirit of the serial/process-pool parity test we already have.
+- actor weights ≤ `max_version_lag` behind the trainer (actors pause when ahead);
+- the synchronous phasing reproduces `training/loop.py` bit for bit (same seeds ⇒ same games,
+  same minibatches, same weights) for any G, K, number of actors and servers, in one process
+  or many, when the server evaluates one state per forward pass (`tests/test_sync_loop.py`).
 
 Three knobs, three effects: the window sets target staleness, the replay ratio sets how hard
-each position is fitted (overfitting lever), the lag bound keeps staleness from drifting when
-generation and training run at independent speeds. AlphaZero training is supervised
+each position is fitted (overfitting lever), the generation bound keeps the actors' weights
+from drifting behind when generation and training run at independent speeds. AlphaZero training is supervised
 regression on search targets, so staleness costs target quality and value-target drift, not
 gradient correctness (no importance weights needed).
 
@@ -199,10 +200,38 @@ Othello 6x6 → 8x8 (primary system test; Edax as external reference; OpenSpiel/
 implementations for parity and a vectorised variant), Hex (alternative; no draws, trivially
 vectorisable, MoHex reference), Go 9x9 (stretch).
 
-Build order (proposal): game & search core with the coroutine interface → actor + inference
-server + transport on one machine, parity test in sync mode → replay buffer service and
-controller → parameter store with pull, then push → evaluator and metrics → compiled game
-core → multi-node transport.
+Build order: game & search core with the coroutine interface (step 1, done) → protocol and
+queue transport (step 2, done) → actor + inference server, throughput (step 3, done) → replay
+buffer process, parameter store with pull, controller, sync driver with the parity test
+(step 4, done) → transport v2 (per-pair pipes, shared-memory payload) → async driver,
+periodic metrics, first async run (step 5) → evaluator → push weights → compiled game core →
+multi-node transport.
+
+## Step 4 (2026-10-19): the loop rebuilt from the components
+
+- `async_az/replay_buffer.py`: `GameReplayBuffer` (window in games, per-position versions, lag
+  statistics; storage and sampling inherited from `training/buffer.py`), `run_replay_process`
+  (ingest queue from the actors; one duplex pipe per learner; staged mode inserts a committed
+  batch of games in index order, the sync driver's need), `ReplayClient`, `PrefetchSampler`
+  (a few batch requests in flight; `plan(steps)` draws exactly the step count).
+- `async_az/params.py`: `ParameterStore`, a directory of `v000012.pt` files with the version
+  inside each file, a shared newest-version counter and per-server loaded-version slots so a
+  driver can wait until every server serves version v. `InferenceServer.maybe_reload()` pulls
+  between rounds.
+- `async_az/controller.py`: `Controller`, counters and the two bounds above; `sync_steps` is
+  the serial loop's step formula.
+- `async_az/sync_loop.py`: `train_sync(cfg, mode)`; `local` runs everything in one process
+  (the server shares the trainer's network object), `mp` runs actors, servers and the replay
+  process as processes with the learner in the parent. Parity: local = `training.loop.train`
+  and mp = local, bit for bit, on TicTacToe.
+- Actor: explicit `(index, seed)` game lists, `GameRecord.index`, an `on_block` hook (the
+  single-process way to run the server), a persistent process mode driven by commands.
+  The loop now always blocks after posting: once every live slot is out on a request there
+  is nothing to advance, and the earlier non-blocking branch could only spin (it did, once a
+  group's games had all finished).
+- Trap recorded: with `spawn`, the parent must keep every queue/semaphore it hands to a child
+  referenced until the child has imported and opened it by name; `Process.start()` drops the
+  parent's references to the arguments.
 
 ## Measurements
 

@@ -21,7 +21,9 @@ Transports
 ----------
 Same endpoints over different queues: :class:`LocalTransport` (one process, ``queue.Queue``)
 and :class:`MPTransport` (``multiprocessing`` queues; endpoints are created in the parent and
-handed to child processes). Observations are encoded by the actor, so the server never sees
+handed to child processes; the parent must keep the transport and the endpoints referenced
+while the children start, because spawned children open the underlying semaphores by name
+only after importing, and ``Process.start()`` drops the parent's references to its arguments). Observations are encoded by the actor, so the server never sees
 a game state and the shapes in a request are fixed per game.
 
 Deliberately simple: everything travels through queues (pickled). A shared-memory transport

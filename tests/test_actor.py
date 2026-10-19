@@ -49,19 +49,8 @@ def _run_local(game, net, cfg, n_games, actor_seed=3, per_row=True):
     server = InferenceServer(t.server_endpoint(), net, version=9, max_wait=0.0, per_row=per_row)
     records = []
     actor = Actor(game, ep, cfg, actor_seed, records.append)
-    # single process: let the server answer whatever is waiting whenever the actor would block
-    orig_wait, orig_drain = ep.wait, ep.drain
-    def wait(timeout=None):
-        while True:
-            server.step()
-            r = orig_drain()
-            if r:
-                return r
-    def drain():
-        server.step()
-        return orig_drain()
-    ep.wait, ep.drain = wait, drain
-    stats = actor.run(n_games)
+    # single process: the server answers whatever is waiting exactly when the actor would block
+    stats = actor.run(n_games, on_block=server.step)
     return records, stats, server
 
 

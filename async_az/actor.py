@@ -85,7 +85,8 @@ class Actor:
         waiting: set[int] = set()              # groups with a request out
         groups = list(range(min(cfg.groups, n_slots)))
 
-        def post(g):
+        def post(g: int) -> None:
+            """Send group ``g``'s pending states as one request (no-op if every slot is busy)."""
             slots = [s for s in sorted(pending) if s % cfg.groups == g and s not in busy]
             if not slots:
                 return

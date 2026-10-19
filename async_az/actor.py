@@ -104,8 +104,8 @@ class Actor:
             for g in groups:
                 if g not in waiting:
                     post(g)
-            if not in_flight:
-                break
+            if not in_flight:   # unreachable while games are alive (every live slot is busy or just posted);
+                break           # guards against spinning forever if that invariant ever breaks
             if len(waiting) == len(groups):      # nothing to advance: block
                 t = time.time()
                 responses = ep.wait(timeout=None)

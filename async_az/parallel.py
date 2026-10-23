@@ -15,13 +15,25 @@ batch inside its group.
 
 Only the publisher writes to the parameter store and the checkpoint, and only it decides when
 the run stops; ``agree`` carries that decision to every rank so no rank leaves a collective
-early. ``Single`` is the trivial case of every method and is the strategy of a world of one.
+early. The configured batch size is the global batch: ``local_batch`` is each consumer's share,
+so one learner and N learners do the same arithmetic (N averaged sub-batch gradients equal the
+full-batch gradient up to summation order) and the replay budget counts the same samples.
+
+``Single`` is the trivial case of every method and the strategy of a world of one. ``DDP`` wraps
+the net in ``DistributedDataParallel`` (gloo on CPU, nccl later: a backend string), broadcasts
+rank 0's weights at wrap time and averages gradients inside ``backward``; the trainer is not
+involved. The all-reduce time is inside ``backward``, invisible to the learner's sections; the
+place to measure it without touching the trainer is DDP's communication hook, left as a hook
+point in ``wrap``.
 """
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
 
 from agents.network import PolicyValueNet
 
@@ -56,9 +68,17 @@ class Strategy:
     def is_publisher(self) -> bool:
         return self.rank == 0
 
+    def local_batch(self, batch_size: int) -> int:
+        """This consumer's share of the global batch."""
+        return batch_size
+
     def agree(self, flag: bool) -> bool:
         """The publisher's decision (stop or continue), the same on every rank after the call."""
         return flag
+
+    def mean_over_ranks(self, values: dict[str, float]) -> dict[str, float]:
+        """Numbers averaged over the ranks (losses: each rank saw its own sub-batch)."""
+        return dict(values)
 
     # ---------------------------------------------------------------- weights
     def publish(self, store, version: int, **meta) -> None:
@@ -88,11 +108,59 @@ class Single(Strategy):
         super().setup(rank, world, device, init)
 
 
-STRATEGIES = {"single": Single}
+class DDP(Strategy):
+    """Data parallel: every rank holds the full model and a replay pipe; gradients are averaged
+    in ``backward``. ``init`` is the rendezvous (``tcp://host:port``); ``timeout`` bounds every
+    collective so a rank that hangs does not hold the others for gloo's default half hour."""
+    name = "ddp"
+
+    def __init__(self, backend: str = "gloo", timeout: float = 300.0):
+        super().__init__()
+        self.backend, self.timeout = backend, timeout
+        self.module: DistributedDataParallel | None = None
+
+    def setup(self, rank: int, world: int, device: str = "cpu", init: str | None = None) -> None:
+        if init is None:
+            raise ValueError("strategy 'ddp' needs a rendezvous address (init)")
+        super().setup(rank, world, device, init)
+        dist.init_process_group(self.backend, init_method=init, rank=rank, world_size=world,
+                                timeout=timedelta(seconds=self.timeout))
+
+    def wrap(self, net: PolicyValueNet) -> torch.nn.Module:
+        self.net = net.to(self.device)
+        ids = [torch.device(self.device).index or 0] if self.device.startswith("cuda") else None
+        self.module = DistributedDataParallel(self.net, device_ids=ids)   # broadcasts rank 0's weights
+        # hook point: self.module.register_comm_hook(state, hook) to time and count the all-reduce
+        return self.module
+
+    def teardown(self) -> None:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+    def local_batch(self, batch_size: int) -> int:
+        if batch_size % self.world:
+            raise ValueError(f"batch_size {batch_size} is not divisible by {self.world} ranks")
+        return batch_size // self.world
+
+    def agree(self, flag: bool) -> bool:
+        t = torch.tensor([int(flag)])
+        dist.broadcast(t, src=0)
+        return bool(t.item())
+
+    def mean_over_ranks(self, values: dict[str, float]) -> dict[str, float]:
+        keys = sorted(values)
+        t = torch.tensor([float(values[k]) for k in keys], dtype=torch.float64)
+        dist.all_reduce(t)
+        return {k: v / self.world for k, v in zip(keys, t.tolist())}
 
 
-def make_strategy(name: str) -> Strategy:
+STRATEGIES = {"single": Single, "ddp": DDP}
+
+
+def make_strategy(name: str, **kw) -> Strategy:
+    """``kw`` (backend, timeout) go to the strategies that take them."""
     try:
-        return STRATEGIES[name]()
+        cls = STRATEGIES[name]
     except KeyError:
         raise ValueError(f"unknown strategy {name!r}; known: {sorted(STRATEGIES)}") from None
+    return cls(**kw) if cls is DDP else cls()

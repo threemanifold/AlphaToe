@@ -33,7 +33,8 @@ threshold is 0.85, two misses of margin); search no-loss 0.93 / 0.95, conversion
 
 Cost: about 70 s of training plus 5 s of scoring here. Marked ``slow`` and excluded from the
 default run; ``uv run pytest -m slow`` runs it. Run it before committing a change to the
-system, and with every learner configuration (it is the check that N learners learn as one).
+system. It is parametrized over the learner count (one learner, and two DDP learners on gloo
+sharing the same global batch): the check that N learners learn as one.
 """
 import pytest
 
@@ -62,11 +63,12 @@ def score(game, make_agent, n_games: int, seed0: int = 0) -> tuple[float, float]
 
 
 @pytest.mark.slow
-def test_async_system_learns_tictactoe(tmp_path):
+@pytest.mark.parametrize("learners", [1, 2])
+def test_async_system_learns_tictactoe(tmp_path, learners):
     cfg = AsyncConfig(game="tictactoe", n_simulations=50, hidden=64, n_layers=2, batch_size=64, window_games=400,
                       replay_ratio=4.0, min_positions=200, publish_every=20, total_steps=8000, temperature_moves=4,
                       actors=2, servers=1, games=8, groups=2, report_every=0.5, learner_threads=2,
-                      out_dir=str(tmp_path / "run"), seed=0)
+                      out_dir=str(tmp_path / "run"), seed=0, learners=learners)
     net, metrics, _ = train_async(cfg, verbose=False)
     assert metrics[-1]["step"] == 8000
     game = make_game("tictactoe")

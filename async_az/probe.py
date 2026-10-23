@@ -128,7 +128,7 @@ def _derive(kinds: dict[str, KindProbe]) -> dict[str, float]:
                  server_idle=S.idle_share, server_eval=S.share("t_eval"), server_io=S.share("t_io"),
                  server_reload=S.share("t_reload"), server_version_lag_wait=S.share("t_version_lag_wait"))
     if T and T.total > 0:
-        steps = T.counts.get("steps", 0)
+        steps = T.counts.get("steps", 0) / T.n      # every rank steps in lockstep: per rank, not summed
         d.update(steps_per_s=steps / T.dt if T.dt else 0.0, trainer_idle=T.idle_share,
                  ms_per_step=1e3 * T.remainder / steps if steps else 0.0)
     if R and R.total > 0:
@@ -181,8 +181,8 @@ def format_probe(p: Probe) -> str:
             extra = (f"batch {d.get('mean_batch', 0):5.1f}  rounds/s {d.get('rounds_per_s', 0):4.0f}  "
                      f"eval/round {d.get('eval_per_round_ms', 0):.2f} ms  reloads {k.counts.get('reloads', 0):.0f}")
         elif name == "trainer":
-            extra = (f"steps {k.counts.get('steps', 0):.0f} ({d.get('steps_per_s', 0):.2f}/s)  "
-                     f"{d.get('ms_per_step', 0):.1f} ms/step  batches {k.counts.get('batches', 0):.0f}")
+            extra = (f"steps {k.counts.get('steps', 0) / k.n:.0f} ({d.get('steps_per_s', 0):.2f}/s)  "
+                     f"{d.get('ms_per_step', 0):.1f} ms/step  batches {k.counts.get('batches', 0) / k.n:.0f} per rank")
         elif name == "replay":
             extra = (f"batches {k.counts.get('rounds', 0):.0f} ({d.get('ms_per_batch', 0):.2f} ms each)  "
                      f"ingested {k.counts.get('games_added', 0):.0f} games {k.counts.get('positions_added', 0):.0f} positions  "

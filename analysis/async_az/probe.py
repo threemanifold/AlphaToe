@@ -50,9 +50,10 @@ def run_one(cfg: AsyncConfig, warmup: float, window: float) -> dict:
     print(f"G={cfg.games} K={cfg.groups} A={cfg.actors} S={cfg.servers} mlp {cfg.n_layers}x{cfg.hidden}")
     print(format_probe(p), flush=True)
     return dict(commit=commit_hash(), host=platform.node(), t=time.time(), warmup=warmup, window=window,
-                learner_threads=cfg.learner_threads, learners=cfg.learners, versions=len(metrics),
+                learner_threads=cfg.learner_threads, versions=len(metrics),
                 **{k: getattr(cfg, k) for k in ("game", "n_simulations", "hidden", "n_layers", "batch_size", "replay_ratio",
-                                                 "window_games", "publish_every", "actors", "servers", "games", "groups")},
+                                                 "window_games", "publish_every", "actors", "servers", "games", "groups",
+                                                 "learners")},
                 **flatten(p))
 
 
@@ -60,7 +61,7 @@ def cmd_run(args) -> None:
     base = dict(COMMON)
     if args.preset:
         base.update(PRESETS[args.preset])
-    for k in ("hidden", "layers", "actors", "servers", "sims", "batch", "ratio"):
+    for k in ("hidden", "layers", "actors", "servers", "sims", "batch", "ratio", "learners"):
         v = getattr(args, k)
         if v is not None:
             base[{"layers": "n_layers", "sims": "n_simulations", "batch": "batch_size", "ratio": "replay_ratio"}.get(k, k)] = v
@@ -93,6 +94,7 @@ def main(argv=None):
     for k in ("hidden", "layers", "actors", "servers", "sims", "batch"):
         r.add_argument(f"--{k}", type=int)
     r.add_argument("--ratio", type=float)
+    r.add_argument("--learners", type=int)
     r.add_argument("--learner-threads", type=int, default=2)
     r.add_argument("--warmup", type=float, default=120.0)
     r.add_argument("--window", type=float, default=60.0)

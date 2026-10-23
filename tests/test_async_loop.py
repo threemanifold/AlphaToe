@@ -193,3 +193,25 @@ def test_async_driver_trains_and_reports(tmp_path):
     assert net.meta["version"] == 6                           # the returned net is the last published version
     reloaded = StatsLog.load(tmp_path / "run" / "snapshots.jsonl")
     assert len(reloaded.snapshots) == len(log.snapshots)
+
+
+def test_two_ddp_learners_step_in_lockstep_on_the_global_batch(tmp_path):
+    cfg = AsyncConfig(game="tictactoe", n_simulations=10, hidden=16, n_layers=1, batch_size=16, window_games=60,
+                      replay_ratio=2.0, min_positions=50, publish_every=10, total_steps=40, actors=2, servers=1,
+                      games=4, groups=2, report_every=0.2, out_dir=str(tmp_path / "run"), ckpt_every=2, learners=2)
+    net, m, log = train_async(cfg, verbose=False)
+    assert [r["version"] for r in m] == [1, 2, 3, 4] and m[-1]["step"] == 40
+    assert m[-1]["samples_consumed"] == 40 * 16                 # the global batch, 8 per rank, counted once
+    assert sorted(log.ids("trainer")) == [0, 1]
+    for rank in (0, 1):                                          # both ranks stepped every step
+        assert log.latest("trainer", rank).data["steps"] == 40 and log.latest("trainer", rank).final
+    assert m[-1]["trainer_steps"] == 20 and 0 < m[-1]["ms_per_step"]   # probe: steps per rank over the last cycle
+    assert (tmp_path / "run" / "params" / "v000004.pt").exists() and not (tmp_path / "run" / "params" / "v000005.pt").exists()
+    assert json.loads((tmp_path / "run" / "checkpoint" / "run.json").read_text())["version"] == 4
+    assert net.meta["version"] == 4
+
+
+def test_single_strategy_refuses_two_learners():
+    import pytest
+    with pytest.raises(ValueError):
+        train_async(AsyncConfig(total_steps=1, learners=2, strategy="single"), verbose=False)

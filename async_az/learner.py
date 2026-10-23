@@ -62,17 +62,19 @@ def write_checkpoint(out_dir: Path, strategy, trainer, run: dict, buffer_state: 
 def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_event, device: str = "cpu",
                         init: str | None = None, t_start: float | None = None):
     """Process entry point. ``cfg`` is the run's ``AsyncConfig``; ``conn`` this rank's replay pipe
-    (``None`` for a rank that holds none); ``reports`` the driver's queue; ``t_start`` the run's
-    wall-clock start (``max_time`` counts from it)."""
+    (``None`` for a rank that holds none); ``reports`` the driver's queue; ``init`` the process
+    group's rendezvous (``world > 1``); ``t_start`` the run's wall-clock start (``max_time``
+    counts from it). Each rank trains on its share of the global batch (``local_batch``) and
+    the reported losses are averaged over the ranks."""
     if cfg.learner_threads is not None:
         torch.set_num_threads(cfg.learner_threads)
     torch.manual_seed(cfg.seed)                   # the same initial weights on every rank
     game = make_game(cfg.game)
     net = make_net(game, arch=cfg.arch, hidden=cfg.hidden, n_layers=cfg.n_layers, channels=cfg.channels)
-    strategy = make_strategy(cfg.strategy)
+    strategy = make_strategy(cfg.strategy or ("single" if world == 1 else "ddp"), backend=cfg.backend)
     strategy.setup(rank, world, device, init)
-    trainer = Trainer(strategy.wrap(net), lr=cfg.lr, weight_decay=cfg.weight_decay, batch_size=cfg.batch_size,
-                      value_weight=cfg.value_weight, seed=cfg.seed)
+    trainer = Trainer(strategy.wrap(net), lr=cfg.lr, weight_decay=cfg.weight_decay,
+                      batch_size=strategy.local_batch(cfg.batch_size), value_weight=cfg.value_weight, seed=cfg.seed)
     out_dir = Path(cfg.out_dir) if cfg.out_dir else None
     version, step = 0, 0
     if strategy.is_publisher:
@@ -107,7 +109,7 @@ def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_e
             while True:
                 t0 = time.time()
                 sampler.plan(cfg.publish_every)
-                losses = trainer.train(sampler, steps=cfg.publish_every)
+                losses = strategy.mean_over_ranks(trainer.train(sampler, steps=cfg.publish_every))
                 step += cfg.publish_every
                 version += 1
                 if strategy.is_publisher:

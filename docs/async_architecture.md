@@ -112,7 +112,7 @@ Step by step:
 | 1 | **Actor** (one per core) | G concurrent games as coroutines; local batch formation; version stamping; writing finished games | wait on another actor; hold network weights |
 | 2 | **Inference server** (one per GPU / TP group / node) | coalescing, forward pass, scatter to inboxes; weight swap | wait on an actor; know what a game or tree is |
 | 3 | **Replay buffer** (own process) | sliding window of games; insert / sample / evict; per-position version; lag statistics; compact storage + symmetry augmentation at sampling time (as `training/buffer.py`); serves ready-to-train minibatches to each learner over that learner's own pipe | train; decide the replay ratio |
-| 4 | **Learner** (one process per rank, `async_az/learner.py`) | optimiser state, gradient steps, emitting `(version, weights)`; the parallel strategy (`async_az/parallel.py`: how the ranks share one model, who publishes, who holds a replay pipe, the collective stop) | talk to actors; sample without the controller's budget; live inside the driver |
+| 4 | **Learner** (one process per rank, `async_az/learner.py`) | optimiser state, gradient steps, emitting `(version, weights)`; the parallel strategy (`async_az/parallel.py`: how the ranks share one model, who publishes, who holds a replay pipe, each rank's share of the global batch, the collective stop; `Single`, `DDP`) | talk to actors; sample without the controller's budget; live inside the driver |
 | 5 | **Parameter store** (a directory + shared version counter, not a process) | canonical versioned weights, version inside the file; publish; pull at batch boundaries, later push (notify, GPU-to-GPU) | block the trainer |
 | 6 | **Controller** (pure bookkeeping, lives inside the replay process) | the budget: samples consumed = replay ratio × positions generated, enforced by granting minibatches only when owed, in rounds across learners; the brake: generation pauses when the trainer is `max_owed_batches` behind; the generation bound (`max_version_lag`) is checked by the servers against the store | touch data; run as a process |
 | 7 | **Evaluator** | arena vs fixed opponents, head-to-head between versions with opening diversity; one game per worker (latency matters here) | run its own network; it uses the inference servers |
@@ -211,7 +211,7 @@ buffer process, parameter store with pull, controller, sync driver with the pari
 (step 4, done) → async driver, periodic metrics, steady-state benchmark, first async run
 (step 5, done) → monitoring: one ``Stats`` object per process with timed sections (step 6a,
 done) and a fixed probe over the snapshot log (step 6b, done) → learners as processes behind a
-parallel strategy (step 7a, done) → DDP on gloo, N learners (step 7b) → transport v2 (per-pair
+parallel strategy (step 7a, done) → DDP on gloo, N learners (step 7b, done) → transport v2 (per-pair
 pipes, shared-memory payload; after discussion) → evaluator → push weights → compiled game core
 → multi-node transport.
 
@@ -538,6 +538,47 @@ identical. The preset rows below are the comparison for the large runs.
 Same machine, same presets (learner on 2 threads); the 7a rows are tagged 8b77cf9 plus this
 change in `probe.jsonl`. One more process (the driver now idles on a queue next to the
 learner) costs nothing measurable; the differences are run-to-run noise.
+
+**Step 7b (2026-10-23), DDP on gloo, N learners.** The second strategy, `DDP` in
+`parallel.py`: `setup` joins the process group (backend from the config, gloo on CPU; the
+rendezvous is a free localhost port the driver picks; every collective has a 300 s timeout so a
+hung rank does not hold the others for gloo's default half hour), `wrap` returns
+`DistributedDataParallel(net)`, which broadcasts rank 0's weights at construction and averages
+gradients inside `backward`, so `Trainer` is built on the wrapper and knows nothing. Added to the
+seam for it: `local_batch` (the configured `batch_size` is the global batch; each rank requests
+its share, with a divisibility check, so one and N learners do the same arithmetic and the
+replay budget counts the same samples per step) and `mean_over_ranks` (the reported losses are
+the average over the ranks' sub-batches, one small all-reduce per cycle). `agree` is a broadcast
+from rank 0. The replay process is untouched: one pipe per rank, rounds as before; the
+all-reduce inside `backward` keeps the ranks within one step of each other, and a round gives
+every rank its batch of that step at once, so no rank waits in a collective for another's
+budget. `strategy` is now optional in the config: single for one learner, ddp for more; the
+preset runner takes `--learners`. The probe reports steps and ms per step per rank (the ranks
+step in lockstep, so summed counters would be N times the step count; `trainer_steps` in the
+flat row stays the sum). Tests: the strategy alone with two spawned ranks on CPU (deliberately
+different initial weights become equal at wrap, stay equal after steps on different data, losses
+averaged, rank 1's False becomes rank 0's True through `agree`; a note in the test: tensors put
+on a multiprocessing queue go through torch's shared-memory reduction and stall the child's
+exit for minutes, so the test ships numpy arrays), the driver with two learners (steps in
+lockstep, samples consumed = steps × global batch, per-rank probe numbers), and the learning
+test parametrized over one and two learners (two DDP learners: raw net no-loss 0.97, conversion
+1.00; same as one). Preset rows, two learners against one on the same machine:
+
+| preset | learners | states/s | pos/s | actor wait | server eval / io / idle | learner train / wait | ms/step (per rank) | bottleneck |
+|---|---|---|---|---|---|---|---|---|
+| large (4x2048) | 1 | 20 179 | 235 | 44 % | 84 / 12 / 3 % | 16 % / 84 % | 44.0 | server (3 % idle) |
+| large (4x2048) | 2 (DDP, gloo) | 20 251 | 234 | 43 % | 83 / 13 / 3 % | 23 % / 77 % | 62.6 | server (3 % idle) |
+| small (2x256) | 1 | 35 007 | 386 | 15 % | 11 / 64 / 24 % | 3 % / 97 % | 5.3 | actor (15 % idle) |
+| small (2x256) | 2 (DDP, gloo) | 32 915 | 367 | 16 % | 11 / 63 / 25 % | 2 % / 98 % | 4.1 | actor (16 % idle) |
+
+As expected on this machine: throughput is set by the budget and the actors, so two learners
+change nothing there; the step rate is identical (3.65/s large, ~6/s small) because the budget
+grants it. What the rows do measure is the cost of the all-reduce on gloo: a rank's step on
+half the batch takes 62.6 ms for the large net against 44.0 ms for the whole batch on one
+rank, so the all-reduce of its 13 M parameters (50 MB) costs about 40 ms per step, more than
+the half-batch compute it saves; for the small net the step shrinks (5.3 → 4.1 ms) because
+there is almost nothing to reduce. The two-learner path is therefore verified for structure and
+correctness (the learning test), not for speed; the speed question belongs to a GPU and nccl.
 
 **Learning test (2026-10-23).** `tests/test_async_learns.py` is the outcome check for the
 assembled system: tictactoe through `train_async` for 8000 steps (about 70 s here), then the

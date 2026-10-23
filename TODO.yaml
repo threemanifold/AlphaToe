@@ -77,7 +77,8 @@
     Step 7a: the learner is its own process (async_az/learner.py) behind a parallel strategy
     (async_az/parallel.py: wrap/publish/agree/save; Single only), the driver is a supervisor,
     checkpoint = directory (model/ by the strategy, run.json + buffer.pt); learning test
-    tests/test_async_learns.py (slow marker, `uv run pytest -m slow`). Next: 7b = DDP on
-    gloo, N learners (global batch split per rank, collective stop, per-rank probe numbers);
-    then transport v2 (per-pair pipes, shared-memory payload) after discussion; then evaluator,
+    tests/test_async_learns.py (slow marker, `uv run pytest -m slow`). Step 7b: DDP strategy on
+    gloo (global batch split per rank, losses averaged, collective stop, per-rank probe numbers,
+    `--learners` in the preset runner; learning test passes with 2 learners).
+    Next: transport v2 (per-pair pipes, shared-memory payload) after discussion; then evaluator,
     push weights, compiled game core, multi-node.

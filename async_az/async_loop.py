@@ -26,6 +26,7 @@ import json
 import multiprocessing as mp
 import os
 import queue
+import socket
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -74,7 +75,8 @@ class AsyncConfig:
     ckpt_every: int = 10             # write the checkpoint every n versions (and at the end)
     # learners
     learners: int = 1                # learner processes (ranks)
-    strategy: str = "single"         # how the ranks share the model (``parallel.py``)
+    strategy: str | None = None      # how the ranks share the model (``parallel.py``); None: single or ddp by count
+    backend: str = "gloo"            # process group backend for a distributed strategy
     learner_threads: int | None = None    # torch threads per learner (None: torch's default)
     devices: dict | None = None      # {"learners": [...], "servers": [...]} device per process; default all "cpu"
     # system
@@ -108,6 +110,12 @@ class AsyncConfig:
             raise ValueError(f"devices: need {self.learners} learner and {self.servers} server entries, "
                              f"got {len(learners)} and {len(servers)}")
         return learners, servers
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def _spawn(ctx, device: str, **kw) -> mp.Process:
@@ -152,13 +160,14 @@ class _Runtime:
         self._collector = threading.Thread(target=self._collect, daemon=True)
         self._collector.start()
         learner_devs, server_devs = cfg.device_map()
+        init = f"tcp://127.0.0.1:{_free_port()}" if cfg.learners > 1 else None   # the process group's rendezvous
         conns, self.learners = [], []
         for r in range(cfg.learners):
             learner_end, service_end = ctx.Pipe()
             conns.append(service_end)
             self.learners.append(_spawn(ctx, learner_devs[r], target=run_learner_process,
                                         args=(r, cfg.learners, cfg, store, learner_end, self.reports, self.stop_learners),
-                                        kwargs=dict(t_start=t_start), name=f"learner{r}"))
+                                        kwargs=dict(init=init, t_start=t_start), name=f"learner{r}"))
             learner_end.close()              # the child holds the only copy: its exit is EOF for the replay process
         self.replay = ctx.Process(target=run_replay_process,
                                   args=(game.name, cfg.window_games, cfg.augment, cfg.seed, self.ingest, conns, False),
@@ -249,8 +258,8 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
     and the snapshot log."""
     if cfg.total_steps is None and cfg.max_time is None:
         raise ValueError("set total_steps and/or max_time")
-    if cfg.learners != 1:
-        raise NotImplementedError("more than one learner needs a distributed strategy (step 7b)")
+    if cfg.learners > 1 and cfg.strategy == "single":
+        raise ValueError("strategy 'single' is one learner; use 'ddp' (or leave strategy unset) for more")
     game = make_game(cfg.game)
     out_dir = Path(cfg.out_dir) if cfg.out_dir else None
     if out_dir:

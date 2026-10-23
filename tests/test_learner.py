@@ -47,4 +47,4 @@ def test_single_strategy_rejects_a_world_of_more_than_one():
     with pytest.raises(ValueError):
         Single().setup(0, 2)
     with pytest.raises(ValueError):
-        make_strategy("ddp")
+        make_strategy("fsdp")

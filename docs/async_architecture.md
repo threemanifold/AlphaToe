@@ -209,8 +209,10 @@ Build order: game & search core with the coroutine interface (step 1, done) → 
 queue transport (step 2, done) → actor + inference server, throughput (step 3, done) → replay
 buffer process, parameter store with pull, controller, sync driver with the parity test
 (step 4, done) → async driver, periodic metrics, steady-state benchmark, first async run
-(step 5, done) → transport v2 (per-pair pipes, shared-memory payload; after discussion) →
-evaluator → push weights → compiled game core → multi-node transport.
+(step 5, done) → monitoring: one ``Stats`` object per process with timed sections (step 6a,
+done) and a fixed probe over the snapshot log (step 6b) → transport v2 (per-pair pipes,
+shared-memory payload; after discussion) → evaluator → push weights → compiled game core →
+multi-node transport.
 
 ## Step 4 (2026-10-19): the loop rebuilt from the components
 
@@ -385,6 +387,24 @@ cost only a shared-memory payload removes. The big-net pair reaches 27.6k, not 2
 each server's forward takes 1.6× longer when two run concurrently (3.4 vs 2.1 ms per round),
 most likely cache or memory-bandwidth contention between two 54 MB weight streams, or 11 busy
 processes on 10 performance cores; a property of this CPU-only box, not of the design.
+
+**Step 6a (2026-10-23), timing through one object.** Every process keeps a ``Stats``
+(`async_az/stats.py`) with sections and counters declared at construction; a section is timed
+with ``with stats.time("eval"):``, the main loop with ``with stats.run():``. Sections nest
+exclusively (a parent's seconds exclude its children) and, with the untimed remainder,
+partition ``t_total``; a snapshot includes the elapsed part of an open section, so one taken
+mid-wait is right. Durations come from ``perf_counter`` (monotonic, per process; the wall
+clock is adjustable and a sum of thousands of wall-clock differences inherits every
+adjustment), snapshot timestamps from ``time.time`` (the only clock comparable across
+processes). The clock is a constructor argument, which is where CUDA events will plug in.
+Sections: actor ``wait``; server ``eval`` (nested in) ``io``, ``idle``, ``reload``, ``lag_wait``
+(its reloads now booked once, as ``reload``, where before they were counted in both); replay
+``sample``; trainer ``wait`` (inside the prefetch sampler, which the driver's trainer object
+owns). The two stats dataclasses and all hand-rolled timing are gone; the stats queues carry
+snapshot dicts. Same definitions, same columns: G=48 K=2 rerun after the change gives 20.4k
+states/s, actor work 57 %, server eval/io/idle 84/13/3 %, batch 61.6, trainer 13 % stepping at
+39.9 ms/step, replay 1.89 ms per batch, against 21.1k, 58 %, 84/13/2 %, 61.3, 15 %, 37.7 ms and
+1.88 ms before: within run-to-run noise.
 
 *Full system (2026-10-20): 4 actors, 1 server, replay process, trainer (2 torch threads), MLP
 4x2048, batch 256, replay ratio 4, publish every 20 steps, 120 s warm-up, 60 s window

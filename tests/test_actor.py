@@ -68,7 +68,7 @@ def test_actor_games_match_serial_reference_for_any_split(games, groups):
         assert rec.outcome == outcome and np.all(rec.versions == 9)
     assert server.stats.states == stats.states == sum(r.n_requests for r in records)
     if games > 1:
-        assert server.stats.mean_batch > 1.0  # batching across games actually happened
+        assert server.stats.states / server.stats.rounds > 1.0  # batching across games actually happened
 
 
 def test_batched_evaluation_is_close_to_per_row():
@@ -105,9 +105,9 @@ def test_actor_and_server_processes_over_mp_transport(tmp_path):
         a.join(timeout=30)
     stop.set(); server.join(timeout=30)
     sstats = server_stats_q.get(timeout=10)
-    assert sorted(stats) == [0, 1] and all(s.games == per_actor for s in stats.values())
+    assert sorted(stats) == [0, 1] and all(s["games"] == per_actor for s in stats.values())
     assert len({r.seed for r in records}) == n_actors * per_actor  # every game exactly once, all distinct
-    assert sstats.states == sum(r.n_requests for r in records)
+    assert sstats["states"] == sum(r.n_requests for r in records)
     for i in range(n_actors):  # bit-identical to the serial reference, per actor seed
         for j in range(per_actor):
             ref, outcome, _ = play_selfplay_game(g, net, seed=game_seed(100 + i, j), **SP)

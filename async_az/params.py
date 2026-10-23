@@ -93,9 +93,9 @@ class ParameterStore:
 
     def wait_servers(self, version: int, timeout: float = 60.0, poll: float = 0.002) -> bool:
         """Block until every registered server has loaded ``version`` (or newer)."""
-        t0 = time.time()
+        t0 = time.perf_counter()
         while not self.servers_at(version):
-            if time.time() - t0 > timeout:
+            if time.perf_counter() - t0 > timeout:
                 return False
             time.sleep(poll)
         return True

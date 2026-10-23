@@ -34,7 +34,7 @@ from games.base import Game
 from training.buffer import ReplayBuffer
 from .controller import Controller, ControllerConfig
 from .selfplay import GameRecord
-from .stats import Reporter
+from .stats import Reporter, Stats
 
 
 class GameReplayBuffer(ReplayBuffer):
@@ -164,12 +164,14 @@ class PrefetchSampler:
     yet (the async driver checks its processes are alive); ``t_wait`` accumulates that time,
     which is the learner's idle time: waiting for the budget, i.e. for the actors."""
 
-    def __init__(self, client: ReplayClient, depth: int = 2, on_wait=None, wait_timeout: float = 1.0):
+    def __init__(self, client: ReplayClient, depth: int = 2, on_wait=None, wait_timeout: float = 1.0,
+                 stats: Stats | None = None):
         self.client, self.depth = client, depth
         self.to_request: int | None = None
         self.on_wait, self.wait_timeout = on_wait, wait_timeout
-        self.t_wait = 0.0
-        self.batches = 0
+        # ``wait``: blocked until a minibatch arrives (the learner's idle time); the driver passes
+        # its own object so the trainer's t_total and this wait live together
+        self.stats = stats if stats is not None else Stats(sections=("wait",), counters=("batches",))
 
     def plan(self, steps: int) -> None:
         self.to_request = steps
@@ -180,12 +182,11 @@ class PrefetchSampler:
             c.request(batch_size)
             if self.to_request is not None:
                 self.to_request -= 1
-        t = time.time()
-        while not c.conn.poll(self.wait_timeout):
-            if self.on_wait is not None:
-                self.on_wait()
-        self.t_wait += time.time() - t
-        self.batches += 1
+        with self.stats.time("wait"):
+            while not c.conn.poll(self.wait_timeout):
+                if self.on_wait is not None:
+                    self.on_wait()
+        self.stats.count("batches")
         return c.receive()
 
 
@@ -214,8 +215,7 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
     staging: list[GameRecord] = []
     ctl = Controller(controller) if controller is not None else None
     current_version = 0
-    t_sample = 0.0
-    rounds = 0
+    stats = Stats(sections=("sample",), counters=("rounds",))   # rounds: minibatch rounds granted
     pending: dict[Connection, deque[int]] = {}    # per learner: queued sample requests awaiting the budget
     rep = Reporter(report_queue, "replay", 0, report_every)
 
@@ -233,11 +233,8 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
                     ctl.on_generated(len(rec.samples))
 
     def sample(bs: int):
-        nonlocal t_sample
-        t = time.time()
-        out = buf.sample(bs, rng)
-        t_sample += time.time() - t
-        return out
+        with stats.time("sample"):
+            return buf.sample(bs, rng)
 
     def info() -> dict:
         d = buf.lag_stats(current_version)
@@ -247,12 +244,11 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
 
     def snapshot() -> dict:
         d = {k: v for k, v in info().items() if isinstance(v, (int, float))}
-        d.update(t_sample=t_sample, rounds=rounds, pending=sum(len(q) for q in pending.values()))
+        d.update(stats.snapshot(), pending=sum(len(q) for q in pending.values()))
         return d
 
     def grant() -> None:
         """One round: every live learner has a request queued and the budget covers them all."""
-        nonlocal rounds
         if ctl is None or not live or not all(pending.get(c) for c in live):
             return
         need = sum(pending[c][0] for c in live)
@@ -262,49 +258,50 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
             bs = pending[c].popleft()
             c.send(sample(bs))
             ctl.on_consumed(bs)
-        rounds += 1
+        stats.count("rounds")
 
     live = list(conns)
-    while live:
-        rep.maybe(snapshot)
-        if ctl is None or not ctl.generation_blocked:
-            ingest()
-        for c in wait(live, timeout=poll):
-            try:
-                cmd, arg = c.recv()
-            except EOFError:
-                live.remove(c)
-                pending.pop(c, None)
-                continue
-            if cmd == "sample":
-                if ctl is None:
-                    c.send(sample(arg))
-                else:
-                    pending.setdefault(c, deque()).append(arg)
-            elif cmd == "info":
-                if arg is not None:
+    with stats.run():
+        while live:
+            rep.maybe(snapshot)
+            if ctl is None or not ctl.generation_blocked:
+                ingest()
+            for c in wait(live, timeout=poll):
+                try:
+                    cmd, arg = c.recv()
+                except EOFError:
+                    live.remove(c)
+                    pending.pop(c, None)
+                    continue
+                if cmd == "sample":
+                    if ctl is None:
+                        c.send(sample(arg))
+                    else:
+                        pending.setdefault(c, deque()).append(arg)
+                elif cmd == "info":
+                    if arg is not None:
+                        current_version = arg
+                    c.send(info())
+                elif cmd == "published":
                     current_version = arg
-                c.send(info())
-            elif cmd == "published":
-                current_version = arg
-                if ctl is not None:
-                    ctl.on_published(arg)
-                c.send(info())
-            elif cmd == "commit":
-                while len(staging) < arg:
-                    time.sleep(poll)
-                    ingest()
-                staging.sort(key=lambda r: r.index)
-                batch, staging[:] = staging[:arg], staging[arg:]
-                for r in batch:
-                    buf.add_game(r)
-                c.send(_fresh_arrays(batch))
-            elif cmd == "state":
-                c.send(buf.state())
-            elif cmd == "stop":
-                live.remove(c)
-                pending.pop(c, None)
-            else:
-                raise ValueError(f"unknown replay command {cmd!r}")
-        grant()
+                    if ctl is not None:
+                        ctl.on_published(arg)
+                    c.send(info())
+                elif cmd == "commit":
+                    while len(staging) < arg:
+                        time.sleep(poll)
+                        ingest()
+                    staging.sort(key=lambda r: r.index)
+                    batch, staging[:] = staging[:arg], staging[arg:]
+                    for r in batch:
+                        buf.add_game(r)
+                    c.send(_fresh_arrays(batch))
+                elif cmd == "state":
+                    c.send(buf.state())
+                elif cmd == "stop":
+                    live.remove(c)
+                    pending.pop(c, None)
+                else:
+                    raise ValueError(f"unknown replay command {cmd!r}")
+            grant()
     rep.final(snapshot)

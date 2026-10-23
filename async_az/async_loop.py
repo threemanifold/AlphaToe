@@ -37,7 +37,7 @@ from .controller import ControllerConfig
 from .inference import run_server_process
 from .params import ParameterStore
 from .replay_buffer import PrefetchSampler, ReplayClient, run_replay_process
-from .stats import Snapshot, StatsLog
+from .stats import Snapshot, Stats, StatsLog
 from .transport import MPTransport
 
 
@@ -196,7 +196,8 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
     version, step = 0, 0
     store.publish(net, version, step=0)
     rt = _Runtime(cfg, game, store, ctx)
-    sampler = PrefetchSampler(rt.client, depth=cfg.prefetch, on_wait=rt.check_alive)
+    tstats = Stats(sections=("wait",), counters=("batches",))   # the trainer: waiting for batches vs stepping
+    sampler = PrefetchSampler(rt.client, depth=cfg.prefetch, on_wait=rt.check_alive, stats=tstats)
     metrics: list[dict] = []
     if verbose:
         print(f"{cfg.game}: {net.describe()}, {net.n_params()} params, async: {cfg.actors} actors x G{cfg.games} K{cfg.groups}, "
@@ -210,41 +211,42 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
                     "version": version, "step": step, "controller": info, "config": asdict(cfg)},
                    out_dir / "resume.pt")
 
-    t_start = time.time()
+    t_start = time.time()                 # wall-clock stamps (t_start, t0, t1) align with the children's snapshots
     try:
-        while True:
-            t0 = time.time()
-            w0 = sampler.t_wait
-            sampler.plan(cfg.publish_every)
-            losses = trainer.train(sampler, steps=cfg.publish_every)
-            step += cfg.publish_every
-            version += 1
-            store.publish(net, version, step=step)
-            info = rt.client.published(version)
-            t1 = time.time()
-            rt.log.add(Snapshot("trainer", 0, t1, {"steps": step, "version": version, "t_total": t1 - t_start,
-                                                     "t_wait": sampler.t_wait, "batches": sampler.batches}))
-            m = {"version": version, "step": step, "elapsed": t1 - t_start, "t_cycle": t1 - t0,
-                 "trainer_idle": (sampler.t_wait - w0) / (t1 - t0),
-                 **{k: losses[k] for k in ("loss_policy", "loss_value", "loss")},
-                 **{k: v for k, v in info.items() if isinstance(v, (int, float))},
-                 **_rate(rt.log, "actor", t0, t1), **_rate(rt.log, "server", t0, t1)}
-            metrics.append(m)
-            if out_dir:
-                (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
-            if verbose:
-                print(f"v{version:4d} step {step:6d} {m['elapsed']:6.0f}s  loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}  "
-                      f"buf {m.get('positions', 0):6d}  owed {m.get('samples_owed', 0):8.0f}  "
-                      f"age {m.get('sampled_age_mean', 0):4.1f}  trainer idle {m['trainer_idle']:.0%}  "
-                      f"{m.get('games_per_s', 0):5.2f} games/s  actor idle {m.get('actor_idle', 0):.0%}  "
-                      f"server idle {m.get('server_idle', 0):.0%}")
-            if on_cycle:
-                on_cycle(m)
-            if version % cfg.ckpt_every == 0:
-                checkpoint(info)
-            if (cfg.total_steps is not None and step >= cfg.total_steps) or \
-               (cfg.max_time is not None and t1 - t_start >= cfg.max_time):
-                break
+        with tstats.run():
+            while True:
+                t0 = time.time()
+                s0 = tstats.snapshot()
+                sampler.plan(cfg.publish_every)
+                losses = trainer.train(sampler, steps=cfg.publish_every)
+                step += cfg.publish_every
+                version += 1
+                store.publish(net, version, step=step)
+                info = rt.client.published(version)
+                t1 = time.time()
+                s1 = tstats.snapshot()
+                rt.log.add(Snapshot("trainer", 0, t1, {"steps": step, "version": version, **s1}))
+                m = {"version": version, "step": step, "elapsed": t1 - t_start, "t_cycle": s1["t_total"] - s0["t_total"],
+                     "trainer_idle": (s1["t_wait"] - s0["t_wait"]) / (s1["t_total"] - s0["t_total"]),
+                     **{k: losses[k] for k in ("loss_policy", "loss_value", "loss")},
+                     **{k: v for k, v in info.items() if isinstance(v, (int, float))},
+                     **_rate(rt.log, "actor", t0, t1), **_rate(rt.log, "server", t0, t1)}
+                metrics.append(m)
+                if out_dir:
+                    (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
+                if verbose:
+                    print(f"v{version:4d} step {step:6d} {m['elapsed']:6.0f}s  loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}  "
+                          f"buf {m.get('positions', 0):6d}  owed {m.get('samples_owed', 0):8.0f}  "
+                          f"age {m.get('sampled_age_mean', 0):4.1f}  trainer idle {m['trainer_idle']:.0%}  "
+                          f"{m.get('games_per_s', 0):5.2f} games/s  actor idle {m.get('actor_idle', 0):.0%}  "
+                          f"server idle {m.get('server_idle', 0):.0%}")
+                if on_cycle:
+                    on_cycle(m)
+                if version % cfg.ckpt_every == 0:
+                    checkpoint(info)
+                if (cfg.total_steps is not None and step >= cfg.total_steps) or \
+                   (cfg.max_time is not None and t1 - t_start >= cfg.max_time):
+                    break
         checkpoint(info)
     finally:
         rt.close()

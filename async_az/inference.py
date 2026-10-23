@@ -18,31 +18,21 @@ slow side is the replay process's owed cap (see ``controller.py``).
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
 
 import numpy as np
 
 from .params import ParameterStore, version_of
-from .stats import Reporter, counters
+from .stats import Reporter, Stats
 from .transport import ServerEndpoint, serve_once
 
-
-@dataclass
-class ServerStats:
-    rounds: int = 0
-    states: int = 0
-    requests: int = 0
-    t_total: float = 0.0
-    t_eval: float = 0.0     # forward pass
-    t_io: float = 0.0       # rest of a non-empty round: take (unpickle) + split + reply (pickle)
-    t_idle: float = 0.0     # rounds that found nothing waiting
-    reloads: int = 0
-    t_reload: float = 0.0
-    t_lag_wait: float = 0.0 # refusing to serve while behind by more than max_version_lag
-
-    @property
-    def mean_batch(self) -> float:
-        return self.states / self.rounds if self.rounds else 0.0
+# How a server's time is partitioned (see ``Stats``):
+#   eval      forward pass
+#   io        rest of a non-empty round: take (unpickle) + split + reply (pickle)
+#   idle      rounds that found nothing waiting (within max_wait)
+#   reload    loading a newer version from the store
+#   lag_wait  refusing to serve while behind by more than max_version_lag (its reloads excluded)
+SERVER_SECTIONS = ("eval", "io", "idle", "reload", "lag_wait")
+SERVER_COUNTERS = ("rounds", "states", "reloads")
 
 
 class InferenceServer:
@@ -55,54 +45,44 @@ class InferenceServer:
         self.max_requests, self.max_wait, self.device = max_requests, max_wait, device
         self.per_row = per_row  # evaluate one state at a time (bit-identical to the serial evaluator; tests)
         self.store, self.slot, self.max_version_lag = store, slot, max_version_lag
-        self._t0: float | None = None
         self.net.to(device).eval()
-        self.stats = ServerStats()
+        self.stats = Stats(SERVER_SECTIONS, SERVER_COUNTERS)
         self._torch = torch
         self._report()
 
     def _evaluate(self, obs: np.ndarray, mask: np.ndarray):
-        t = time.time()
-        if self.per_row:
-            out = [self.net.predict(o, m) for o, m in zip(obs, mask)]
-            priors, values = np.stack([p for p, _ in out]), np.array([v for _, v in out], dtype=np.float32)
-        else:
-            priors, values = self.net.predict_batch(obs, mask)
-        self.stats.t_eval += time.time() - t
-        self.stats.rounds += 1
-        self.stats.states += len(obs)
+        with self.stats.time("eval"):
+            if self.per_row:
+                out = [self.net.predict(o, m) for o, m in zip(obs, mask)]
+                priors, values = np.stack([p for p, _ in out]), np.array([v for _, v in out], dtype=np.float32)
+            else:
+                priors, values = self.net.predict_batch(obs, mask)
+        self.stats.count("rounds")
+        self.stats.count("states", len(obs))
         return priors, values
 
     def step(self) -> int:
         """One round; returns states served (0 if nothing was waiting within ``max_wait``)."""
-        t = time.time()
-        e0 = self.stats.t_eval
-        n = serve_once(self.ep, self._evaluate, self.version, self.max_requests, self.max_wait)
-        dt = time.time() - t
-        if n == 0:
-            self.stats.t_idle += dt
-        else:
-            self.stats.t_io += dt - (self.stats.t_eval - e0)
+        with self.stats.time("io") as sec:        # eval nests inside and is excluded from io
+            n = serve_once(self.ep, self._evaluate, self.version, self.max_requests, self.max_wait)
+            if n == 0:
+                sec.rename("idle")
         return n
 
-    def serve(self, stop, reporter: Reporter | None = None) -> ServerStats:
+    def serve(self, stop, reporter: Reporter | None = None) -> Stats:
         """Rounds until ``stop()``; ``reporter`` (optional) emits a snapshot every period."""
-        self._t0 = t0 = time.time()
         rep = reporter or Reporter(None, "server", 0)
-        while not stop():
-            rep.maybe(self.snapshot)
-            self.maybe_reload()
-            self.wait_lag_bound(stop)
-            self.step()
-        self.stats.t_total += time.time() - t0
-        self._t0 = None
+        with self.stats.run():
+            while not stop():
+                rep.maybe(self.snapshot)
+                self.maybe_reload()
+                self.wait_lag_bound(stop)
+                self.step()
         rep.final(self.snapshot)
         return self.stats
 
     def snapshot(self) -> dict:
-        d = counters(self.stats)
-        if self._t0 is not None:
-            d["t_total"] += time.time() - self._t0
+        d = self.stats.snapshot()
         d["version"] = self.version
         return d
 
@@ -120,10 +100,9 @@ class InferenceServer:
         """Pull: load the store's newest version if it is newer than ours (batch boundary)."""
         if self.store is None or self.store.version <= self.version:
             return False
-        t = time.time()
-        self.load(str(self.store.path(self.store.version)))
-        self.stats.reloads += 1
-        self.stats.t_reload += time.time() - t
+        with self.stats.time("reload"):
+            self.load(str(self.store.path(self.store.version)))
+        self.stats.count("reloads")
         return True
 
     def behind(self) -> int:
@@ -134,11 +113,10 @@ class InferenceServer:
         """Generation bound: refuse to serve while more than ``max_version_lag`` behind."""
         if self.max_version_lag is None:
             return
-        t = time.time()
-        while self.behind() > self.max_version_lag and not stop():
-            if not self.maybe_reload():
-                time.sleep(poll)
-        self.stats.t_lag_wait += time.time() - t
+        with self.stats.time("lag_wait"):         # the reloads it triggers are booked as reload
+            while self.behind() > self.max_version_lag and not stop():
+                if not self.maybe_reload():
+                    time.sleep(poll)
 
     def _report(self) -> None:
         if self.store is not None and self.slot is not None:
@@ -153,7 +131,7 @@ def run_server_process(endpoint: ServerEndpoint, net_path: str | None, stop_even
                        server_id: int = 0):
     """Process entry point. Weights from ``net_path`` (version ``version``) or, with a ``store``
     and no path, the store's newest version; the store is polled between rounds either way.
-    ``stats_queue`` gets the final ``ServerStats``; ``report_queue`` periodic ``Snapshot``s."""
+    ``stats_queue`` gets the final stats snapshot; ``report_queue`` periodic ``Snapshot``s."""
     import torch
     torch.set_num_threads(threads)
     from agents.network import PolicyValueNet
@@ -165,4 +143,4 @@ def run_server_process(endpoint: ServerEndpoint, net_path: str | None, stop_even
                              max_version_lag)
     stats = server.serve(stop_event.is_set, Reporter(report_queue, "server", server_id, report_every))
     if stats_queue is not None:
-        stats_queue.put(stats)
+        stats_queue.put(stats.snapshot())

@@ -17,15 +17,14 @@ and equal to the serial reference game by game.
 """
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Generator
 
 import numpy as np
 
 from games.base import Game, State
 from .selfplay import GameRecord, game_seed, selfplay_game
-from .stats import Reporter, counters
+from .stats import Reporter, Stats
 from .transport import ActorEndpoint, Response
 
 
@@ -44,37 +43,19 @@ class ActorConfig:
     groups: int = 2         # requests in flight (G games split into this many batches)
 
 
-@dataclass
-class ActorStats:
-    games: int = 0
-    positions: int = 0
-    requests: int = 0
-    states: int = 0
-    t_total: float = 0.0
-    t_wait: float = 0.0     # blocked on the inbox with nothing to advance
-    versions: list[int] = field(default_factory=list)
-
-    @property
-    def idle_fraction(self) -> float:
-        return self.t_wait / self.t_total if self.t_total else 0.0
-
-
 class Actor:
     def __init__(self, game: Game, endpoint: ActorEndpoint, config: ActorConfig, seed: int,
                  sink: Callable[[GameRecord], None]):
         self.game, self.ep, self.cfg, self.seed, self.sink = game, endpoint, config, seed, sink
-        self.stats = ActorStats()
+        # ``wait``: blocked on the inbox with nothing to advance; the remainder of t_total is search work
+        self.stats = Stats(sections=("wait",), counters=("games", "positions", "requests", "states"))
         self._next_game = 0                 # games started over the actor's life (default seeding)
         self._run_games: list[tuple[int, int]] | None = None
         self._run_started = 0
-        self._t0: float | None = None
 
     def snapshot(self) -> dict:
-        """Cumulative counters, with the running time of the current ``run`` included."""
-        d = counters(self.stats)
-        if self._t0 is not None:
-            d["t_total"] += time.time() - self._t0
-        return d
+        """Cumulative counters and seconds, including the current ``run`` so far."""
+        return self.stats.snapshot()
 
     def _new_game(self) -> tuple[GameGen, State, int]:
         """Next game of the current run: ``(generator, first pending state, game index)``."""
@@ -91,7 +72,7 @@ class Actor:
 
     def run(self, n_games: int | None = None, stop: Callable[[], bool] | None = None,
             on_block: Callable[[], None] | None = None,
-            games: list[tuple[int, int]] | None = None, reporter: Reporter | None = None) -> ActorStats:
+            games: list[tuple[int, int]] | None = None, reporter: Reporter | None = None) -> Stats:
         """Play until ``n_games`` finished (or ``stop()`` is true). Finished games go to ``sink``.
 
         ``games``: explicit ``(index, seed)`` pairs to play instead of the actor's own seeding
@@ -102,7 +83,6 @@ class Actor:
         flight (they are not recorded). ``reporter`` emits a snapshot every period; the inbox
         wait is bounded by that period so a stalled actor still reports."""
         cfg, ep, st = self.cfg, self.ep, self.stats
-        self._t0 = t0 = time.time()
         rep = reporter or Reporter(None, "actor", ep.actor_id)
         self._run_games, self._run_started = games, 0
         n_games = len(games) if games is not None else n_games
@@ -127,30 +107,28 @@ class Actor:
             rid = ep.post(obs, mask)
             in_flight[rid] = slots
             busy.update(slots)
-            st.requests += 1
-            st.states += len(slots)
+            st.count("requests")
+            st.count("states", len(slots))
 
         # After posting, every live slot is out on a request, so there is nothing to advance until
         # an answer arrives: block for the first one and absorb everything that came. The overlap
         # that hides latency is between absorbing one group's answer here and the server working
         # on the other groups' requests meanwhile.
-        while gens:
-            rep.maybe(self.snapshot)
-            if stop is not None and stop():
-                break
-            for g in groups:
-                post(g)
-            if not in_flight:   # unreachable while games are alive (every live slot is busy or just posted);
-                break           # guards against spinning forever if that invariant ever breaks
-            if on_block is not None:
-                on_block()
-            t = time.time()
-            responses = ep.wait(timeout=rep.every if rep.enabled else None)
-            st.t_wait += time.time() - t
-            for r in responses:
-                self._absorb(r, in_flight.pop(r.request_id), gens, pending, index, busy, n_games, stop)
-        st.t_total += time.time() - t0
-        self._t0 = None
+        with st.run():
+            while gens:
+                rep.maybe(self.snapshot)
+                if stop is not None and stop():
+                    break
+                for g in groups:
+                    post(g)
+                if not in_flight:   # unreachable while games are alive (every live slot is busy or just posted);
+                    break           # guards against spinning forever if that invariant ever breaks
+                if on_block is not None:
+                    on_block()
+                with st.time("wait"):
+                    responses = ep.wait(timeout=rep.every if rep.enabled else None)
+                for r in responses:
+                    self._absorb(r, in_flight.pop(r.request_id), gens, pending, index, busy, n_games, stop)
         self._run_games = None
         rep.final(self.snapshot)
         return st
@@ -167,9 +145,8 @@ class Actor:
             except StopIteration as done:
                 rec: GameRecord = done.value
                 rec.index = index[s]
-                st.games += 1
-                st.positions += len(rec.samples)
-                st.versions.append(int(rec.versions.max()))
+                st.count("games")
+                st.count("positions", len(rec.samples))
                 self.sink(rec)
                 more = (n_games is None or self._run_started < n_games) and not (stop and stop())
                 if more:
@@ -186,7 +163,7 @@ def run_actor_process(game_name: str, endpoint: ActorEndpoint, config: ActorConf
     Without ``cmd_queue``: one run of ``n_games`` (``None`` = until ``stop_event``), stats at
     the end. With ``cmd_queue``: a persistent actor serving commands until ``("stop",)``:
     ``("play", [(index, seed), ...])`` plays exactly those games, ``("run", n)`` plays ``n`` of
-    its own; stats are reported after each command as ``(actor_id, ActorStats)``.
+    its own; stats are reported after each command as ``(actor_id, snapshot dict)``.
     ``report_queue``: periodic ``Snapshot``s (see ``stats.py``)."""
     import torch
     torch.set_num_threads(1)
@@ -197,7 +174,7 @@ def run_actor_process(game_name: str, endpoint: ActorEndpoint, config: ActorConf
     if cmd_queue is None:
         stats = actor.run(n_games, stop=stop, reporter=rep)
         if stats_queue is not None:
-            stats_queue.put((endpoint.actor_id, stats))
+            stats_queue.put((endpoint.actor_id, stats.snapshot()))
         return
     while True:
         cmd, *args = cmd_queue.get()
@@ -210,4 +187,4 @@ def run_actor_process(game_name: str, endpoint: ActorEndpoint, config: ActorConf
         else:
             raise ValueError(f"unknown actor command {cmd!r}")
         if stats_queue is not None:
-            stats_queue.put((endpoint.actor_id, stats))
+            stats_queue.put((endpoint.actor_id, stats.snapshot()))

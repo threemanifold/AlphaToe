@@ -10,13 +10,21 @@ invisible. Every blocking wait in the system is therefore bounded by the report 
 Snapshots carry *cumulative* counters and a timestamp, never deltas: a collector differences
 consecutive snapshots, so a lost or late message changes resolution but no total, and a
 steady-state measurement is just two snapshots per process with everything else discarded.
+
+Timing (step 6): every process keeps one ``Stats`` with declared *sections* and *counters*.
+A section is timed with ``with stats.time("eval"):``; sections may nest and are exclusive
+(a parent's seconds exclude its children), so the sections of a process plus the untimed
+remainder partition its ``t_total`` (``with stats.run():`` around the main loop). Durations
+come from ``perf_counter`` (monotonic, per process); snapshot timestamps from ``time.time``
+(the wall clock, the only one comparable across processes). The clock is a constructor
+argument: a GPU section will record device events behind the same ``with``.
 """
 from __future__ import annotations
 
 import json
 import time
-from dataclasses import asdict, dataclass, field, is_dataclass
-from typing import Any, Callable
+from dataclasses import asdict, dataclass
+from typing import Any, Callable, Iterable
 
 
 @dataclass
@@ -28,10 +36,107 @@ class Snapshot:
     final: bool = False         # the process's last snapshot
 
 
-def counters(obj) -> dict[str, Any]:
-    """A dataclass of counters as a plain dict of numbers (lists and nested objects dropped)."""
-    d = asdict(obj) if is_dataclass(obj) else dict(obj)
-    return {k: v for k, v in d.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+class _Section:
+    """Handle for one declared section; ``with stats.time(name):`` enters it."""
+    __slots__ = ("_stats", "name", "_as", "_t0", "_child")
+
+    def __init__(self, stats: "Stats", name: str):
+        self._stats, self.name, self._as = stats, name, None
+        self._t0: float | None = None
+        self._child = 0.0
+
+    def rename(self, name: str) -> None:
+        """Book the open section under ``name`` instead (decided after the fact, e.g. a server
+        round that turned out empty is ``idle`` rather than ``io``)."""
+        if name not in self._stats.seconds:
+            raise KeyError(f"undeclared section {name!r}")
+        self._as = name
+
+    def __enter__(self) -> "_Section":
+        if self._t0 is not None:
+            raise RuntimeError(f"section {self.name!r} entered while open")
+        self._t0, self._child = self._stats.clock(), 0.0
+        self._stats._open.append(self)
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        st = self._stats
+        elapsed = st.clock() - self._t0
+        st._open.pop()
+        st.seconds[self._as or self.name] += elapsed - self._child
+        if st._open:
+            st._open[-1]._child += elapsed
+        self._t0, self._as = None, None
+        return False
+
+    def _open_seconds(self, now: float) -> float:
+        return now - self._t0 - self._child
+
+
+class _Run:
+    __slots__ = ("_stats",)
+
+    def __init__(self, stats: "Stats"):
+        self._stats = stats
+
+    def __enter__(self):
+        st = self._stats
+        if st._run_t0 is not None:
+            raise RuntimeError("run() entered while running")
+        st._run_t0 = st.clock()
+
+    def __exit__(self, *exc) -> bool:
+        st = self._stats
+        st.t_total += st.clock() - st._run_t0
+        st._run_t0 = None
+        return False
+
+
+class Stats:
+    """Declared sections (seconds) and counters of one process, read as ``stats.t_eval`` /
+    ``stats.states``; ``snapshot()`` is a flat dict of all of them, including the elapsed part
+    of any open section and run, so a snapshot taken mid-wait is right.
+
+    Sections nest exclusively and partition ``t_total`` together with the untimed remainder
+    (an actor's search work, a trainer's stepping). A section cannot be re-entered while open."""
+
+    def __init__(self, sections: Iterable[str] = (), counters: Iterable[str] = (), clock: Callable[[], float] = time.perf_counter):
+        self.clock = clock
+        self.seconds: dict[str, float] = {name: 0.0 for name in sections}
+        self.counts: dict[str, int] = {name: 0 for name in counters}
+        self.t_total = 0.0
+        self._sections = {name: _Section(self, name) for name in self.seconds}
+        self._open: list[_Section] = []
+        self._run_t0: float | None = None
+        if "total" in self.seconds:
+            raise ValueError("'total' is reserved")
+
+    def time(self, name: str) -> _Section:
+        return self._sections[name]
+
+    def run(self) -> _Run:
+        """``with stats.run():`` accumulates ``t_total`` (inclusive); may be entered repeatedly."""
+        return _Run(self)
+
+    def count(self, name: str, n: int = 1) -> None:
+        self.counts[name] += n
+
+    def __getattr__(self, name: str):
+        d = self.__dict__
+        if "counts" in d and name in d["counts"]:
+            return d["counts"][name]
+        if name.startswith("t_") and "seconds" in d and name[2:] in d["seconds"]:
+            return d["seconds"][name[2:]]
+        raise AttributeError(name)
+
+    def snapshot(self) -> dict[str, Any]:
+        now = self.clock()
+        d: dict[str, Any] = dict(self.counts)
+        d.update({f"t_{k}": v for k, v in self.seconds.items()})
+        for sec in self._open:
+            d[f"t_{sec._as or sec.name}"] += sec._open_seconds(now)
+        d["t_total"] = self.t_total + (now - self._run_t0 if self._run_t0 is not None else 0.0)
+        return d
 
 
 class Reporter:

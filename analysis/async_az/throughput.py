@@ -86,15 +86,15 @@ def actor_run(game_name, path, n_games, sims, G, K, n_actors, n_servers, max_wai
     for s in servers:
         s.join()
     ss = [sstats_q.get() for _ in servers]
-    rounds = sum(x.rounds for x in ss)
+    rounds = sum(x["rounds"] for x in ss)
     return dict(wall=wall, positions=sum(len(r.samples) for r in records),
-                idle=sum(s.idle_fraction for _, s in stats) / n_actors,
-                requests=sum(s.requests for _, s in stats),
-                mean_batch=sum(x.states for x in ss) / max(rounds, 1),
+                idle=sum(s["t_wait"] / s["t_total"] for _, s in stats) / n_actors,
+                requests=sum(s["requests"] for _, s in stats),
+                mean_batch=sum(x["states"] for x in ss) / max(rounds, 1),
                 # shares of a server's life, averaged over servers
-                server_eval=sum(x.t_eval / x.t_total for x in ss) / n_servers,
-                server_io=sum(x.t_io / x.t_total for x in ss) / n_servers,
-                server_idle=sum(x.t_idle / x.t_total for x in ss) / n_servers)
+                server_eval=sum(x["t_eval"] / x["t_total"] for x in ss) / n_servers,
+                server_io=sum(x["t_io"] / x["t_total"] for x in ss) / n_servers,
+                server_idle=sum(x["t_idle"] / x["t_total"] for x in ss) / n_servers)
 
 
 def _steady(steady, t0, sink, reports, stop_actors, stop, actors, servers, stats_q, sstats_q, n_actors, n_servers):

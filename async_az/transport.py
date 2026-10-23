@@ -210,8 +210,8 @@ def serve_once(server: ServerEndpoint, evaluate_batch, version: int,
 
 def wait_until(predicate, timeout: float, poll: float = 0.005) -> bool:
     """Small helper for tests and shutdown logic."""
-    t0 = time.time()
-    while time.time() - t0 < timeout:
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < timeout:
         if predicate():
             return True
         time.sleep(poll)

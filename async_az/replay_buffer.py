@@ -205,13 +205,14 @@ def _fresh_arrays(records: list[GameRecord]) -> dict:
 def run_replay_process(game_name: str, window: int, augment: bool, seed: int, ingest_queue,
                        conns: list[Connection], staged: bool = False, poll: float = 0.001,
                        controller: ControllerConfig | None = None, report_queue=None,
-                       report_every: float = 1.0):
+                       report_every: float = 1.0, stop_event=None):
     """Process entry point. ``ingest_queue``: finished ``GameRecord``s from the actors.
     ``conns``: one pipe end per learner. ``staged``: hold arriving games until a learner's
     ``commit(n)`` inserts them in index order (sync mode); otherwise insert on arrival.
     ``controller``: grant minibatches on the training budget (see the module docstring);
     without it every sample request is answered at once. ``report_queue``: periodic
-    ``Snapshot``s of the buffer and controller counters."""
+    ``Snapshot``s of the buffer and controller counters. ``stop_event``: run until it is set
+    (learners come and go); without it, run until the last learner has left."""
     from games import make_game
     buf = GameReplayBuffer(make_game(game_name), window, augment)
     rng = np.random.default_rng(seed)
@@ -267,8 +268,9 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
         stats.count("rounds")
 
     live = list(conns)
+    running = (lambda: not stop_event.is_set()) if stop_event is not None else (lambda: bool(live))
     with stats.run():
-        while live:
+        while running():
             rep.maybe(snapshot)
             braked = ctl is not None and ctl.generation_blocked
             stats.state("braked", braked)

@@ -1,4 +1,5 @@
 """Step 5: controller in the replay process, server lag guard, snapshots, the async driver."""
+import json
 import multiprocessing as mp
 import time
 
@@ -182,9 +183,13 @@ def test_async_driver_trains_and_reports(tmp_path):
     assert m[-1]["window_version_max"] <= 6 and m[-1]["sampled_age_mean"] >= 0
     assert {s.kind for s in log.snapshots} == {"actor", "server", "replay", "trainer"}
     assert sorted(log.ids("actor")) == [0, 1] and log.latest("actor", 0).final
-    assert (tmp_path / "run" / "resume.pt").exists() and (tmp_path / "run" / "snapshots.jsonl").exists()
-    assert (tmp_path / "run" / "params" / "v000006.pt").exists()
-    ck = torch.load(tmp_path / "run" / "resume.pt", weights_only=False)
-    assert ck["version"] == 6 and ck["buffer"]["versions"].max() <= 6
+    assert (tmp_path / "run" / "snapshots.jsonl").exists() and (tmp_path / "run" / "params" / "v000006.pt").exists()
+    ck = tmp_path / "run" / "checkpoint"                      # a directory, written whole by the publisher
+    run = json.loads((ck / "run.json").read_text())
+    assert run["version"] == 6 and run["step"] == 60 and run["controller"]["samples_consumed"] == 60 * 16
+    assert torch.load(ck / "buffer.pt", weights_only=False)["versions"].max() <= 6
+    assert (ck / "model" / "net.pt").exists() and (ck / "model" / "optimizer.pt").exists()
+    assert not (tmp_path / "run" / "checkpoint.tmp").exists()
+    assert net.meta["version"] == 6                           # the returned net is the last published version
     reloaded = StatsLog.load(tmp_path / "run" / "snapshots.jsonl")
     assert len(reloaded.snapshots) == len(log.snapshots)

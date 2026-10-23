@@ -112,12 +112,12 @@ Step by step:
 | 1 | **Actor** (one per core) | G concurrent games as coroutines; local batch formation; version stamping; writing finished games | wait on another actor; hold network weights |
 | 2 | **Inference server** (one per GPU / TP group / node) | coalescing, forward pass, scatter to inboxes; weight swap | wait on an actor; know what a game or tree is |
 | 3 | **Replay buffer** (own process) | sliding window of games; insert / sample / evict; per-position version; lag statistics; compact storage + symmetry augmentation at sampling time (as `training/buffer.py`); serves ready-to-train minibatches to each learner over that learner's own pipe | train; decide the replay ratio |
-| 4 | **Trainer** | optimiser state, gradient steps, emitting `(version, weights)` | talk to actors; sample without the controller's budget |
+| 4 | **Learner** (one process per rank, `async_az/learner.py`) | optimiser state, gradient steps, emitting `(version, weights)`; the parallel strategy (`async_az/parallel.py`: how the ranks share one model, who publishes, who holds a replay pipe, the collective stop) | talk to actors; sample without the controller's budget; live inside the driver |
 | 5 | **Parameter store** (a directory + shared version counter, not a process) | canonical versioned weights, version inside the file; publish; pull at batch boundaries, later push (notify, GPU-to-GPU) | block the trainer |
 | 6 | **Controller** (pure bookkeeping, lives inside the replay process) | the budget: samples consumed = replay ratio × positions generated, enforced by granting minibatches only when owed, in rounds across learners; the brake: generation pauses when the trainer is `max_owed_batches` behind; the generation bound (`max_version_lag`) is checked by the servers against the store | touch data; run as a process |
 | 7 | **Evaluator** | arena vs fixed opponents, head-to-head between versions with opening diversity; one game per worker (latency matters here) | run its own network; it uses the inference servers |
 | 8 | **Transport** | request/response framing, actor tags, bounded inboxes (backpressure); shared memory ↔ sockets | leak into any other component's logic |
-| 9 | **Metrics & checkpointing** | every process keeps one `Stats` (timed sections, counters, states) and emits cumulative snapshots on a timer (`async_az/stats.py`); the probe (`async_az/probe.py`) differences them over any window into one fixed report: per kind the time budget in seconds and shares, rates, batch fill, lag statistics, realized ratio, bottleneck; used by the driver per publish cycle, by the benchmarks, and post hoc on a saved log; save/resume of buffer + trainer + version + controller counters | — |
+| 9 | **Metrics & checkpointing** | every process keeps one `Stats` (timed sections, counters, states) and emits cumulative snapshots on a timer (`async_az/stats.py`); the probe (`async_az/probe.py`) differences them over any window into one fixed report: per kind the time budget in seconds and shares, rates, batch fill, lag statistics, realized ratio, bottleneck; used by the driver per publish cycle, by the benchmarks, and post hoc on a saved log; the checkpoint directory (`model/` by the strategy, `run.json` + `buffer.pt` by the publisher) | — |
 | 10 | **Game & search core** | `Game` API and MCTS with a coroutine interface (yield leaf request, resume with result) | depend on anything above; this is what moves to a compiled language or a vectorised GPU game |
 
 ## Protocol between actor and inference server
@@ -210,9 +210,10 @@ queue transport (step 2, done) → actor + inference server, throughput (step 3,
 buffer process, parameter store with pull, controller, sync driver with the parity test
 (step 4, done) → async driver, periodic metrics, steady-state benchmark, first async run
 (step 5, done) → monitoring: one ``Stats`` object per process with timed sections (step 6a,
-done) and a fixed probe over the snapshot log (step 6b, done) → transport v2 (per-pair pipes,
-shared-memory payload; after discussion) → evaluator → push weights → compiled game core →
-multi-node transport.
+done) and a fixed probe over the snapshot log (step 6b, done) → learners as processes behind a
+parallel strategy (step 7a, done) → DDP on gloo, N learners (step 7b) → transport v2 (per-pair
+pipes, shared-memory payload; after discussion) → evaluator → push weights → compiled game core
+→ multi-node transport.
 
 ## Step 4 (2026-10-19): the loop rebuilt from the components
 
@@ -474,6 +475,69 @@ G=48 K=8 (32 requests of 6 states in flight, batch 50 ≈ 8 requests ≈ the 64 
 G=60 K=4 (16 requests of 15 states ≈ 16 KB each, batch 65 ≈ 4 requests ≈ the pipe). The batch
 the server can take per round is bounded by what fits in the pipe while it evaluates. Best
 here: G=48, K=2.
+
+## Step 7 (2026-10-23): learners as processes, the parallel strategy
+
+Until step 6 the driver process was also the single learner: it built the net, ran
+`Trainer.train` on the prefetch sampler and published. Step 7 takes the learner out so that N
+of them can share one model (DDP first, with the seam placed so that FSDP or tensor parallel
+is a new strategy class and nothing else moves), and makes the driver a pure supervisor.
+
+**Step 7a (2026-10-23), one learner in its own process.** Three pieces:
+
+* `async_az/parallel.py`, the strategy: how a set of ranks collectively hold one model and take
+  one step. `setup(rank, world, device, init)`, `wrap(net)` (the module `Trainer` is built on;
+  the optimizer is then created from the wrapped module's parameters, which is what a sharded
+  strategy needs too; `training/trainer.py` is untouched), `holds_pipe` (which ranks are replay
+  consumers: every rank under data parallel, one per replica under tensor parallel, so the
+  replay process never learns about ranks), `is_publisher`, `publish(store, version)` (the
+  strategy assembles the canonical weights, a gather for a sharded model later), `agree(flag)`
+  (the publisher's stop decision made collective, so no rank leaves a collective early),
+  `save/load(dir, trainer)` (the model part of a checkpoint), `teardown`. `Single` is the
+  trivial case of each and the only strategy in 7a.
+* `async_az/learner.py`, the process: seeds, builds the net, wraps, runs the cycle the driver
+  used to run (plan `publish_every` batches, train, publish, `published` to replay, report). The
+  publisher writes version 0 before anything else and sends `("ready", ...)`; after every
+  publish it sends `("cycle", ...)` with losses, replay info and the cycle's edges, and writes
+  the checkpoint every `ckpt_every` versions and at the end. Messages travel on the same
+  reports queue as the snapshots, so the edge snapshot is in the driver's log before the cycle
+  message that asks for the probe over it. The stop condition (`total_steps`, `max_time`) is
+  evaluated by the publisher and passed through `agree`; the driver's stop event is checked
+  while waiting for a batch and at cycle boundaries, so a learner blocked on the budget leaves
+  within a second when the run is torn down.
+* the driver (`async_loop.py`): starts the learners first, waits for `ready`, then the replay
+  process, the servers (which load version 0) and the actors; consumes cycle messages, builds
+  the metrics row (probe over `t0`..`t1`), checks exit codes every second while waiting; holds
+  no model and is in no process group. `train_async` still returns `(net, metrics, log)`, the
+  net being the last published version loaded from the store. Teardown order: actors, learners,
+  then the replay service and the servers; the replay process now runs until its stop event
+  (learners come and go, a learner's pipe closes with its process). Config: `learners` (1 in
+  7a), `strategy`, `learner_threads` (what the preset runner's `--learner-threads` sets; it used
+  to set the driver's torch threads), `devices` (a map by role, one device string per process;
+  a `cuda:N` entry spawns the child masked to that GPU, which it sees as `cuda`; all `cpu` here
+  and untested on a GPU).
+
+The checkpoint is a directory written whole (`checkpoint.tmp` built beside, swapped in,
+the old one removed): `model/net.pt` and `model/optimizer.pt` by the strategy, `run.json`
+(version, step, controller counters, config) and `buffer.pt` (the replay window) by the
+publisher. Resume is not built; the layout is what it and a distributed checkpoint build on.
+
+Parity: the async driver is timing-dependent (games arrive in wall-clock order), so two runs
+of the old driver already differ in losses from the first version on; the new driver's losses
+and positions per version sit inside that spread on the tictactoe test config, the replay
+RNG stream and the budget accounting are unchanged, and `samples_consumed` per version is
+identical. The preset rows below are the comparison for the large runs.
+
+| preset | driver | states/s | pos/s | games/s | actor work / wait | server eval / io / idle | batch | eval/round | learner train / wait | ms/step | bottleneck |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| large (4x2048) | step 6b (learner in the driver) | 20 672 | 241 | 4.76 | 58 % / 42 % | 84 / 12 / 3 % | 61.0 | 2.47 ms | 16 % / 84 % | 44.5 | server (3 % idle) |
+| large (4x2048) | step 7a (learner process) | 20 179 | 235 | 4.44 | 56 % / 44 % | 84 / 12 / 3 % | 63.0 | 2.62 ms | 16 % / 84 % | 44.0 | server (3 % idle) |
+| small (2x256) | step 6b | 34 488 | 378 | 7.51 | 85 % / 15 % | 11 / 64 / 24 % | 44.0 | 0.14 ms | 3 % / 97 % | 4.8 | actor (15 % idle) |
+| small (2x256) | step 7a | 35 007 | 386 | 7.69 | 85 % / 15 % | 11 / 64 / 24 % | 44.3 | 0.14 ms | 3 % / 97 % | 5.3 | actor (15 % idle) |
+
+Same machine, same presets (learner on 2 threads); the 7a rows are tagged 8b77cf9 plus this
+change in `probe.jsonl`. One more process (the driver now idles on a queue next to the
+learner) costs nothing measurable; the differences are run-to-run noise.
 
 **First async run (2026-10-19), Ultimate, 8 min wall clock each, same machine, scored on the
 fixed 1000-game dataset from uttt_8 it90 (400-sim targets):** MLP 2x256, 100 sims, batch 256,

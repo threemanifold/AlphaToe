@@ -1,16 +1,19 @@
 """
-Asynchronous driver (step 5): every component runs continuously; nothing waits for a phase.
+Asynchronous driver (step 5, restructured in step 7): every component runs continuously;
+nothing waits for a phase.
 
     actors   : play forever with whatever version their server holds; finished games -> ingest queue
     replay   : inserts games on arrival; grants minibatches on the training budget
                (samples consumed <= replay_ratio x positions generated), in rounds across learners
     servers  : pull a newer version from the store at every round boundary
-    trainer  : (this process) receive batch, step, publish every ``publish_every`` steps
+    learners : receive batch, step, publish every ``publish_every`` steps (``learner.py``)
+    driver   : this process; starts and watches the others, collects their snapshots, writes the
+               metrics. It holds no model and is in no process group.
 
-The trainer never asks whether it may step: its batch request simply takes longer when
-nothing is owed, so an idle trainer means the actors are the bottleneck (add actors or lower
-the ratio; the metrics say which). On the other side ``max_owed_batches`` pauses generation
-when the trainer falls behind, so positions do not leave the window under-trained.
+A learner never asks whether it may step: its batch request simply takes longer when nothing
+is owed, so an idle learner means the actors are the bottleneck (add actors or lower the
+ratio; the metrics say which). On the other side ``max_owed_batches`` pauses generation when
+the learners fall behind, so positions do not leave the window under-trained.
 
 Compared with the synchronous driver three things change, all deliberate: a game in flight
 across a publish has leaves answered by two versions (its version stamp records the oldest);
@@ -21,24 +24,23 @@ from __future__ import annotations
 
 import json
 import multiprocessing as mp
+import os
+import queue
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
-import torch
-
-from agents import make_net
 from games import make_game
-from training.trainer import Trainer
 from .actor import ActorConfig, run_actor_process
 from .controller import ControllerConfig
 from .inference import run_server_process
+from .learner import run_learner_process
 from .params import ParameterStore
 from .probe import flatten, probe
-from .replay_buffer import PrefetchSampler, ReplayClient, run_replay_process
-from .stats import Reporter, Snapshot, Stats, StatsLog
+from .replay_buffer import run_replay_process
+from .stats import Snapshot, StatsLog
 from .transport import MPTransport
 
 
@@ -55,8 +57,8 @@ class AsyncConfig:
     window_games: int = 200          # replay window, in games
     augment: bool = True
     replay_ratio: float = 4.0        # samples consumed per position generated (serial loop: passes x window)
-    min_positions: int = 1000        # the trainer waits for this much data before its first step
-    max_owed_batches: int | None = None   # pause generation when the trainer is this many batches behind
+    min_positions: int = 1000        # the learners wait for this much data before their first step
+    max_owed_batches: int | None = None   # pause generation when the learners are this many batches behind
     # training
     batch_size: int = 256
     lr: float = 1e-3
@@ -69,7 +71,12 @@ class AsyncConfig:
     publish_every: int = 50          # gradient steps per published version
     total_steps: int | None = None   # stop after this many steps ...
     max_time: float | None = None    # ... or this many seconds, whichever comes first
-    ckpt_every: int = 10             # write the resume bundle every n versions (and at the end)
+    ckpt_every: int = 10             # write the checkpoint every n versions (and at the end)
+    # learners
+    learners: int = 1                # learner processes (ranks)
+    strategy: str = "single"         # how the ranks share the model (``parallel.py``)
+    learner_threads: int | None = None    # torch threads per learner (None: torch's default)
+    devices: dict | None = None      # {"learners": [...], "servers": [...]} device per process; default all "cpu"
     # system
     actors: int = 2
     servers: int = 1
@@ -92,67 +99,139 @@ class AsyncConfig:
         return ControllerConfig(self.replay_ratio, self.batch_size, self.max_version_lag,
                                 self.min_positions, self.max_owed_batches)
 
+    def device_map(self) -> tuple[list[str], list[str]]:
+        """``(learner devices, server devices)``, one entry per process."""
+        d = self.devices or {}
+        learners = list(d.get("learners") or ["cpu"] * self.learners)
+        servers = list(d.get("servers") or ["cpu"] * self.servers)
+        if len(learners) != self.learners or len(servers) != self.servers:
+            raise ValueError(f"devices: need {self.learners} learner and {self.servers} server entries, "
+                             f"got {len(learners)} and {len(servers)}")
+        return learners, servers
+
+
+def _spawn(ctx, device: str, **kw) -> mp.Process:
+    """Start a child pinned to ``device``. A ``cuda:N`` entry masks the child to that one GPU
+    (it sees it as ``cuda``), so no process can touch a GPU it was not given."""
+    key, saved = "CUDA_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES")
+    if device.startswith("cuda:"):
+        os.environ[key] = device.split(":", 1)[1]
+        device = "cuda"
+    try:
+        kwargs = {**kw.pop("kwargs", {}), "device": device}
+        p = ctx.Process(**kw, kwargs=kwargs)
+        p.start()
+    finally:
+        if saved is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = saved
+    return p
+
 
 class _Runtime:
     """The child processes of one async run; everything handed to a child stays referenced here
-    (spawn children open queues and semaphores by name only after importing)."""
+    (spawn children open queues and semaphores by name only after importing).
 
-    def __init__(self, cfg: AsyncConfig, game, store: ParameterStore, ctx):
+    Start order: learners first (the publisher writes version 0 to the store and reports
+    ``ready``), then the replay process, the servers (which load version 0) and the actors."""
+
+    def __init__(self, cfg: AsyncConfig, game, store: ParameterStore, ctx, t_start: float):
         self.cfg, self.store = cfg, store
         self.transport = t = MPTransport(ctx)
         self.eps = eps = [t.actor_endpoint(i, capacity=cfg.groups) for i in range(cfg.actors)]
         self.ingest = ctx.Queue(maxsize=4 * cfg.actors * cfg.games)   # fills only when generation is braked
-        self.reports = ctx.Queue()
+        self.reports = ctx.Queue()           # every child's snapshots, and the learners' messages, in order
+        self.events: queue.Queue = queue.Queue()   # the messages, routed by the collector
         self.stop = ctx.Event()              # servers
         self.stop_actors = ctx.Event()       # actors stop first (see close())
-        learner_end, self.service_end = ctx.Pipe()
-        self.client = ReplayClient(learner_end)
+        self.stop_learners = ctx.Event()
+        self.stop_replay = ctx.Event()
+        self.log = StatsLog()
+        self._closing = False
+        self._collector = threading.Thread(target=self._collect, daemon=True)
+        self._collector.start()
+        learner_devs, server_devs = cfg.device_map()
+        conns, self.learners = [], []
+        for r in range(cfg.learners):
+            learner_end, service_end = ctx.Pipe()
+            conns.append(service_end)
+            self.learners.append(_spawn(ctx, learner_devs[r], target=run_learner_process,
+                                        args=(r, cfg.learners, cfg, store, learner_end, self.reports, self.stop_learners),
+                                        kwargs=dict(t_start=t_start), name=f"learner{r}"))
+            learner_end.close()              # the child holds the only copy: its exit is EOF for the replay process
         self.replay = ctx.Process(target=run_replay_process,
-                                  args=(game.name, cfg.window_games, cfg.augment, cfg.seed, self.ingest,
-                                        [self.service_end], False),
+                                  args=(game.name, cfg.window_games, cfg.augment, cfg.seed, self.ingest, conns, False),
                                   kwargs=dict(controller=cfg.controller_config(), report_queue=self.reports,
-                                              report_every=cfg.report_every), name="replay")
-        self.servers = [ctx.Process(target=run_server_process, args=(t.server_endpoint(), None, self.stop),
-                                    kwargs=dict(max_wait=cfg.max_wait, per_row=cfg.per_row, store=store,
-                                                slot=store.register_server(), max_version_lag=cfg.max_version_lag,
-                                                report_queue=self.reports, report_every=cfg.report_every,
-                                                server_id=j), name=f"server{j}")
+                                              report_every=cfg.report_every, stop_event=self.stop_replay), name="replay")
+        self.servers = []
+        self.actors = []
+        self.procs = [*self.learners, self.replay]
+        self.ready = self._wait_ready()
+        self.servers = [_spawn(ctx, server_devs[j], target=run_server_process, args=(t.server_endpoint(), None, self.stop),
+                               kwargs=dict(max_wait=cfg.max_wait, per_row=cfg.per_row, store=store,
+                                           slot=store.register_server(), max_version_lag=cfg.max_version_lag,
+                                           report_queue=self.reports, report_every=cfg.report_every,
+                                           server_id=j), name=f"server{j}")
                         for j in range(cfg.servers)]
         self.actors = [ctx.Process(target=run_actor_process,
                                    args=(game.name, ep, cfg.actor_config(), cfg.seed * 1000 + i, None, self.ingest),
                                    kwargs=dict(stop_event=self.stop_actors, report_queue=self.reports,
                                                report_every=cfg.report_every), name=f"actor{i}")
                        for i, ep in enumerate(eps)]
-        self.procs = [self.replay, *self.servers, *self.actors]
-        for p in self.procs:
+        self.replay.start()
+        for p in self.actors:
             p.start()
-        self.log = StatsLog()
-        self._closing = False
-        self._collector = threading.Thread(target=self._collect, daemon=True)
-        self._collector.start()
+        self.procs = [*self.learners, self.replay, *self.servers, *self.actors]
 
     def _collect(self) -> None:
         while not self._closing:
-            self.log.drain(self.reports, timeout=0.2)
-        self.log.drain(self.reports)
+            self._route(timeout=0.2)
+        while self._route(timeout=0.0):
+            pass
+
+    def _route(self, timeout: float) -> bool:
+        try:
+            item = self.reports.get(block=timeout > 0, timeout=timeout or None)
+        except queue.Empty:
+            return False
+        if isinstance(item, Snapshot):
+            self.log.add(item)
+        else:
+            self.events.put(item)
+        return True
+
+    def _wait_ready(self) -> dict:
+        while True:
+            try:
+                kind, _rank, data = self.events.get(timeout=1.0)
+            except queue.Empty:
+                self.check_alive()
+                continue
+            if kind == "ready":
+                return data
 
     def check_alive(self) -> None:
-        dead = [p.name for p in self.procs if p.exitcode is not None]
+        """Raise if a child died. A learner that exited cleanly is expected at the end of the run."""
+        dead = [p.name for p in self.procs if p.exitcode is not None and not (p in self.learners and p.exitcode == 0)]
         if dead:
             raise RuntimeError(f"process(es) exited: {dead}")
+
+    def learners_done(self) -> bool:
+        return all(p.exitcode is not None for p in self.learners)
 
     def close(self) -> None:
         # Order matters: a child with unflushed queue puts blocks at exit until a reader takes
         # them. Actors first, while the servers still drain the request queue, the replay
-        # process the ingest queue and the collector the reports; then the replay service and
-        # the servers.
+        # process the ingest queue and the collector the reports; then the learners (one still
+        # waiting for a batch leaves at once); then the replay service and the servers.
         self.stop_actors.set()
         for p in self.actors:
             p.join(30)
-        try:
-            self.client.stop()
-        except (OSError, EOFError):
-            pass
+        self.stop_learners.set()
+        for p in self.learners:
+            p.join(30)
+        self.stop_replay.set()
         self.stop.set()
         for p in [self.replay, *self.servers]:
             p.join(30)
@@ -165,89 +244,62 @@ class _Runtime:
 
 
 def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict], None] | None = None):
-    """Returns ``(net, metrics, log)``: one metrics row per published version (losses, controller
-    and lag gauges, and the probe over that cycle, see ``probe.py``), and the snapshot log."""
+    """Returns ``(net, metrics, log)``: the final published weights, one metrics row per published
+    version (losses, controller and lag gauges, and the probe over that cycle, see ``probe.py``),
+    and the snapshot log."""
     if cfg.total_steps is None and cfg.max_time is None:
         raise ValueError("set total_steps and/or max_time")
-    torch.manual_seed(cfg.seed)
+    if cfg.learners != 1:
+        raise NotImplementedError("more than one learner needs a distributed strategy (step 7b)")
     game = make_game(cfg.game)
-    net = make_net(game, arch=cfg.arch, hidden=cfg.hidden, n_layers=cfg.n_layers, channels=cfg.channels)
-    trainer = Trainer(net, lr=cfg.lr, weight_decay=cfg.weight_decay, batch_size=cfg.batch_size,
-                      value_weight=cfg.value_weight, seed=cfg.seed)
     out_dir = Path(cfg.out_dir) if cfg.out_dir else None
     if out_dir:
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
     ctx = mp.get_context("spawn")
     store = ParameterStore(out_dir / "params" if out_dir else Path(_tmpdir()) / "params", ctx)
-    version, step = 0, 0
-    store.publish(net, version, step=0)
-    rt = _Runtime(cfg, game, store, ctx)
-    tstats = Stats(sections=("wait",), counters=("batches",))   # the trainer: waiting for batches vs stepping
-    trep = Reporter(rt.log, "trainer", 0, cfg.report_every)      # this process reports straight into the log
-
-    def tsnap() -> dict:
-        return {"steps": step, "version": version, **tstats.snapshot()}
-
-    def on_wait() -> None:
-        rt.check_alive()
-        trep.maybe(tsnap)
-
-    sampler = PrefetchSampler(rt.client, depth=cfg.prefetch, on_wait=on_wait, stats=tstats,
-                              wait_timeout=min(1.0, cfg.report_every), on_sample=lambda: trep.maybe(tsnap))
+    t_start = time.time()                 # wall-clock stamps (t_start, t0, t1) align with the children's snapshots
+    rt = _Runtime(cfg, game, store, ctx, t_start)
     metrics: list[dict] = []
     if verbose:
-        print(f"{cfg.game}: {net.describe()}, {net.n_params()} params, async: {cfg.actors} actors x G{cfg.games} K{cfg.groups}, "
-              f"{cfg.servers} server(s), ratio {cfg.replay_ratio}, window {cfg.window_games} games, "
-              f"publish every {cfg.publish_every} steps")
-
-    def checkpoint(info: dict) -> None:
-        if not out_dir:
-            return
-        torch.save({"net": net.state_dict(), "trainer": trainer.state_dict(), "buffer": rt.client.state(),
-                    "version": version, "step": step, "controller": info, "config": asdict(cfg)},
-                   out_dir / "resume.pt")
-
-    t_start = time.time()                 # wall-clock stamps (t_start, t0, t1) align with the children's snapshots
-    rt.log.add(Snapshot("trainer", 0, t_start, tsnap()))
+        print(f"{cfg.game}: {rt.ready['describe']}, {rt.ready['n_params']} params, async: {cfg.actors} actors x "
+              f"G{cfg.games} K{cfg.groups}, {cfg.servers} server(s), {cfg.learners} learner(s), ratio {cfg.replay_ratio}, "
+              f"window {cfg.window_games} games, publish every {cfg.publish_every} steps")
     try:
-        with tstats.run():
-            while True:
-                t0 = time.time()
-                sampler.plan(cfg.publish_every)
-                losses = trainer.train(sampler, steps=cfg.publish_every)
-                step += cfg.publish_every
-                version += 1
-                store.publish(net, version, step=step)
-                info = rt.client.published(version)
-                t1 = time.time()
-                rt.log.add(Snapshot("trainer", 0, t1, tsnap()))   # exact values at the cycle's edge
-                m = {"version": version, "step": step, "elapsed": t1 - t_start, "t0": t0, "t1": t1,
-                     **{k: losses[k] for k in ("loss_policy", "loss_value", "loss")},
-                     **{k: v for k, v in info.items() if isinstance(v, (int, float))},
-                     **flatten(probe(rt.log, t0, t1))}
-                metrics.append(m)
-                if out_dir:
-                    (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
-                if verbose:
-                    print(f"v{version:4d} step {step:6d} {m['elapsed']:6.0f}s  loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}  "
-                          f"buf {m.get('positions', 0):6d}  owed {m.get('samples_owed', 0):8.0f}  "
-                          f"age {m.get('sampled_age_mean', 0):4.1f}  trainer idle {m.get('trainer_idle', 0):.0%}  "
-                          f"{m.get('states_per_s', 0):6.0f} states/s {m.get('games_per_s', 0):5.2f} games/s  "
-                          f"actor idle {m.get('actor_idle', 0):.0%}  server idle {m.get('server_idle', 0):.0%}  "
-                          f"bottleneck {m.get('bottleneck')}")
-                if on_cycle:
-                    on_cycle(m)
-                if version % cfg.ckpt_every == 0:
-                    checkpoint(info)
-                if (cfg.total_steps is not None and step >= cfg.total_steps) or \
-                   (cfg.max_time is not None and t1 - t_start >= cfg.max_time):
-                    break
-        checkpoint(info)
+        while True:
+            try:
+                kind, _rank, c = rt.events.get(timeout=1.0)
+            except queue.Empty:
+                rt.check_alive()
+                if rt.learners_done() and rt.events.empty():
+                    raise RuntimeError("the learners exited without a final cycle")
+                continue
+            if kind != "cycle":
+                continue
+            t0, t1, info = c["t0"], c["t1"], c["info"]
+            m = {"version": c["version"], "step": c["step"], "elapsed": t1 - t_start, "t0": t0, "t1": t1,
+                 **{k: c["losses"][k] for k in ("loss_policy", "loss_value", "loss")},
+                 **{k: v for k, v in info.items() if isinstance(v, (int, float))},
+                 **flatten(probe(rt.log, t0, t1))}
+            metrics.append(m)
+            if out_dir:
+                (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
+            if verbose:
+                print(f"v{m['version']:4d} step {m['step']:6d} {m['elapsed']:6.0f}s  loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}  "
+                      f"buf {m.get('positions', 0):6d}  owed {m.get('samples_owed', 0):8.0f}  "
+                      f"age {m.get('sampled_age_mean', 0):4.1f}  trainer idle {m.get('trainer_idle', 0):.0%}  "
+                      f"{m.get('states_per_s', 0):6.0f} states/s {m.get('games_per_s', 0):5.2f} games/s  "
+                      f"actor idle {m.get('actor_idle', 0):.0%}  server idle {m.get('server_idle', 0):.0%}  "
+                      f"bottleneck {m.get('bottleneck')}")
+            if on_cycle:
+                on_cycle(m)
+            if c["final"]:
+                break
     finally:
         rt.close()
         if out_dir:
             rt.log.dump(out_dir / "snapshots.jsonl")
+    net, _ = store.load()
     return net, metrics, rt.log
 
 

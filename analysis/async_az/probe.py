@@ -21,8 +21,6 @@ import tempfile
 import time
 from pathlib import Path
 
-import torch
-
 from async_az.async_loop import AsyncConfig, train_async
 from async_az.probe import flatten, format_probe, probe
 from async_az.stats import StatsLog
@@ -43,8 +41,7 @@ def commit_hash() -> str | None:
         return None
 
 
-def run_one(cfg: AsyncConfig, warmup: float, window: float, trainer_threads: int) -> dict:
-    torch.set_num_threads(trainer_threads)
+def run_one(cfg: AsyncConfig, warmup: float, window: float) -> dict:
     t_start = time.time()
     _, metrics, log = train_async(cfg, verbose=False)
     p = probe(log, t_start + warmup, t_start + warmup + window)
@@ -53,7 +50,7 @@ def run_one(cfg: AsyncConfig, warmup: float, window: float, trainer_threads: int
     print(f"G={cfg.games} K={cfg.groups} A={cfg.actors} S={cfg.servers} mlp {cfg.n_layers}x{cfg.hidden}")
     print(format_probe(p), flush=True)
     return dict(commit=commit_hash(), host=platform.node(), t=time.time(), warmup=warmup, window=window,
-                trainer_threads=trainer_threads, versions=len(metrics),
+                learner_threads=cfg.learner_threads, learners=cfg.learners, versions=len(metrics),
                 **{k: getattr(cfg, k) for k in ("game", "n_simulations", "hidden", "n_layers", "batch_size", "replay_ratio",
                                                  "window_games", "publish_every", "actors", "servers", "games", "groups")},
                 **flatten(p))
@@ -72,8 +69,9 @@ def cmd_run(args) -> None:
     for spec in configs:
         G, K = map(int, spec.split("x"))
         out_dir = args.out_dir or tempfile.mkdtemp(prefix="probe_")
-        cfg = AsyncConfig(**{**base, "games": G, "groups": K}, max_time=args.warmup + args.window + 2.0, out_dir=out_dir)
-        row = run_one(cfg, args.warmup, args.window, args.trainer_threads)
+        cfg = AsyncConfig(**{**base, "games": G, "groups": K}, max_time=args.warmup + args.window + 2.0, out_dir=out_dir,
+                          learner_threads=args.learner_threads)
+        row = run_one(cfg, args.warmup, args.window)
         row.update(preset=args.preset, snapshots=str(Path(out_dir) / "snapshots.jsonl"))
         with open(out, "a") as f:
             f.write(json.dumps(row) + "\n")
@@ -95,11 +93,11 @@ def main(argv=None):
     for k in ("hidden", "layers", "actors", "servers", "sims", "batch"):
         r.add_argument(f"--{k}", type=int)
     r.add_argument("--ratio", type=float)
-    r.add_argument("--trainer-threads", type=int, default=2)
+    r.add_argument("--learner-threads", type=int, default=2)
     r.add_argument("--warmup", type=float, default=120.0)
     r.add_argument("--window", type=float, default=60.0)
     r.add_argument("--out", default=str(OUT))
-    r.add_argument("--out-dir", help="run directory (metrics, snapshots.jsonl, resume.pt); default: a temp dir")
+    r.add_argument("--out-dir", help="run directory (metrics, snapshots.jsonl, checkpoint/); default: a temp dir")
     d = sub.add_parser("read")
     d.add_argument("log")
     d.add_argument("--warmup", type=float, default=120.0)

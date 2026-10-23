@@ -74,5 +74,9 @@
     benchmarks, `analysis/async_az/probe.py run --preset small|large` and `read` on saved logs).
     Experiments 2026-10-20: the shared request queue caps ~40k states/s per queue whatever the
     server count (split queues 1.5x); an eval-bound net saturates one CPU server at 4 actors.
-    Next: transport v2 (per-pair pipes, shared-memory payload) after discussion; then evaluator,
+    Step 7a: the learner is its own process (async_az/learner.py) behind a parallel strategy
+    (async_az/parallel.py: wrap/publish/agree/save; Single only), the driver is a supervisor,
+    checkpoint = directory (model/ by the strategy, run.json + buffer.pt). Next: 7b = DDP on
+    gloo, N learners (global batch split per rank, collective stop, per-rank probe numbers);
+    then transport v2 (per-pair pipes, shared-memory payload) after discussion; then evaluator,
     push weights, compiled game core, multi-node.

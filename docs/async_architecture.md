@@ -595,6 +595,29 @@ measurement of the nccl all-reduce against the 62.6 ms gloo step, not a throughp
 shared request queue and small batches per round bound the server side the same way as on
 CPU. The launch line is in the module docstring; it spends credit and is run only on request.
 
+**First GPU probe (2026-10-23), Modal, four T4s in one container, 16 vCPUs.** Large preset,
+two learners on GPUs 0 and 1 (nccl), two servers on GPUs 2 and 3, four actors; 3.3 min of GPU
+time, about $0.20 of credit including the image build. Every device path worked on the first
+try: masked GPUs, nccl rendezvous and collectives, GPU servers, the learner's device tensors,
+outputs on the volume. The numbers (the 150..180 s window; the 120 s warm-up fell inside the
+first-generation plateau because the container's actors are slower, see below):
+
+| where | actors | states/s | states/s per actor | server eval / io / idle | batch | eval/round | per state | learner ms/step (per rank) | bottleneck |
+|---|---|---|---|---|---|---|---|---|---|
+| laptop, 1 CPU server, 2 learners gloo | 4 | 20 251 | 5 060 | 83 / 13 / 3 % | 61 | 2.52 ms | 41 µs | 62.6 (batch 128) | server |
+| Modal T4:4, 2 GPU servers, 2 learners nccl | 4 | 9 543 | 2 390 | 19 / 18 / 61 % | 31 | 1.25 ms | 40 µs | 31.0 (batch 128) | actor |
+
+Three readings. (1) The actors are the limit: a container vCPU runs the Python search at
+half the laptop core's speed, and four actors cannot feed even one GPU. (2) At batches of 31
+states per round a T4 costs the same 40 µs per state as the laptop CPU at batch 61: the GPU
+is latency-bound and 61 % idle. Both say the same thing as the CPU sweeps: a GPU server needs
+many more actors per server, which is more cores and more request traffic through the
+transport, i.e. the shared-queue cap (~40k states/s) and transport v2 are the next wall, now
+with a GPU behind it. (3) The learner step with nccl on a T4 is 31 ms per rank at batch 128
+against 62.6 ms with gloo on the laptop; the learner was 94 % idle either way, so this is a
+cost, not a rate. Snapshots in `checkpoints/gpu_probe_1/` (volume `async/gpu_probe_1`), the
+row in `probe.jsonl` tagged `gpu: T4:4 (modal)`, and the run is in the report's detail view.
+
 **Learning test (2026-10-23).** `tests/test_async_learns.py` is the outcome check for the
 assembled system: tictactoe through `train_async` for 8000 steps (about 70 s here), then the
 raw policy head and a 100-sim search agent against minimax (random optimal moves) from the

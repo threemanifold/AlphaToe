@@ -5,8 +5,8 @@
 
 Two views in one file, data embedded, no server, no dependencies:
 
-* **Runs**: one row per probe run (``results/probe.jsonl``; the earlier full-system sweep in
-  ``results/idle_sweep.jsonl`` is converted to the same flat schema), every flattened probe
+* **Runs**: one row per probe run (``results/probe.jsonl``; ``--old-sweep`` adds the earlier
+  full-system sweep rows converted to the same flat schema), every flattened probe
   field as an optional column, grouping by preset, sorting, and deltas against a chosen
   baseline row.
 * **Run detail**: a run's ``snapshots.jsonl`` resampled onto a 1 s grid (cumulative counters
@@ -203,12 +203,12 @@ def build(runs: list[dict], logs: dict[str, Path], out: Path, bin_s: float = 1.0
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", default=str(RESULTS / "probe.jsonl"))
-    ap.add_argument("--old-sweep", default=str(RESULTS / "idle_sweep.jsonl"))
+    ap.add_argument("--old-sweep", default=None, help="also show the 2026-10-20 full-system sweep rows (results/idle_sweep.jsonl)")
     ap.add_argument("--log", action="append", default=[], metavar="NAME=PATH", help="extra snapshot logs")
     ap.add_argument("--out", default=str(RESULTS / "report.html"))
     ap.add_argument("--bin", type=float, default=1.0, help="resampling bin for the detail view, seconds")
     args = ap.parse_args(argv)
-    runs = load_runs(Path(args.runs), Path(args.old_sweep))
+    runs = load_runs(Path(args.runs), Path(args.old_sweep) if args.old_sweep else None)
     logs: dict[str, Path] = {}
     for r in runs:
         p = r.get("snapshots")

@@ -41,7 +41,7 @@ def run(cfg: AsyncConfig, warmup: float, window: float) -> dict:
              games_per_s=A["games"] / A["dt"], requests_per_s=A["requests"] / A["dt"],
              actor=dict(total=A["t_total"] / nA, wait=A["t_wait"] / nA),
              server=dict(total=S["t_total"] / nS, eval=S["t_eval"] / nS, io=S["t_io"] / nS, idle=S["t_idle"] / nS,
-                         reload=S["t_reload"] / nS, lag_wait=S["t_lag_wait"] / nS, reloads=S["reloads"] / nS,
+                         reload=S["t_reload"] / nS, version_lag_wait=S["t_version_lag_wait"] / nS, reloads=S["reloads"] / nS,
                          rounds=S["rounds"] / nS, states=S["states"] / nS),
              replay=dict(window=R["dt"], sample=R["t_sample"], rounds=R["rounds"], positions_added=R["positions_added"],
                          games_added=R["games_added"]),
@@ -60,7 +60,7 @@ def report(r: dict) -> str:
              f"wait {_share(a['wait'], a['total'])}",
              f"  server (each of {r['servers']}): total {s['total']:5.1f}s | eval {_share(s['eval'], s['total'])} | "
              f"io {_share(s['io'], s['total'])} | idle {_share(s['idle'], s['total'])} | reload {_share(s['reload'], s['total'])} "
-             f"({s['reloads']:.0f}x) | lag {_share(s['lag_wait'], s['total'])} | "
+             f"({s['reloads']:.0f}x) | version lag {_share(s['version_lag_wait'], s['total'])} | "
              f"rounds {s['rounds']:.0f} ({s['rounds'] / max(s['total'], 1e-9):.0f}/s) batch {s['states'] / max(s['rounds'], 1):5.1f} "
              f"eval/round {1e3 * s['eval'] / max(s['rounds'], 1):.2f} ms"]
     if "trainer" in r:

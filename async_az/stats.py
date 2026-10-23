@@ -38,10 +38,10 @@ class Snapshot:
 
 class _Section:
     """Handle for one declared section; ``with stats.time(name):`` enters it."""
-    __slots__ = ("_stats", "name", "_as", "_t0", "_child")
+    __slots__ = ("_stats", "name", "_book_as", "_t0", "_child")
 
     def __init__(self, stats: "Stats", name: str):
-        self._stats, self.name, self._as = stats, name, None
+        self._stats, self.name, self._book_as = stats, name, None
         self._t0: float | None = None
         self._child = 0.0
 
@@ -50,7 +50,7 @@ class _Section:
         round that turned out empty is ``idle`` rather than ``io``)."""
         if name not in self._stats.seconds:
             raise KeyError(f"undeclared section {name!r}")
-        self._as = name
+        self._book_as = name
 
     def __enter__(self) -> "_Section":
         if self._t0 is not None:
@@ -63,14 +63,16 @@ class _Section:
         st = self._stats
         elapsed = st.clock() - self._t0
         st._open.pop()
-        st.seconds[self._as or self.name] += elapsed - self._child
+        st.seconds[self._book_as or self.name] += elapsed - self._child
         if st._open:
             st._open[-1]._child += elapsed
-        self._t0, self._as = None, None
+        self._t0, self._book_as = None, None
         return False
 
-    def _open_seconds(self, now: float) -> float:
-        return now - self._t0 - self._child
+    def _open_seconds(self, until: float) -> float:
+        """Exclusive seconds so far of an open section: from its start until ``until`` (now, or
+        the start of the open child nested inside it), minus the children already finished."""
+        return until - self._t0 - self._child
 
 
 class _Run:
@@ -133,8 +135,8 @@ class Stats:
         now = self.clock()
         d: dict[str, Any] = dict(self.counts)
         d.update({f"t_{k}": v for k, v in self.seconds.items()})
-        for sec in self._open:
-            d[f"t_{sec._as or sec.name}"] += sec._open_seconds(now)
+        for sec, inner in zip(self._open, self._open[1:] + [None]):
+            d[f"t_{sec._book_as or sec.name}"] += sec._open_seconds(now if inner is None else inner._t0)
         d["t_total"] = self.t_total + (now - self._run_t0 if self._run_t0 is not None else 0.0)
         return d
 

@@ -141,7 +141,7 @@ def test_server_lag_guard_refuses_until_reloaded(tmp_path):
     store.publish(net, 2)
     assert server.behind() == 2
     stops = [False, False, True]
-    server.wait_lag_bound(lambda: stops.pop(0))
+    server.wait_version_lag_bound(lambda: stops.pop(0))
     assert server.version == 2 and server.behind() == 0 and store.servers_loaded() == [2]
     assert server.stats.reloads == 1
 

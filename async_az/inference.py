@@ -30,8 +30,8 @@ from .transport import ServerEndpoint, serve_once
 #   io        rest of a non-empty round: take (unpickle) + split + reply (pickle)
 #   idle      rounds that found nothing waiting (within max_wait)
 #   reload    loading a newer version from the store
-#   lag_wait  refusing to serve while behind by more than max_version_lag (its reloads excluded)
-SERVER_SECTIONS = ("eval", "io", "idle", "reload", "lag_wait")
+#   version_lag_wait  refusing to serve while behind by more than max_version_lag (its reloads excluded)
+SERVER_SECTIONS = ("eval", "io", "idle", "reload", "version_lag_wait")
 SERVER_COUNTERS = ("rounds", "states", "reloads")
 
 
@@ -76,7 +76,7 @@ class InferenceServer:
             while not stop():
                 rep.maybe(self.snapshot)
                 self.maybe_reload()
-                self.wait_lag_bound(stop)
+                self.wait_version_lag_bound(stop)
                 self.step()
         rep.final(self.snapshot)
         return self.stats
@@ -109,11 +109,11 @@ class InferenceServer:
         """Versions between the store's newest and what we serve (0 without a store)."""
         return max(0, self.store.version - self.version) if self.store is not None else 0
 
-    def wait_lag_bound(self, stop, poll: float = 0.01) -> None:
+    def wait_version_lag_bound(self, stop, poll: float = 0.01) -> None:
         """Generation bound: refuse to serve while more than ``max_version_lag`` behind."""
         if self.max_version_lag is None:
             return
-        with self.stats.time("lag_wait"):         # the reloads it triggers are booked as reload
+        with self.stats.time("version_lag_wait"):         # the reloads it triggers are booked as reload
             while self.behind() > self.max_version_lag and not stop():
                 if not self.maybe_reload():
                     time.sleep(poll)

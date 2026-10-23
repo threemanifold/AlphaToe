@@ -174,7 +174,7 @@ def _rate(log: StatsLog, kind: str, t0: float, t1: float) -> dict:
     if kind == "server":
         tot = max(w["t_total"], 1e-9)
         return {"server_idle": w["t_idle"] / tot, "server_io": w["t_io"] / tot, "server_eval": w["t_eval"] / tot,
-                "mean_batch": w["states"] / max(w["rounds"], 1), "server_lag_wait": w["t_lag_wait"] / tot}
+                "mean_batch": w["states"] / max(w["rounds"], 1), "server_version_lag_wait": w["t_version_lag_wait"] / tot}
     return {}
 
 

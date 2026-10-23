@@ -397,7 +397,7 @@ mid-wait is right. Durations come from ``perf_counter`` (monotonic, per process;
 clock is adjustable and a sum of thousands of wall-clock differences inherits every
 adjustment), snapshot timestamps from ``time.time`` (the only clock comparable across
 processes). The clock is a constructor argument, which is where CUDA events will plug in.
-Sections: actor ``wait``; server ``eval`` (nested in) ``io``, ``idle``, ``reload``, ``lag_wait``
+Sections: actor ``wait``; server ``eval`` (nested in) ``io``, ``idle``, ``reload``, ``version_lag_wait``
 (its reloads now booked once, as ``reload``, where before they were counted in both); replay
 ``sample``; trainer ``wait`` (inside the prefetch sampler, which the driver's trainer object
 owns). The two stats dataclasses and all hand-rolled timing are gone; the stats queues carry

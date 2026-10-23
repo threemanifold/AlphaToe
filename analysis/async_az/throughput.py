@@ -14,7 +14,10 @@ process emits cumulative snapshots; the numbers are differences of snapshots at 
 edges of a WINDOW-second measurement window that starts after WARMUP seconds. The ramp-up
 and the ramp-down tail (slots emptying one by one, batch fill collapsing) of a fixed game
 count are excluded by construction. Fixed-count mode (``--games``) is kept for the serial
-comparison; its numbers include the tail.
+comparison; its numbers include the tail. games/s and pos/s count *finished* games, so they
+lag the system by one game duration: WARMUP must exceed the time one game takes under load
+(many actors on a saturated server make games slow). states/s (leaf evaluations posted by the
+actors) is instantaneous and does not have this problem.
 """
 from __future__ import annotations
 
@@ -132,7 +135,7 @@ def _steady(steady, t0, sink, reports, stop_actors, stop, actors, servers, stats
     A, S = log.window_all("actor", a_, b_), log.window_all("server", a_, b_)
     if A is None or S is None:
         raise RuntimeError("no snapshots at the window edges; use a longer warmup")
-    return dict(wall=A["dt"], positions=A["positions"], games=A["games"],
+    return dict(wall=A["dt"], positions=A["positions"], games=A["games"], states=A["states"],
                 idle=A["t_wait"] / A["t_total"], requests=A["requests"],
                 mean_batch=S["states"] / max(S["rounds"], 1),
                 server_eval=S["t_eval"] / S["t_total"], server_io=S["t_io"] / S["t_total"],
@@ -172,7 +175,7 @@ def main(argv=None):
         n = r["games"] if args.steady else args.games * args.actors
         rows.append(dict(config=f"G{G}xK{K} actors{args.actors} servers{args.servers}{' split' if args.split else ''}", games_per_s=n / r["wall"], **r))
         print(f"G={G:3d} K={K:3d} A={args.actors} S={args.servers}{'s' if args.split else ' '}: {n} games {r['wall']:6.1f}s  {n / r['wall']:.3f} games/s  "
-              f"{r['positions'] / r['wall']:6.1f} pos/s  actor idle {r['idle']:.0%}  "
+              f"{r['positions'] / r['wall']:6.1f} pos/s  {r.get('states', 0) / r['wall']:7.0f} states/s  actor idle {r['idle']:.0%}  "
               f"server idle/io/eval {r['server_idle']:.0%}/{r['server_io']:.0%}/{r['server_eval']:.0%}  "
               f"mean batch {r['mean_batch']:5.1f}  requests {r['requests']}")
     tag = f"steady{int(args.steady[1])}" if args.steady else f"g{args.games}"

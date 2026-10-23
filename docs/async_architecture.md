@@ -289,9 +289,128 @@ Ultimate, 100 sims, MLP 3x512, queue transport:**
 Same picture as the fixed-count tables, with the tail removed: one actor is 1.3× the serial
 loop here (the fixed-count 2.2 was flattered by the single-actor server having the machine
 to itself; this run shared it with nothing either, so the difference is run-to-run noise of
-about 15 %, which is the resolution of a 30 s window). Eight actors plateau at 8.6 games/s with
-the actors idle half the time and a second server changing nothing: the shared request queue
-again. Transport v2 is the next thing to measure against this table.
+about 15 %, which is the resolution of a 30 s window). Eight actors plateau with the actors
+idle half the time and a second server changing nothing: the shared request queue again.
+Transport v2 is the next thing to measure against this table.
+
+*Caveat found 2026-10-20:* games/s and pos/s count **finished** games, so they lag the system
+by one game duration, and with 256 games in flight a game took ~30 s here: the 8-actor rows
+(10 s warm-up, 30 s window) counted roughly one generation of games (exactly 256 both times),
+not a rate. Rechecked with a 120 s warm-up, a 60 s window and the instantaneous states/s
+(leaf evaluations posted by the actors):
+
+| actors | servers | config | states/s | games/s | pos/s | actor idle | server idle / transport / forward | mean batch |
+|---|---|---|---|---|---|---|---|---|
+| 4 | 1 | G=32, K=2 | 34 400 | 6.6 | 376 | 21 % | 6 / 59 / 35 % | 28 |
+| 8 | 1 | G=32, K=2 | 40 500 | 7.2 | 411 | 51 % | 26 / 35 / 38 % | 38 |
+| 8 | 2 | G=32, K=2 | 40 300 | 8.2 | 467 | 51 % | 40 / 38 / 22 % | 37 |
+
+The conclusion stands (8 actors give 1.18× the states/s of 4; the second server changes
+nothing; actors wait half the time while the server idles a quarter to 40 % of it), the
+games/s figures were off by 10–15 %. Rule for the benchmark: WARMUP must exceed a few game
+durations *under load*, and states/s is the number to compare.
+
+**Experiments (2026-10-20), 1 server, steady state, 120 s warm-up where marked †, else 30 s
+warm-up and 60 s window, Ultimate, 100 sims.** Questions: how G and K affect actor and server
+idleness with a tiny net (MLP 2x256, forward 3–11 % of server time) and with a net that makes
+the server eval-bound (MLP 4x2048, 13.6M params, 1.6–2.0 ms per forward at batch 8–32 on one
+thread: weight streaming dominates, so the batch is almost free), and how actors scale on
+the latter.
+
+*G sweep, K=4, 1 actor, MLP 2x256:*
+
+| G | games/s | pos/s | actor idle | server idle / I/O / eval | mean batch | requests/s |
+|---|---|---|---|---|---|---|
+| 12 | 2.11 | 119 | 17 % | 6 / 83 / 11 % | 6.6 | 3 645 |
+| 24 | 2.48 | 140 | 9 % | 8 / 85 / 7 % | 12.3 | 2 064 |
+| 36 | 2.51 | 142 | 6 % | 17 / 78 / 5 % | 18.7 | 1 421 |
+| 48 | 2.44 | 137 | 7 % | 53 / 43 / 3 % | 33.8 | 1 064 |
+| 60 | 2.14 | 120 | 4 % | 61 / 35 / 4 % | 31.0 | 864 |
+| 36 † | 2.39 (12 345 states/s) | 135 | 6 % | 12 / 82 / 5 % | 18.4 | |
+| 60 † | 2.49 (12 543 states/s) | 141 | 5 % | 60 / 36 / 3 % | 33.9 | |
+
+Actor idle falls with G as expected; server idle *rises* because the server's time is 80–90 %
+transport (unpickling and replying per request), which larger groups amortize. The apparent
+dip at G=60 was the warm-up artifact above (†: flat). The process is actor-bound from G≈24.
+
+*K sweep, G=60, 1 actor, MLP 2x256:* K = 4, 5, 6, 10, 12, 15 (group size 15 → 4) gives
+2.12–2.17 games/s throughout, actor idle 4 → 9 %, server idle 61 → 47 %, server I/O 35 → 50 %,
+requests/s 864 → 2 974, **mean batch 30–35 for every K**: the server's 2 ms collection window
+gathers several groups per round, so smaller groups never reach it as smaller batches, only as
+more messages per batch. The extra per-message cost lands on the server, which had the slack.
+
+*G sweep, K=4, 1 actor, MLP 4x2048:*
+
+| G | games/s | pos/s | actor idle | server idle / I/O / eval | mean batch | requests/s |
+|---|---|---|---|---|---|---|
+| 12 | 0.47 | 26 | 74 % | 1 / 6 / 93 % | 6.0 | 897 |
+| 24 | 0.86 | 49 | 52 % | 3 / 6 / 91 % | 12.0 | 853 |
+| 36 | 1.23 | 70 | 30 % | 6 / 7 / 86 % | 18.1 | 831 |
+| 48 | 1.57 | 90 | 33 % | 44 / 22 / 33 % | 43.9 | 663 |
+| 60 | 1.96 | 113 | 28 % | 43 / 25 / 33 % | 50.4 | 574 |
+
+Server-bound up to G=36 (batch = group size, eval ≥ 86 %), throughput ∝ G. Between G=36 and 48
+the cost per round drops (batch ≥ 32 hits a cheaper path, see the forward timings) and the
+server gains 44 % slack.
+
+*Actor sweep, G=48, K=4, MLP 4x2048, 1 server, 120 s warm-up:*
+
+| actors | states/s | games/s | pos/s | actor idle | server idle / I/O / eval | mean batch |
+|---|---|---|---|---|---|---|
+| 1 | 7 967 | 1.57 | 88 | 34 % | 43 / 24 / 32 % | 45 |
+| 2 | 14 345 | 2.74 | 154 | 34 % | 10 / 33 / 56 % | 47 |
+| 4 | 22 895 | 4.83 | 274 | 42 % | 1 / 14 / 84 % | 58 |
+| 8 | 20 023 | (0.58) | (31) | 74 % | 14 / 15 / 71 % | 69 |
+
+Linear to 4 actors, where the server saturates (1 % idle, 84 % eval). Eight actors are *worse*
+than four: states/s −13 % while the server idles 14 % and every actor waits three quarters of
+the time (games/s in brackets is the lagging count: 384 games sharing a saturated server advance
+~0.5 positions/s each, a game lasts ~110 s, and the window still sat inside the first generation;
+at ~90 states per position the row is ≈220 pos/s ≈ 3.9 games/s). The mechanism is the shared
+request queue: one 64 KB pipe and one write lock, so about five 13 KB requests fit between
+rounds (hence the batch ceiling near 69 states) and eight blocked writers hand the lock around
+while the server finds nothing to take. This is the concrete number transport v2 has to beat.
+
+*Same 8 actors with one request queue per server (`--split`, actors assigned round-robin),
+2 servers, 120 s warm-up:*
+
+| net | config | states/s | games/s | actor idle | server idle / I/O / eval | mean batch | vs shared queue |
+|---|---|---|---|---|---|---|---|
+| 3x512 | G=32, K=2 | 61 800 | 12.0 | 25 % | 9 / 53 / 38 % | 28 | 1.52× (40 300) |
+| 4x2048 | G=48, K=4 | 27 600 | 6.3 | 62 % | 12 / 12 / 75 % | 63 | 1.38× (20 000) |
+
+The queue cap is per queue, not per server: two queues carry 1.5× the states. The small-net
+servers are then nearly saturated again, 53 % of their time unpickling requests, which is the
+cost only a shared-memory payload removes. The big-net pair reaches 27.6k, not 2 × 22.9k:
+each server's forward takes 1.6× longer when two run concurrently (3.4 vs 2.1 ms per round),
+most likely cache or memory-bandwidth contention between two 54 MB weight streams, or 11 busy
+processes on 10 performance cores; a property of this CPU-only box, not of the design.
+
+*Full system (2026-10-20): 4 actors, 1 server, replay process, trainer (2 torch threads), MLP
+4x2048, batch 256, replay ratio 4, publish every 20 steps, 120 s warm-up, 60 s window
+(`analysis/async_az/idle_sweep.py`). Times are seconds of the 60 s window, per process:*
+
+| G | K | states/s | pos/s | req/s | actor work / wait | server eval / io / idle / reload | batch | eval per round | trainer train / wait | steps | replay sampling |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 24 | 2 | 15 958 | 171 | 1 330 | 27.3 (46 %) / 32.6 | 52.6 (88 %) / 6.4 / 0.2 / 0.3 | 42 | 2.31 ms | 6.4 (11 %) / 53.4 | 160 | 0.3 |
+| 24 | 4 | 15 714 | 168 | 2 619 | 25.2 (42 %) / 34.7 | 50.9 (85 %) / 8.0 / 0.4 / 0.3 | 42 | 2.30 ms | 6.3 (10 %) / 53.8 | 160 | 0.3 |
+| 24 | 8 | 15 121 | 166 | 5 040 | 25.2 (42 %) / 34.8 | 48.0 (80 %) / 11.4 / 0.4 / 0.2 | 42 | 2.20 ms | 6.0 (10 %) / 55.0 | 160 | 0.3 |
+| 36 | 4 | 18 088 | 181 | 2 010 | 30.5 (51 %) / 29.6 | 51.2 (85 %) / 7.8 / 0.8 / 0.2 | 48 | 2.26 ms | 6.1 (11 %) / 50.3 | 160 | 0.3 |
+| 48 | 2 | **21 141** | 265 | 881 | 34.6 (58 %) / 25.5 | 50.2 (84 %) / 7.5 / 1.5 / 0.3 | 61 | 2.44 ms | 9.0 (15 %) / 52.4 | 240 | 0.5 |
+| 48 | 4 | 20 458 | 253 | 1 705 | 33.5 (56 %) / 26.4 | 48.7 (81 %) / 8.7 / 2.3 / 0.3 | 59 | 2.32 ms | 9.1 (14 %) / 57.4 | 240 | 0.4 |
+| 48 | 8 | 16 221 | 170 | 2 703 | 26.1 (44 %) / 33.9 | 42.5 (71 %) / 9.2 / **7.6** / 0.2 | 50 | 2.20 ms | 6.0 (10 %) / 53.8 | 160 | 0.3 |
+| 60 | 4 | 18 154 | 201 | 1 210 | 30.6 (51 %) / 29.5 | 44.3 (74 %) / 8.2 / **6.8** / 0.3 | 65 | 2.64 ms | 7.0 (12 %) / 51.4 | 180 | 0.3 |
+
+Trainer: 38–40 ms per step on 2 threads; it trains 10–15 % of the time and waits for the
+budget the rest, as configured (ratio 4 × ~250 pos/s = 4 steps/s). Replay sampling is 1.8 ms
+per batch, under 1 % of its time. The server is the bottleneck in every row (eval 71–88 %,
+2.2–2.6 ms per round); the trainer costs it about 10 % of states/s against the no-trainer
+row (22.9k at G=48 K=4), from sharing memory bandwidth with a 54 MB net being trained. Two
+rows show the pipe signature again, server idle 7–8 s while the actors wait half the time:
+G=48 K=8 (32 requests of 6 states in flight, batch 50 ≈ 8 requests ≈ the 64 KB pipe) and
+G=60 K=4 (16 requests of 15 states ≈ 16 KB each, batch 65 ≈ 4 requests ≈ the pipe). The batch
+the server can take per round is bounded by what fits in the pipe while it evaluates. Best
+here: G=48, K=2.
 
 **First async run (2026-10-19), Ultimate, 8 min wall clock each, same machine, scored on the
 fixed 1000-game dataset from uttt_8 it90 (400-sim targets):** MLP 2x256, 100 sims, batch 256,

@@ -94,7 +94,8 @@ def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_e
 
     client = ReplayClient(conn) if conn is not None else None
     sampler = PrefetchSampler(client, depth=cfg.prefetch, on_wait=on_wait, stats=stats,
-                              wait_timeout=min(1.0, cfg.report_every), on_sample=lambda: rep.maybe(snap))
+                              wait_timeout=min(1.0, cfg.report_every), on_sample=lambda: rep.maybe(snap),
+                              device=None if strategy.device == "cpu" else strategy.device)
 
     def checkpoint(info: dict) -> None:
         if out_dir and strategy.is_publisher:

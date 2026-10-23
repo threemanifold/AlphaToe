@@ -47,11 +47,12 @@ class _PolicyValueBase(nn.Module):
         """``obs`` (B, *obs_shape), ``masks`` (B, A) bool -> (priors (B, A), values (B,))."""
         was_training = self.training
         self.eval()
-        logits, values = self(torch.as_tensor(obs, dtype=torch.float32))
-        probs = masked_log_softmax(logits, torch.as_tensor(masks, dtype=torch.bool)).exp()
+        dev = next(self.parameters()).device          # wherever the net lives (a CPU-only caller never notices)
+        logits, values = self(torch.as_tensor(obs, dtype=torch.float32, device=dev))
+        probs = masked_log_softmax(logits, torch.as_tensor(masks, dtype=torch.bool, device=dev)).exp()
         if was_training:
             self.train()
-        return probs.numpy(), values.numpy()
+        return probs.cpu().numpy(), values.cpu().numpy()
 
     def predict(self, obs: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, float]:
         priors, values = self.predict_batch(obs[None], mask[None])

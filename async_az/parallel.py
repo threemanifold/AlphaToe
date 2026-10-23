@@ -143,13 +143,13 @@ class DDP(Strategy):
         return batch_size // self.world
 
     def agree(self, flag: bool) -> bool:
-        t = torch.tensor([int(flag)])
+        t = torch.tensor([int(flag)], device=self.device)     # collectives run on the group's device (nccl: GPU)
         dist.broadcast(t, src=0)
         return bool(t.item())
 
     def mean_over_ranks(self, values: dict[str, float]) -> dict[str, float]:
         keys = sorted(values)
-        t = torch.tensor([float(values[k]) for k in keys], dtype=torch.float64)
+        t = torch.tensor([float(values[k]) for k in keys], dtype=torch.float64, device=self.device)
         dist.all_reduce(t)
         return {k: v / self.world for k, v in zip(keys, t.tolist())}
 

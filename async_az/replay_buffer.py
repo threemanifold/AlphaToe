@@ -163,13 +163,16 @@ class PrefetchSampler:
     ``on_wait`` (optional) is called every ``wait_timeout`` seconds while a batch is not there
     yet (the async driver checks its processes are alive and reports); ``t_wait`` accumulates
     that time, which is the learner's idle time: waiting for the budget, i.e. for the actors.
-    ``on_sample`` (optional) is called at the top of every ``sample`` (the driver reports)."""
+    ``on_sample`` (optional) is called at the top of every ``sample`` (the driver reports).
+    ``device`` (optional): hand the minibatch back as tensors on that device instead of numpy
+    arrays, so a learner on a GPU gets its batch there and ``Trainer`` (which only does
+    ``torch.as_tensor``) is unchanged; ``None`` keeps the arrays, the CPU path as before."""
 
     def __init__(self, client: ReplayClient, depth: int = 2, on_wait=None, wait_timeout: float = 1.0,
-                 stats: Stats | None = None, on_sample=None):
+                 stats: Stats | None = None, on_sample=None, device=None):
         self.client, self.depth = client, depth
         self.to_request: int | None = None
-        self.on_wait, self.wait_timeout, self.on_sample = on_wait, wait_timeout, on_sample
+        self.on_wait, self.wait_timeout, self.on_sample, self.device = on_wait, wait_timeout, on_sample, device
         # ``wait``: blocked until a minibatch arrives (the learner's idle time); the driver passes
         # its own object so the trainer's t_total and this wait live together
         self.stats = stats if stats is not None else Stats(sections=("wait",), counters=("batches",))
@@ -190,7 +193,11 @@ class PrefetchSampler:
                 if self.on_wait is not None:
                     self.on_wait()
         self.stats.count("batches")
-        return c.receive()
+        batch = c.receive()
+        if self.device is None:
+            return batch
+        import torch
+        return tuple(torch.as_tensor(a, device=self.device) for a in batch)
 
 
 def _fresh_arrays(records: list[GameRecord]) -> dict:

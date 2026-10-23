@@ -48,3 +48,34 @@ def test_single_strategy_rejects_a_world_of_more_than_one():
         Single().setup(0, 2)
     with pytest.raises(ValueError):
         make_strategy("fsdp")
+
+
+class _FakeClient:
+    """Answers every request at once with a fixed minibatch (numpy, as the replay process sends)."""
+
+    def __init__(self, batch):
+        self.batch, self.pending, self.conn = batch, 0, self
+
+    def request(self, bs):
+        self.pending += 1
+
+    def receive(self):
+        self.pending -= 1
+        return self.batch
+
+    def poll(self, timeout=None):
+        return True
+
+
+def test_sampler_hands_back_device_tensors_and_the_trainer_takes_them():
+    from async_az.replay_buffer import PrefetchSampler
+    import numpy as np
+    batch = (np.random.rand(8, 2, 3, 3).astype(np.float32), np.full((8, 9), 1 / 9, np.float32),
+             np.ones((8, 9), bool), np.zeros(8, np.float32))
+    assert all(isinstance(a, np.ndarray) for a in PrefetchSampler(_FakeClient(batch)).sample(8))
+    got = PrefetchSampler(_FakeClient(batch), device="cpu").sample(8)
+    assert all(isinstance(t, torch.Tensor) and t.device.type == "cpu" for t in got)
+    assert [t.dtype for t in got] == [torch.float32, torch.float32, torch.bool, torch.float32]
+    st, tr, net = _trainer(0)
+    losses = tr.train(PrefetchSampler(_FakeClient(batch), device="cpu"), steps=2)   # Trainer's as_tensor is a no-op
+    assert losses["loss"] > 0 and losses["samples_seen"] == 16

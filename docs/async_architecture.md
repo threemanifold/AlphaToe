@@ -437,6 +437,17 @@ two rows say the same thing as the sweeps: with the large net the server is satu
 everything else waits on it; with the small net the actors are the limit and the server's
 time is two thirds transport. Those two lines are what transport v2 is measured against.
 
+**Report (2026-10-23).** `uv run python -m analysis.async_az.report` writes
+`analysis/async_az/results/report.html`, a self-contained page (data embedded, no server):
+*Runs*, one row per probe run with every flattened probe field as an optional column,
+grouping by preset, sorting, deltas against a chosen baseline row (the earlier full-system
+sweep rows are converted to the same schema); *Run detail*, a run's `snapshots.jsonl`
+resampled onto a 1 s grid (cumulative counters interpolated at the bin edges, then
+differenced) into per-interval rates and shares, plotted over time with per-process lines for
+the idle shares, and for a chosen window the distribution of each series (mean, median, p10,
+p90, std), which the two-edge probe cannot give. Logs are found from the `snapshots` path in
+each probe row; `--log name=path` adds others.
+
 *Full system (2026-10-20): 4 actors, 1 server, replay process, trainer (2 torch threads), MLP
 4x2048, batch 256, replay ratio 4, publish every 20 steps, 120 s warm-up, 60 s window
 (the full-system sweep, since absorbed into `analysis/async_az/probe.py`). Times are seconds of

@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Async AlphaZero report</title>
+<style>
+  :root { --bg:#fff; --fg:#1b1b1b; --muted:#6b6b6b; --line:#ddd; --accent:#2563eb; --row:#f6f7f9; --win:rgba(37,99,235,.08);
+          --c0:#2563eb; --c1:#dc2626; --c2:#16a34a; --c3:#d97706; --c4:#7c3aed; --c5:#0891b2; --c6:#be185d; --c7:#4b5563; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111214; --fg:#e6e6e6; --muted:#9a9a9a; --line:#333; --row:#1a1b1e; --win:rgba(96,165,250,.12); } }
+  body { margin:0; padding:16px; font:14px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  h1 { font-size:18px; margin:0 0 4px; } h2 { font-size:15px; margin:18px 0 6px; }
+  .muted { color:var(--muted); }
+  nav button, .ctl button, select, input { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:4px 8px; }
+  nav button.on { border-color:var(--accent); color:var(--accent); }
+  nav { margin:10px 0; display:flex; gap:6px; }
+  .ctl { display:flex; flex-wrap:wrap; gap:10px 16px; align-items:center; margin:8px 0; }
+  details { display:inline-block; } details summary { cursor:pointer; }
+  .cols { columns:4 180px; padding:6px 0; } .cols label { display:block; white-space:nowrap; }
+  table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+  th, td { text-align:right; padding:3px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { position:sticky; top:0; background:var(--bg); cursor:pointer; }
+  th:first-child, td:first-child { text-align:left; }
+  tr.group td { background:var(--row); font-weight:600; text-align:left; }
+  tr.sel td { outline:1px solid var(--accent); }
+  .wrap { overflow:auto; max-height:70vh; }
+  .delta { color:var(--muted); font-size:12px; }
+  .pos { color:var(--c2); } .neg { color:var(--c1); }
+  .charts { display:grid; grid-template-columns:repeat(auto-fill, minmax(460px, 1fr)); gap:14px; }
+  .chart { border:1px solid var(--line); border-radius:8px; padding:8px; }
+  .chart h3 { font-size:13px; margin:0 0 4px; font-weight:600; }
+  svg { width:100%; height:220px; display:block; } svg text { fill:var(--fg); font-size:11px; }
+  .legend { display:flex; flex-wrap:wrap; gap:4px 12px; font-size:12px; margin-top:4px; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:-1px; }
+  @media (max-width:600px) { .charts { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<h1>Async AlphaZero report</h1>
+<div class="muted" id="gen"></div>
+<nav><button id="tab-runs" class="on">Runs</button><button id="tab-detail">Run detail</button></nav>
+
+<section id="runs">
+  <div class="ctl">
+    <label><input type="checkbox" id="group" checked> group by preset</label>
+    <label>compare to <select id="base"><option value="">none</option></select></label>
+    <details><summary>columns</summary><div class="cols" id="colpick"></div></details>
+    <span class="muted" id="runcount"></span>
+  </div>
+  <div class="wrap"><table id="runtable"></table></div>
+</section>
+
+<section id="detail" hidden>
+  <div class="ctl">
+    <label>log <select id="logsel"></select></label>
+    <label>window from <input id="w0" type="number" step="1" style="width:70px"> s</label>
+    <label>to <input id="w1" type="number" step="1" style="width:70px"> s</label>
+    <span class="muted" id="loginfo"></span>
+  </div>
+  <div class="charts" id="charts"></div>
+  <h2>Distribution over the window (per 1 s interval)</h2>
+  <div class="wrap"><table id="disttable"></table></div>
+</section>
+
+<script>
+const DATA = /*DATA*/;
+const $ = s => document.querySelector(s);
+const COLORS = ['--c0','--c1','--c2','--c3','--c4','--c5','--c6','--c7'].map(v => getComputedStyle(document.documentElement).getPropertyValue(v).trim());
+$('#gen').textContent = `generated ${DATA.generated} · ${DATA.runs.length} runs · ${Object.keys(DATA.details).length} detail logs`;
+
+// ------------------------------------------------------------------ tabs
+for (const id of ['runs', 'detail']) $(`#tab-${id}`).onclick = () => {
+  for (const o of ['runs', 'detail']) { $(`#${o}`).hidden = o !== id; $(`#tab-${o}`).classList.toggle('on', o === id); }
+};
+
+// ------------------------------------------------------------------ runs table
+const DEFAULT_COLS = ['label','commit','when','states_per_s','positions_per_s','games_per_s','actor_idle','server_idle','server_eval','server_io',
+                      'mean_batch','eval_per_round_ms','trainer_idle','ms_per_step','realized_ratio','bottleneck'];
+const PCT = k => /_idle$|^server_(eval|io|reload|version_lag_wait)$|^replay_/.test(k);
+for (const r of DATA.runs) r.when = r.t ? new Date(r.t * 1000).toISOString().slice(0, 16).replace('T', ' ') : '';
+const allCols = [...new Set(DATA.runs.flatMap(r => Object.keys(r)))].filter(k => !['run_id','snapshots','detail','source'].includes(k));
+const groups = {};
+for (const k of allCols) { const g = k.includes('_') && ['actor','server','trainer','replay'].includes(k.split('_')[0]) ? k.split('_')[0] : 'summary'; (groups[g] ??= []).push(k); }
+let visible = new Set(DEFAULT_COLS.filter(c => allCols.includes(c)));
+const pick = $('#colpick');
+for (const [g, ks] of Object.entries(groups)) {
+  const h = document.createElement('div'); h.innerHTML = `<b>${g}</b>`; pick.appendChild(h);
+  for (const k of ks.sort()) {
+    const l = document.createElement('label');
+    l.innerHTML = `<input type="checkbox" ${visible.has(k) ? 'checked' : ''}> ${k}`;
+    l.querySelector('input').onchange = e => { e.target.checked ? visible.add(k) : visible.delete(k); renderRuns(); };
+    pick.appendChild(l);
+  }
+}
+for (const r of DATA.runs) { const o = document.createElement('option'); o.value = r.run_id; o.textContent = `run ${r.run_id}: ${r.label}`; $('#base').appendChild(o); }
+let sortKey = 'when', sortDir = -1;
+const fmt = (k, v) => v == null ? '' : typeof v !== 'number' ? String(v) : PCT(k) ? (100 * v).toFixed(0) + '%' : Math.abs(v) >= 1000 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2);
+function renderRuns() {
+  const cols = allCols.filter(c => visible.has(c));
+  const base = DATA.runs.find(r => String(r.run_id) === $('#base').value);
+  let rows = [...DATA.runs].sort((a, b) => { const x = a[sortKey], y = b[sortKey]; return (x == null) - (y == null) || (x > y ? 1 : x < y ? -1 : 0) * sortDir; });
+  const grouped = $('#group').checked;
+  if (grouped) rows.sort((a, b) => String(a.preset ?? a.source).localeCompare(String(b.preset ?? b.source)));
+  const t = $('#runtable');
+  t.innerHTML = '<thead><tr>' + cols.map(c => `<th data-k="${c}">${c}${sortKey === c ? (sortDir > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('') + '</tr></thead>';
+  const tb = document.createElement('tbody'); let last = null;
+  for (const r of rows) {
+    const g = r.preset ?? r.source;
+    if (grouped && g !== last) { tb.innerHTML += `<tr class="group"><td colspan="${cols.length}">${g}</td></tr>`; last = g; }
+    const tr = document.createElement('tr'); if (base && r === base) tr.className = 'sel';
+    tr.innerHTML = cols.map(c => {
+      let s = fmt(c, r[c]);
+      if (base && r !== base && typeof r[c] === 'number' && typeof base[c] === 'number' && base[c] !== 0) {
+        const d = PCT(c) ? 100 * (r[c] - base[c]) : 100 * (r[c] / base[c] - 1);
+        s += ` <span class="delta ${d > 0 ? 'pos' : d < 0 ? 'neg' : ''}">${d > 0 ? '+' : ''}${d.toFixed(0)}${PCT(c) ? 'pp' : '%'}</span>`;
+      }
+      return `<td>${s}</td>`;
+    }).join('');
+    if (r.detail) { tr.style.cursor = 'pointer'; tr.title = 'open detail'; tr.ondblclick = () => { $('#logsel').value = r.detail; $('#tab-detail').click(); showDetail(); }; }
+    tb.appendChild(tr);
+  }
+  t.appendChild(tb);
+  for (const th of t.querySelectorAll('th')) th.onclick = () => { const k = th.dataset.k; sortDir = sortKey === k ? -sortDir : -1; sortKey = k; renderRuns(); };
+  $('#runcount').textContent = `${rows.length} runs · double-click a row with a log to open its detail`;
+}
+$('#group').onchange = renderRuns; $('#base').onchange = renderRuns;
+renderRuns();
+
+// ------------------------------------------------------------------ detail
+const logsel = $('#logsel');
+for (const name of Object.keys(DATA.details)) { const o = document.createElement('option'); o.value = name; o.textContent = name; logsel.appendChild(o); }
+function windowDefault(name) {
+  const r = DATA.runs.find(r => r.detail === name);
+  const d = DATA.details[name]; const tmax = d.t ? d.t[d.t.length - 1] : 0;
+  return r && r.warmup != null ? [r.warmup, Math.min(r.warmup + r.window, tmax)] : [0, tmax];
+}
+function lineChart(el, title, t, series, w0, w1, yfmt) {
+  const W = 600, H = 220, L = 46, R = 8, T = 8, B = 22;
+  const vals = series.flatMap(s => s.v.filter(x => x != null));
+  let ymin = Math.min(0, ...vals), ymax = Math.max(...vals); if (!(ymax > ymin)) { ymax = ymin + 1; }
+  if (yfmt === 'pct') { ymin = 0; ymax = Math.max(ymax, 1e-9); ymax = Math.min(1, ymax * 1.05) || 1; } else ymax *= 1.05;
+  const tmax = t[t.length - 1] || 1;
+  const x = v => L + (W - L - R) * v / tmax, y = v => T + (H - T - B) * (1 - (v - ymin) / (ymax - ymin));
+  const fy = v => yfmt === 'pct' ? (100 * v).toFixed(0) + '%' : Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(2);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">`;
+  svg += `<rect x="${x(w0)}" y="${T}" width="${Math.max(0, x(w1) - x(w0))}" height="${H - T - B}" fill="var(--win)"/>`;
+  for (let i = 0; i <= 4; i++) { const v = ymin + (ymax - ymin) * i / 4; svg += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)" stroke-width="1"/><text x="${L - 4}" y="${y(v) + 4}" text-anchor="end">${fy(v)}</text>`; }
+  for (let i = 0; i <= 6; i++) { const v = tmax * i / 6; svg += `<text x="${x(v)}" y="${H - 6}" text-anchor="middle">${v.toFixed(0)}s</text>`; }
+  series.forEach((s, j) => {
+    let d = '', pen = false;
+    s.v.forEach((v, i) => { if (v == null || !isFinite(v)) { pen = false; return; } d += `${pen ? 'L' : 'M'}${x(t[i]).toFixed(1)},${y(Math.min(Math.max(v, ymin), ymax)).toFixed(1)} `; pen = true; });
+    svg += `<path d="${d}" fill="none" stroke="${s.color || COLORS[j % COLORS.length]}" stroke-width="${s.thin ? 1 : 1.8}" opacity="${s.thin ? .55 : 1}"/>`;
+  });
+  svg += '</svg>';
+  const leg = series.map((s, j) => `<span><i style="background:${s.color || COLORS[j % COLORS.length]}"></i>${s.name}</span>`).join('');
+  el.innerHTML = `<h3>${title}</h3>${svg}<div class="legend">${leg}</div>`;
+}
+const q = (a, p) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); const i = (s.length - 1) * p; const lo = Math.floor(i), hi = Math.ceil(i); return s[lo] + (s[hi] - s[lo]) * (i - lo); };
+function stats(v) { const a = v.filter(x => x != null && isFinite(x)); if (!a.length) return null; const m = a.reduce((x, y) => x + y, 0) / a.length;
+  return { n: a.length, mean: m, median: q(a, .5), p10: q(a, .1), p90: q(a, .9), std: Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / a.length), min: Math.min(...a), max: Math.max(...a) }; }
+function showDetail() {
+  const name = logsel.value; const d = DATA.details[name]; if (!d || !d.t) return;
+  const [d0, d1] = windowDefault(name);
+  if ($('#w0').dataset.for !== name) { $('#w0').value = d0; $('#w1').value = d1; $('#w0').dataset.for = name; }
+  const w0 = +$('#w0').value, w1 = +$('#w1').value, t = d.t, K = d.kinds;
+  const get = (kind, s) => (K[kind] && K[kind].series[s]) || null, gauge = (kind, s) => (K[kind] && K[kind].gauges[s]) || null;
+  const charts = [];
+  const add = (title, list, yfmt) => { const l = list.filter(s => s.v); if (l.length) charts.push({ title, list: l, yfmt }); };
+  add('Throughput: states/s (all actors)', [{ name: 'states/s', v: get('actor', 'states/s') }]);
+  add('Yield: positions/s and games/s × 10', [{ name: 'positions/s', v: get('actor', 'positions/s') }, { name: 'games/s × 10', v: (get('actor', 'games/s') || []).map(x => x == null ? null : 10 * x) }]);
+  add('Idle share per kind', [{ name: 'actor wait', v: get('actor', 'share:t_wait') }, { name: 'server idle', v: get('server', 'share:t_idle') },
+                              { name: 'trainer wait', v: get('trainer', 'share:t_wait') }, { name: 'replay other', v: get('replay', 'share:remainder') }], 'pct');
+  for (const kind of ['actor', 'server']) if (K[kind] && K[kind].per_process.idle) {
+    const pp = K[kind].per_process.idle; const ids = Object.keys(pp);
+    add(`${kind} idle share, per process (${ids.length})`, ids.map((i, j) => ({ name: `${kind} ${i}`, v: pp[i], thin: ids.length > 2, color: COLORS[j % COLORS.length] })), 'pct');
+  }
+  add('Server time shares', [{ name: 'eval', v: get('server', 'share:t_eval') }, { name: 'io', v: get('server', 'share:t_io') }, { name: 'idle', v: get('server', 'share:t_idle') }, { name: 'reload', v: get('server', 'share:t_reload') }], 'pct');
+  add('Server batch', [{ name: 'states per round', v: get('server', 'batch') }]);
+  add('Server eval per round (ms)', [{ name: 'ms', v: get('server', 'eval_per_round_ms') }]);
+  add('Server rounds/s and requests/s', [{ name: 'rounds/s', v: get('server', 'rounds/s') }, { name: 'requests/s', v: get('actor', 'requests/s') }]);
+  add('Trainer: ms per step', [{ name: 'ms/step', v: get('trainer', 'ms_per_step') }]);
+  add('Trainer: steps/s', [{ name: 'steps/s', v: get('trainer', 'steps/s') }]);
+  add('Replay: samples owed', [{ name: 'owed', v: gauge('replay', 'samples_owed') }]);
+  add('Replay: sampled version age', [{ name: 'mean', v: gauge('replay', 'sampled_age_mean') }, { name: 'max', v: gauge('replay', 'sampled_age_max') }]);
+  add('Replay: buffer positions', [{ name: 'positions', v: gauge('replay', 'positions') }]);
+  add('Replay: ms per batch and time shares', [{ name: 'ms/batch', v: get('replay', 'ms_per_batch') }]);
+  add('Replay: sample / ingest / braked shares', [{ name: 'sample', v: get('replay', 'share:t_sample') }, { name: 'ingest', v: get('replay', 'share:t_ingest') }, { name: 'braked', v: get('replay', 'share:on_braked') }], 'pct');
+  const box = $('#charts'); box.innerHTML = '';
+  for (const c of charts) { const el = document.createElement('div'); el.className = 'chart'; box.appendChild(el); lineChart(el, c.title, t, c.list, w0, w1, c.yfmt); }
+  const rows = [];
+  for (const c of charts) for (const s of c.list) {
+    const inWin = s.v.map((v, i) => (t[i] > w0 && t[i] <= w1) ? v : null); const st = stats(inWin); if (!st) continue;
+    const f = v => c.yfmt === 'pct' ? (100 * v).toFixed(1) + '%' : Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(2);
+    rows.push(`<tr><td>${c.title} · ${s.name}</td><td>${st.n}</td><td>${f(st.mean)}</td><td>${f(st.median)}</td><td>${f(st.p10)}</td><td>${f(st.p90)}</td><td>${f(st.std)}</td><td>${f(st.min)}</td><td>${f(st.max)}</td></tr>`);
+  }
+  $('#disttable').innerHTML = '<thead><tr><th>series</th><th>n</th><th>mean</th><th>median</th><th>p10</th><th>p90</th><th>std</th><th>min</th><th>max</th></tr></thead><tbody>' + rows.join('') + '</tbody>';
+  const spans = Object.values(K).map(k => k.spans); const tmax = t[t.length - 1];
+  $('#loginfo').textContent = `${tmax.toFixed(0)} s of log, ${Object.keys(K).join(', ')} · window ${w0}–${w1} s shaded`;
+}
+logsel.onchange = showDetail; $('#w0').onchange = showDetail; $('#w1').onchange = showDetail;
+if (logsel.options.length) showDetail();
+</script>
+</body>
+</html>

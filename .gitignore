@@ -7,3 +7,4 @@ dist/
 checkpoints/
 **/plots
 **/datasets
+analysis/async_az/results/report.html

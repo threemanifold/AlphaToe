@@ -580,6 +580,21 @@ the half-batch compute it saves; for the small net the step shrinks (5.3 → 4.1
 there is almost nothing to reduce. The two-learner path is therefore verified for structure and
 correctness (the learning test), not for speed; the speed question belongs to a GPU and nccl.
 
+**GPU readiness and the Modal entry point (2026-10-23).** Three device paths were added
+without touching the trainer: `predict_batch` moves its inputs to the net's device and its
+outputs back to host numpy; `PrefetchSampler(device=...)` hands minibatches back as tensors on
+the learner's device, so `Trainer`'s `torch.as_tensor` is a no-op; the DDP strategy creates
+its own tensors (`agree`, `mean_over_ranks`) on the group's device and makes the masked GPU
+the current device, as nccl needs. None of it is exercised on a GPU yet. `infra/modal_app.py`
+gained a second image with the CUDA torch wheel and `run_gpu` (`--gpu`, `MODAL_GPU` such as
+`T4:4`): the whole async system runs in one container and assigns GPUs to processes through
+its device map; the preset runner takes `--backend`, `--learner-devices`, `--server-devices`
+(plumbing checked on CPU with explicit lists). The first probe (two learners on GPUs 0 and 1,
+two servers on 2 and 3, the large preset, nccl) is a smoke test of the device paths and a
+measurement of the nccl all-reduce against the 62.6 ms gloo step, not a throughput run: the
+shared request queue and small batches per round bound the server side the same way as on
+CPU. The launch line is in the module docstring; it spends credit and is run only on request.
+
 **Learning test (2026-10-23).** `tests/test_async_learns.py` is the outcome check for the
 assembled system: tictactoe through `train_async` for 8000 steps (about 70 s here), then the
 raw policy head and a 100-sim search agent against minimax (random optimal moves) from the

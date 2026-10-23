@@ -123,6 +123,8 @@ class DDP(Strategy):
         if init is None:
             raise ValueError("strategy 'ddp' needs a rendezvous address (init)")
         super().setup(rank, world, device, init)
+        if device.startswith("cuda"):
+            torch.cuda.set_device(torch.device(device).index or 0)   # nccl: collectives go to the current device
         dist.init_process_group(self.backend, init_method=init, rank=rank, world_size=world,
                                 timeout=timedelta(seconds=self.timeout))
 

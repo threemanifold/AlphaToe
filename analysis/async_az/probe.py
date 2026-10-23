@@ -50,7 +50,7 @@ def run_one(cfg: AsyncConfig, warmup: float, window: float) -> dict:
     print(f"G={cfg.games} K={cfg.groups} A={cfg.actors} S={cfg.servers} mlp {cfg.n_layers}x{cfg.hidden}")
     print(format_probe(p), flush=True)
     return dict(commit=commit_hash(), host=platform.node(), t=time.time(), warmup=warmup, window=window,
-                learner_threads=cfg.learner_threads, versions=len(metrics),
+                learner_threads=cfg.learner_threads, backend=cfg.backend, devices=cfg.devices, versions=len(metrics),
                 **{k: getattr(cfg, k) for k in ("game", "n_simulations", "hidden", "n_layers", "batch_size", "replay_ratio",
                                                  "window_games", "publish_every", "actors", "servers", "games", "groups",
                                                  "learners")},
@@ -70,8 +70,9 @@ def cmd_run(args) -> None:
     for spec in configs:
         G, K = map(int, spec.split("x"))
         out_dir = args.out_dir or tempfile.mkdtemp(prefix="probe_")
+        devices = {k: v.split(",") for k, v in (("learners", args.learner_devices), ("servers", args.server_devices)) if v}
         cfg = AsyncConfig(**{**base, "games": G, "groups": K}, max_time=args.warmup + args.window + 2.0, out_dir=out_dir,
-                          learner_threads=args.learner_threads)
+                          learner_threads=args.learner_threads, backend=args.backend, devices=devices or None)
         row = run_one(cfg, args.warmup, args.window)
         row.update(preset=args.preset, snapshots=str(Path(out_dir) / "snapshots.jsonl"))
         with open(out, "a") as f:
@@ -95,6 +96,9 @@ def main(argv=None):
         r.add_argument(f"--{k}", type=int)
     r.add_argument("--ratio", type=float)
     r.add_argument("--learners", type=int)
+    r.add_argument("--backend", default="gloo", help="process group backend for 2+ learners (nccl on GPUs)")
+    r.add_argument("--learner-devices", help="comma list, one per learner (default: cpu)")
+    r.add_argument("--server-devices", help="comma list, one per server (default: cpu)")
     r.add_argument("--learner-threads", type=int, default=2)
     r.add_argument("--warmup", type=float, default=120.0)
     r.add_argument("--window", type=float, default=60.0)

@@ -539,6 +539,18 @@ Same machine, same presets (learner on 2 threads); the 7a rows are tagged 8b77cf
 change in `probe.jsonl`. One more process (the driver now idles on a queue next to the
 learner) costs nothing measurable; the differences are run-to-run noise.
 
+**Learning test (2026-10-23).** `tests/test_async_learns.py` is the outcome check for the
+assembled system: tictactoe through `train_async` for 8000 steps (about 70 s here), then the
+raw policy head and a 100-sim search agent against minimax (random optimal moves) from the
+empty board as both colours (no-loss rate) and from six forced-win positions (conversion).
+Calibration and thresholds are in the file's docstring; the raw net is the informative agent
+because search converts won positions long before the net can. Marked `slow`, excluded from
+the default run (`uv run pytest -m slow` runs it); run it before committing a change to the
+system and with every learner configuration, since it is the check that N learners learn as
+one. A side finding: the search agent loses a few percent of games even with a perfect raw
+policy, because minimax's edge openings are off the self-play distribution and the policy
+prior starves the search of the refutation; a search question for later.
+
 **First async run (2026-10-19), Ultimate, 8 min wall clock each, same machine, scored on the
 fixed 1000-game dataset from uttt_8 it90 (400-sim targets):** MLP 2x256, 100 sims, batch 256,
 window 1500 games, replay ratio 4 (serial: 100 games/iteration, window 15, passes 4/15).

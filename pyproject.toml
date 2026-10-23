@@ -30,3 +30,5 @@ packages = ["games", "agents", "viz", "bandits", "scripts", "analysis", "trainin
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: trains for real (minutes); excluded by default, run with -m slow"]
+addopts = "-m 'not slow'"

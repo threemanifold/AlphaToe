@@ -93,3 +93,19 @@ def test_snapshot_with_nested_open_sections_does_not_double_count():
             c.t += 0.5
     assert d["t_io"] == 1.0 and d["t_eval"] == 2.0 and d["t_total"] == 3.0
     assert st.t_io == 1.5 and st.t_eval == 2.0 and st.t_total == 3.5
+
+
+def test_state_books_time_only_while_on_and_overlaps_sections():
+    c = FakeClock()
+    st = Stats(sections=("sample",), states=("braked",), clock=c)
+    with st.run():
+        st.state("braked", False); c.t += 1.0
+        st.state("braked", True); c.t += 1.0
+        with st.time("sample"):
+            c.t += 2.0                       # inside the state: not subtracted from it
+        st.state("braked", True); c.t += 1.0  # no edge: nothing happens
+        d = st.snapshot()
+        st.state("braked", False); c.t += 1.0
+    assert d["on_braked"] == 4.0 and st.on_braked == 4.0
+    assert st.t_sample == 2.0 and st.t_total == 6.0
+    assert st.snapshot()["on_braked"] == 4.0

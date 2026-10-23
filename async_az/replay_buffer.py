@@ -161,14 +161,15 @@ class PrefetchSampler:
     to a single-process run).
 
     ``on_wait`` (optional) is called every ``wait_timeout`` seconds while a batch is not there
-    yet (the async driver checks its processes are alive); ``t_wait`` accumulates that time,
-    which is the learner's idle time: waiting for the budget, i.e. for the actors."""
+    yet (the async driver checks its processes are alive and reports); ``t_wait`` accumulates
+    that time, which is the learner's idle time: waiting for the budget, i.e. for the actors.
+    ``on_sample`` (optional) is called at the top of every ``sample`` (the driver reports)."""
 
     def __init__(self, client: ReplayClient, depth: int = 2, on_wait=None, wait_timeout: float = 1.0,
-                 stats: Stats | None = None):
+                 stats: Stats | None = None, on_sample=None):
         self.client, self.depth = client, depth
         self.to_request: int | None = None
-        self.on_wait, self.wait_timeout = on_wait, wait_timeout
+        self.on_wait, self.wait_timeout, self.on_sample = on_wait, wait_timeout, on_sample
         # ``wait``: blocked until a minibatch arrives (the learner's idle time); the driver passes
         # its own object so the trainer's t_total and this wait live together
         self.stats = stats if stats is not None else Stats(sections=("wait",), counters=("batches",))
@@ -177,6 +178,8 @@ class PrefetchSampler:
         self.to_request = steps
 
     def sample(self, batch_size: int, rng=None):
+        if self.on_sample is not None:
+            self.on_sample()
         c = self.client
         while c.pending < self.depth and (self.to_request is None or self.to_request > 0):
             c.request(batch_size)
@@ -215,22 +218,25 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
     staging: list[GameRecord] = []
     ctl = Controller(controller) if controller is not None else None
     current_version = 0
-    stats = Stats(sections=("sample",), counters=("rounds",))   # rounds: minibatch rounds granted
+    # sample: drawing minibatches; ingest: taking games off the actors' queue; braked: generation
+    # paused by the owed cap (a state: it holds across iterations); rounds: minibatch rounds granted
+    stats = Stats(sections=("sample", "ingest"), counters=("rounds",), states=("braked",))
     pending: dict[Connection, deque[int]] = {}    # per learner: queued sample requests awaiting the budget
     rep = Reporter(report_queue, "replay", 0, report_every)
 
     def ingest() -> None:
-        while True:
-            try:
-                rec = ingest_queue.get(block=False)
-            except queue.Empty:
-                return
-            if staged:
-                staging.append(rec)
-            else:
-                buf.add_game(rec)
-                if ctl is not None:
-                    ctl.on_generated(len(rec.samples))
+        with stats.time("ingest"):
+            while True:
+                try:
+                    rec = ingest_queue.get(block=False)
+                except queue.Empty:
+                    return
+                if staged:
+                    staging.append(rec)
+                else:
+                    buf.add_game(rec)
+                    if ctl is not None:
+                        ctl.on_generated(len(rec.samples))
 
     def sample(bs: int):
         with stats.time("sample"):
@@ -264,7 +270,9 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
     with stats.run():
         while live:
             rep.maybe(snapshot)
-            if ctl is None or not ctl.generation_blocked:
+            braked = ctl is not None and ctl.generation_blocked
+            stats.state("braked", braked)
+            if not braked:
                 ingest()
             for c in wait(live, timeout=poll):
                 try:

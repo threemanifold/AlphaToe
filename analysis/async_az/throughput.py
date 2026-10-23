@@ -32,6 +32,7 @@ import torch
 from agents.network import make_net
 from async_az.actor import ActorConfig, run_actor_process
 from async_az.inference import run_server_process
+from async_az.probe import format_probe, probe
 from async_az.stats import StatsLog
 from async_az.transport import MPTransport
 from games import make_game
@@ -139,7 +140,8 @@ def _steady(steady, t0, sink, reports, stop_actors, stop, actors, servers, stats
                 idle=A["t_wait"] / A["t_total"], requests=A["requests"],
                 mean_batch=S["states"] / max(S["rounds"], 1),
                 server_eval=S["t_eval"] / S["t_total"], server_io=S["t_io"] / S["t_total"],
-                server_idle=S["t_idle"] / S["t_total"], steady=True)
+                server_idle=S["t_idle"] / S["t_total"], steady=True,
+                probe=format_probe(probe(log, a_, b_)))
 
 
 def main(argv=None):
@@ -178,6 +180,8 @@ def main(argv=None):
               f"{r['positions'] / r['wall']:6.1f} pos/s  {r.get('states', 0) / r['wall']:7.0f} states/s  actor idle {r['idle']:.0%}  "
               f"server idle/io/eval {r['server_idle']:.0%}/{r['server_io']:.0%}/{r['server_eval']:.0%}  "
               f"mean batch {r['mean_batch']:5.1f}  requests {r['requests']}")
+        if "probe" in r:
+            print(r.pop("probe"))
     tag = f"steady{int(args.steady[1])}" if args.steady else f"g{args.games}"
     out = PLOTS / f"throughput_{args.game}_s{args.sims}_{tag}_a{args.actors}_srv{args.servers}{'_split' if args.split else ''}.json"
     out.write_text(json.dumps(dict(args=vars(args), rows=rows), indent=1)); print("saved", out)

@@ -68,6 +68,11 @@
     step 5 async driver (async_az/async_loop.py: controller inside the replay process grants
     minibatches on the budget in rounds across learners, owed cap brakes generation, servers check
     the lag bound, every process emits cumulative snapshots on a timer, steady-state benchmark
-    mode), first async run on Ultimate vs the serial loop at equal wall clock.
+    mode), first async run on Ultimate vs the serial loop at equal wall clock; step 6 monitoring:
+    one Stats per process (sections timed with a context manager, counters, states; perf_counter)
+    and the probe (async_az/probe.py: one fixed report over any window, used by the driver, the
+    benchmarks, `analysis/async_az/probe.py run --preset small|large` and `read` on saved logs).
+    Experiments 2026-10-20: the shared request queue caps ~40k states/s per queue whatever the
+    server count (split queues 1.5x); an eval-bound net saturates one CPU server at 4 actors.
     Next: transport v2 (per-pair pipes, shared-memory payload) after discussion; then evaluator,
     push weights, compiled game core, multi-node.

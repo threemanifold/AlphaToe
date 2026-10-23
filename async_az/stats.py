@@ -100,16 +100,24 @@ class Stats:
     of any open section and run, so a snapshot taken mid-wait is right.
 
     Sections nest exclusively and partition ``t_total`` together with the untimed remainder
-    (an actor's search work, a trainer's stepping). A section cannot be re-entered while open."""
+    (an actor's search work, a trainer's stepping). A section cannot be re-entered while open.
 
-    def __init__(self, sections: Iterable[str] = (), counters: Iterable[str] = (), clock: Callable[[], float] = time.perf_counter):
+    A *state* is a condition that holds across loop iterations (generation braked) while
+    sections run inside it; ``state(name, flag)`` opens it on the rising edge and closes it on
+    the falling edge. Its seconds (``on_<name>``) overlap sections and are outside the
+    partition."""
+
+    def __init__(self, sections: Iterable[str] = (), counters: Iterable[str] = (), states: Iterable[str] = (),
+                 clock: Callable[[], float] = time.perf_counter):
         self.clock = clock
         self.seconds: dict[str, float] = {name: 0.0 for name in sections}
         self.counts: dict[str, int] = {name: 0 for name in counters}
+        self.on_seconds: dict[str, float] = {name: 0.0 for name in states}
         self.t_total = 0.0
         self._sections = {name: _Section(self, name) for name in self.seconds}
         self._open: list[_Section] = []
         self._run_t0: float | None = None
+        self._state_t0: dict[str, float | None] = {name: None for name in self.on_seconds}
         if "total" in self.seconds:
             raise ValueError("'total' is reserved")
 
@@ -123,12 +131,23 @@ class Stats:
     def count(self, name: str, n: int = 1) -> None:
         self.counts[name] += n
 
+    def state(self, name: str, on: bool) -> None:
+        """Declare the current value of a state; only the edges cost a clock read."""
+        t0 = self._state_t0[name]
+        if on and t0 is None:
+            self._state_t0[name] = self.clock()
+        elif not on and t0 is not None:
+            self.on_seconds[name] += self.clock() - t0
+            self._state_t0[name] = None
+
     def __getattr__(self, name: str):
         d = self.__dict__
         if "counts" in d and name in d["counts"]:
             return d["counts"][name]
         if name.startswith("t_") and "seconds" in d and name[2:] in d["seconds"]:
             return d["seconds"][name[2:]]
+        if name.startswith("on_") and "on_seconds" in d and name[3:] in d["on_seconds"]:
+            return d["on_seconds"][name[3:]]
         raise AttributeError(name)
 
     def snapshot(self) -> dict[str, Any]:
@@ -138,6 +157,9 @@ class Stats:
         for sec, inner in zip(self._open, self._open[1:] + [None]):
             d[f"t_{sec._book_as or sec.name}"] += sec._open_seconds(now if inner is None else inner._t0)
         d["t_total"] = self.t_total + (now - self._run_t0 if self._run_t0 is not None else 0.0)
+        for k, v in self.on_seconds.items():
+            t0 = self._state_t0[k]
+            d[f"on_{k}"] = v + (now - t0 if t0 is not None else 0.0)
         return d
 
 
@@ -177,6 +199,8 @@ class StatsLog:
     def add(self, s: Snapshot) -> None:
         self.snapshots.append(s)
 
+    put = add        # a ``StatsLog`` can be a ``Reporter`` sink directly (the driver's own trainer)
+
     def drain(self, q, timeout: float = 0.0) -> int:
         """Move everything currently on queue ``q`` into the log; returns the count."""
         import queue
@@ -197,6 +221,11 @@ class StatsLog:
 
     def latest(self, kind: str, id: int) -> Snapshot | None:
         ss = self.of(kind, id)
+        return ss[-1] if ss else None
+
+    def at(self, kind: str, id: int, t: float) -> Snapshot | None:
+        """The last snapshot of that process at or before ``t``."""
+        ss = [s for s in self.of(kind, id) if s.t <= t]
         return ss[-1] if ss else None
 
     def window(self, kind: str, id: int, t0: float, t1: float) -> dict[str, float] | None:

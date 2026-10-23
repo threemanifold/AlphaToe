@@ -117,7 +117,7 @@ Step by step:
 | 6 | **Controller** (pure bookkeeping, lives inside the replay process) | the budget: samples consumed = replay ratio × positions generated, enforced by granting minibatches only when owed, in rounds across learners; the brake: generation pauses when the trainer is `max_owed_batches` behind; the generation bound (`max_version_lag`) is checked by the servers against the store | touch data; run as a process |
 | 7 | **Evaluator** | arena vs fixed opponents, head-to-head between versions with opening diversity; one game per worker (latency matters here) | run its own network; it uses the inference servers |
 | 8 | **Transport** | request/response framing, actor tags, bounded inboxes (backpressure); shared memory ↔ sockets | leak into any other component's logic |
-| 9 | **Metrics & checkpointing** | every process emits cumulative snapshots on a timer (`async_az/stats.py`); the driver differences them per publish cycle: throughput per stage, idle shares, batch fill, lag statistics, budget; save/resume of buffer + trainer + version + controller counters | — |
+| 9 | **Metrics & checkpointing** | every process keeps one `Stats` (timed sections, counters, states) and emits cumulative snapshots on a timer (`async_az/stats.py`); the probe (`async_az/probe.py`) differences them over any window into one fixed report: per kind the time budget in seconds and shares, rates, batch fill, lag statistics, realized ratio, bottleneck; used by the driver per publish cycle, by the benchmarks, and post hoc on a saved log; save/resume of buffer + trainer + version + controller counters | — |
 | 10 | **Game & search core** | `Game` API and MCTS with a coroutine interface (yield leaf request, resume with result) | depend on anything above; this is what moves to a compiled language or a vectorised GPU game |
 
 ## Protocol between actor and inference server
@@ -210,7 +210,7 @@ queue transport (step 2, done) → actor + inference server, throughput (step 3,
 buffer process, parameter store with pull, controller, sync driver with the parity test
 (step 4, done) → async driver, periodic metrics, steady-state benchmark, first async run
 (step 5, done) → monitoring: one ``Stats`` object per process with timed sections (step 6a,
-done) and a fixed probe over the snapshot log (step 6b) → transport v2 (per-pair pipes,
+done) and a fixed probe over the snapshot log (step 6b, done) → transport v2 (per-pair pipes,
 shared-memory payload; after discussion) → evaluator → push weights → compiled game core →
 multi-node transport.
 
@@ -406,9 +406,41 @@ states/s, actor work 57 %, server eval/io/idle 84/13/3 %, batch 61.6, trainer 13
 39.9 ms/step, replay 1.89 ms per batch, against 21.1k, 58 %, 84/13/2 %, 61.3, 15 %, 37.7 ms and
 1.88 ms before: within run-to-run noise.
 
+**Step 6b (2026-10-23), the probe.** `async_az/probe.py` is the one definition of how the
+system spent a window: `probe(log, t0, t1)` differences every process's snapshots at the
+edges and aggregates per kind, counters summed, seconds as mean over processes with min and
+max kept so a straggler shows, gauges (buffer size, ages, owed) read at the window's end. The
+generic layer knows no section names: `t_*` is a section, `on_*` a state, `t_total` the loop
+time, the rest of `t_total` the untimed remainder. On top: states/s, pos/s, games/s, req/s,
+states per position, batch, rounds/s, eval per round, steps/s, ms per step, ms per batch,
+realized replay ratio, and the verdict (the kind with the smallest idle share is the
+bottleneck). `format_probe` prints it, `flatten` makes a flat dict. Consumers: the driver's
+per-version metrics row (its old hand-built rates are gone; rows carry `t0`/`t1` so the saved
+`snapshots.jsonl` can be re-probed over the same window and gives the same numbers, which a
+test checks), `analysis/async_az/probe.py run --preset small|large` (the standard runs; one
+JSON line per run tagged with commit and host in `analysis/async_az/results/probe.jsonl`),
+`probe read <snapshots.jsonl>` (post hoc), and `throughput.py --steady`, which prints the same
+block. Added for it: the replay process's `ingest` section and `braked` state (`Stats.state`:
+a condition held across iterations, overlapping sections, outside the partition), and the
+trainer reporting on the timer from inside the sampler's wait, so its line has the same
+resolution as the others. Presets: Ultimate, 100 sims, 4 actors × G48 K2, 1 server, batch
+256, ratio 4, publish every 20, trainer on 2 threads; `small` = MLP 2x256, `large` = 4x2048;
+120 s warm-up, 60 s window. Baseline (this commit):
+
+| preset | states/s | pos/s | games/s | actor work / wait | server eval / io / idle | batch | eval/round | trainer train / wait | ms/step | replay sample / ingest | sampled age | bottleneck |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| large (4x2048) | 20 672 | 241 | 4.76 | 34.9 s (58 %) / 25.2 s | 50.5 / 7.5 / 1.7 s (84 / 12 / 3 %) | 61.0 | 2.47 ms | 9.8 s (16 %) / 50.6 s | 44.5 | 0.4 s / 1.3 s | 17.6 | server (3 % idle) |
+| small (2x256) | 34 488 | 378 | 7.51 | 51.3 s (85 %) / 8.8 s | 6.8 / 38.5 / 14.5 s (11 / 64 / 24 %) | 44.0 | 0.14 ms | 1.6 s (3 %) / 57.9 s | 4.8 | 0.7 s / 1.2 s | 28.1 | actor (15 % idle) |
+
+(The JSON lines carry the commit tag of the tree they ran on, d68979a plus this change.) The
+two rows say the same thing as the sweeps: with the large net the server is saturated and
+everything else waits on it; with the small net the actors are the limit and the server's
+time is two thirds transport. Those two lines are what transport v2 is measured against.
+
 *Full system (2026-10-20): 4 actors, 1 server, replay process, trainer (2 torch threads), MLP
 4x2048, batch 256, replay ratio 4, publish every 20 steps, 120 s warm-up, 60 s window
-(`analysis/async_az/idle_sweep.py`). Times are seconds of the 60 s window, per process:*
+(the full-system sweep, since absorbed into `analysis/async_az/probe.py`). Times are seconds of
+the 60 s window, per process:*
 
 | G | K | states/s | pos/s | req/s | actor work / wait | server eval / io / idle / reload | batch | eval per round | trainer train / wait | steps | replay sampling |
 |---|---|---|---|---|---|---|---|---|---|---|---|

@@ -36,8 +36,9 @@ from .actor import ActorConfig, run_actor_process
 from .controller import ControllerConfig
 from .inference import run_server_process
 from .params import ParameterStore
+from .probe import flatten, probe
 from .replay_buffer import PrefetchSampler, ReplayClient, run_replay_process
-from .stats import Snapshot, Stats, StatsLog
+from .stats import Reporter, Snapshot, Stats, StatsLog
 from .transport import MPTransport
 
 
@@ -163,23 +164,9 @@ class _Runtime:
         self._collector.join(5)
 
 
-def _rate(log: StatsLog, kind: str, t0: float, t1: float) -> dict:
-    w = log.window_all(kind, t0, t1)
-    if not w:
-        return {}
-    dt, n = w["dt"], w["n"]
-    if kind == "actor":
-        return {"games_per_s": w["games"] / dt, "positions_per_s": w["positions"] / dt,
-                "actor_idle": w["t_wait"] / max(w["t_total"], 1e-9)}
-    if kind == "server":
-        tot = max(w["t_total"], 1e-9)
-        return {"server_idle": w["t_idle"] / tot, "server_io": w["t_io"] / tot, "server_eval": w["t_eval"] / tot,
-                "mean_batch": w["states"] / max(w["rounds"], 1), "server_version_lag_wait": w["t_version_lag_wait"] / tot}
-    return {}
-
-
 def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict], None] | None = None):
-    """Returns ``(net, metrics, log)``: one metrics row per published version, and the snapshot log."""
+    """Returns ``(net, metrics, log)``: one metrics row per published version (losses, controller
+    and lag gauges, and the probe over that cycle, see ``probe.py``), and the snapshot log."""
     if cfg.total_steps is None and cfg.max_time is None:
         raise ValueError("set total_steps and/or max_time")
     torch.manual_seed(cfg.seed)
@@ -197,7 +184,17 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
     store.publish(net, version, step=0)
     rt = _Runtime(cfg, game, store, ctx)
     tstats = Stats(sections=("wait",), counters=("batches",))   # the trainer: waiting for batches vs stepping
-    sampler = PrefetchSampler(rt.client, depth=cfg.prefetch, on_wait=rt.check_alive, stats=tstats)
+    trep = Reporter(rt.log, "trainer", 0, cfg.report_every)      # this process reports straight into the log
+
+    def tsnap() -> dict:
+        return {"steps": step, "version": version, **tstats.snapshot()}
+
+    def on_wait() -> None:
+        rt.check_alive()
+        trep.maybe(tsnap)
+
+    sampler = PrefetchSampler(rt.client, depth=cfg.prefetch, on_wait=on_wait, stats=tstats,
+                              wait_timeout=min(1.0, cfg.report_every), on_sample=lambda: trep.maybe(tsnap))
     metrics: list[dict] = []
     if verbose:
         print(f"{cfg.game}: {net.describe()}, {net.n_params()} params, async: {cfg.actors} actors x G{cfg.games} K{cfg.groups}, "
@@ -212,11 +209,11 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
                    out_dir / "resume.pt")
 
     t_start = time.time()                 # wall-clock stamps (t_start, t0, t1) align with the children's snapshots
+    rt.log.add(Snapshot("trainer", 0, t_start, tsnap()))
     try:
         with tstats.run():
             while True:
                 t0 = time.time()
-                s0 = tstats.snapshot()
                 sampler.plan(cfg.publish_every)
                 losses = trainer.train(sampler, steps=cfg.publish_every)
                 step += cfg.publish_every
@@ -224,22 +221,21 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
                 store.publish(net, version, step=step)
                 info = rt.client.published(version)
                 t1 = time.time()
-                s1 = tstats.snapshot()
-                rt.log.add(Snapshot("trainer", 0, t1, {"steps": step, "version": version, **s1}))
-                m = {"version": version, "step": step, "elapsed": t1 - t_start, "t_cycle": s1["t_total"] - s0["t_total"],
-                     "trainer_idle": (s1["t_wait"] - s0["t_wait"]) / (s1["t_total"] - s0["t_total"]),
+                rt.log.add(Snapshot("trainer", 0, t1, tsnap()))   # exact values at the cycle's edge
+                m = {"version": version, "step": step, "elapsed": t1 - t_start, "t0": t0, "t1": t1,
                      **{k: losses[k] for k in ("loss_policy", "loss_value", "loss")},
                      **{k: v for k, v in info.items() if isinstance(v, (int, float))},
-                     **_rate(rt.log, "actor", t0, t1), **_rate(rt.log, "server", t0, t1)}
+                     **flatten(probe(rt.log, t0, t1))}
                 metrics.append(m)
                 if out_dir:
                     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
                 if verbose:
                     print(f"v{version:4d} step {step:6d} {m['elapsed']:6.0f}s  loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}  "
                           f"buf {m.get('positions', 0):6d}  owed {m.get('samples_owed', 0):8.0f}  "
-                          f"age {m.get('sampled_age_mean', 0):4.1f}  trainer idle {m['trainer_idle']:.0%}  "
-                          f"{m.get('games_per_s', 0):5.2f} games/s  actor idle {m.get('actor_idle', 0):.0%}  "
-                          f"server idle {m.get('server_idle', 0):.0%}")
+                          f"age {m.get('sampled_age_mean', 0):4.1f}  trainer idle {m.get('trainer_idle', 0):.0%}  "
+                          f"{m.get('states_per_s', 0):6.0f} states/s {m.get('games_per_s', 0):5.2f} games/s  "
+                          f"actor idle {m.get('actor_idle', 0):.0%}  server idle {m.get('server_idle', 0):.0%}  "
+                          f"bottleneck {m.get('bottleneck')}")
                 if on_cycle:
                     on_cycle(m)
                 if version % cfg.ckpt_every == 0:

@@ -462,3 +462,25 @@ arrivals too. The publish cadence is `publish_every` = 20 learner steps at 31.6 
 experiment, one change: `publish_every` 100 (a reload every ~3 s, still a fraction of the
 sampled age), expecting the reload share to drop to ~4 % and the stall with it; after that,
 a cheaper reload (weights handed over without re-reading a file) if the share still matters.
+
+| run (T4:4, 40 cores, 32 actors G96 K2, 3 T4 servers, 1 T4 learner, large preset) | publish every | states/s | trained/s | batch | rounds/s | server eval / io / idle / reload | reloads | actor wait | trainer train, ms/step | ratio | bottleneck |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| run 10 | 20 steps | 175 976 | 8 057 | 125.0 | 469 | 53 / 16 / 10 / 20 % | 282 | 19 % | 70 %, 22.1 | 4.21 | server |
+| run 11 | 100 steps | **208 818** | 7 016 | 114.1 | 611 | 66 / 18 / 12 / 3 % | 48 | 5 % | 35 %, 13.1 | 4.00 | actor (5 % idle) |
+
+GPU run 11 (2026-10-24, ~$0.30, `checkpoints/gpu_probe_11`): the reload stall was the
+diagnosis and it held. One change, `publish_every` 20 → 100: reload share 20 → 3 %, actor wait
+19 → 5 %, states/s +19 % to 209k, and the box is actor-bound again (actors 95 % busy, servers
+12 % idle at 66 % eval). The batch *fell* slightly, 125 → 114, as the user predicted and
+against my "flat to slightly up": the reload bursts (a 120 ms pile-up released into one big
+round) were lifting the mean, and without them the round period dropped from 2.13 to 1.64 ms,
+more than the 19 % rise in arrivals. The learner also got faster per step, 22.1 → 13.1 ms: the
+publish (checkpoint write) was costing it ~9 ms per step amortised at every 20 steps; at ratio
+4.00 it is now budget-bound at 35 % busy with 7.0k trained/s (less than run 10's 8.1k because
+run 10's 4.21 ratio was the learner catching up on a backlog, not a sustainable rate).
+Sampled age 28 (vs 114 in run 10). Standing: with reloads all three servers stopped at the
+same instant (they poll the same version); the agreed follow-ups are a reload lock (at most one
+server reloads at a time, the actors' fewest-in-flight routing keeps them busy on the others)
+and, as the real fix, a background reload into a second device copy swapped between rounds.
+The next wall is the actors: 32 of them on 40 cores at 95 %, ~6.5k states/s each on a
+container vCPU, i.e. the compiled game core or more cores.

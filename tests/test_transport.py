@@ -198,3 +198,22 @@ def test_socket_actor_posts_to_the_least_loaded_server():
     for s in servers:
         s.close()
     t.close()
+
+
+def test_socket_server_drops_an_actor_that_left():
+    t = SocketTransport(1)
+    srv = t.server_endpoint(0)
+    srv.take(max_wait=0)
+    ep = t.actor_endpoint(3, capacity=4)
+    rid = ep.post(np.zeros((1, 2), np.uint8), np.ones((1, 4), bool))
+    srv.take(max_wait=0.05)                                      # accept
+    assert [r.request_id for r in srv.take(max_wait=0.05)] == [rid] and srv.actors == [3]
+    srv.reply([Response(3, rid, np.zeros((1, 4), np.float32), np.zeros(1, np.float32), 1)])
+    ep.close()                                                   # leaves with the response unread
+    for _ in range(20):
+        srv.take(max_wait=0.02)
+        if not srv.actors:
+            break
+    assert srv.actors == []
+    srv.close()
+    t.close()

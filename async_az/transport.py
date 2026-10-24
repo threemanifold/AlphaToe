@@ -350,8 +350,8 @@ class SocketServerEndpoint:
             while len(out) < max_items and obj.poll():
                 try:
                     out.append(obj.recv())
-                except EOFError:              # the actor is gone
-                    self._drop(obj)
+                except (EOFError, ConnectionError):   # the actor is gone (Linux resets the socket if it left
+                    self._drop(obj)                   # with unread responses; macOS gives EOF)
                     break
         return out
 

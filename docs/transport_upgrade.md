@@ -157,3 +157,27 @@ Requests carry 24 states throughout (G48 / K2), so req/s is states/s / 24 and th
 same story; the rounds/s column (588 → 1 615 on the small net) is where the server's view of
 message rate changed. On the small net the learner trained 54 % more samples per second after
 step 2 than at the baseline; on the large net 13 %, bounded by the servers' forward pass.
+
+### GPU servers after step 2 (Modal T4:4, 2026-10-24)
+
+Large net, 8 actors, 2 servers on T4s, 1 learner on a third T4, socket transport, 16 vCPUs;
+180 s warm-up, 60 s window; 4.3 min, ~$0.25. Against the first GPU probe (4 actors, queue
+transport, 2 nccl learners) and the laptop's step 2 large B row:
+
+| where | transport | actors | states/s | per actor | actor wait | server eval / io / idle | batch | eval/round | per state | trained/s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Modal T4, first probe | queue | 4 | 9 543 | 2 390 | 24 % | 19 / 18 / 61 % | 31 | 1.25 ms | 40 µs | – |
+| Modal T4, step 2 | socket | 8 | 22 687 | 2 836 | 3 % | 48 / 31 / 19 % | 28 | 1.20 ms | 43 µs | 707 |
+| laptop, CPU servers, step 2 | socket | 8 | 33 482 | 4 185 | 50 % | 91 / 8 / 0 % | 87 | 4.69 ms | 54 µs | 1 451 |
+
+Yes: the actors' wait is gone on the GPU too (24 % → 3 %), and per actor they now run at the
+container's full speed (2 836 states/s; the vCPU is still ~0.7 of a laptop core). The GPU
+servers have headroom: 19 % idle, and their 48 % eval is latency-bound (1.2 ms per round of 28,
+43 µs per state, the same per-state cost as a batch of 61 on the laptop CPU), so a larger batch
+would cost them almost nothing. The limit on this box is actor CPU, as the first probe said:
+8 actors on 16 vCPUs deliver 22.7k states/s where the laptop's 8 cores deliver 33.5k, and the
+T4 pair would take several times more. Two more actors per vCPU is not possible, so the GPU
+case needs cheaper actors (compiled game core) or more CPU nodes (disaggregation), and on the
+server side a bigger batch per round (a longer `max_wait` once actors are plentiful) and step
+5's staging. One fix from this run: on Linux an actor that exits with unread responses resets
+its socket instead of closing it; the server's `take` now drops the connection on either.

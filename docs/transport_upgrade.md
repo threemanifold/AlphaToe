@@ -416,3 +416,29 @@ expected value: the reload cost (16 %: reload less often or swap weights on the 
 rebuilding), pipelining the gather/upload with the forward pass (io 24 %), and a third server
 (the actors, 30 % idle, can feed it: this is run 4's question asked again with the servers now
 the binding side).
+
+| run (T4:4, 40 cores, 32 actors, 1 learner, large preset, slots) | servers | states/s | trained/s | batch | rounds/s | eval/round | server eval / io / idle / reload | reloads (window) | actor wait | trainer train | realized ratio |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| run 8 | 2 | 156 722 | 6 322 | 236.6 | 331 | 1.69 ms | 56 / 24 / 4 / 16 % | 148 | 30 % | 54 % | 4.00 |
+| run 9 | 3 | 167 644 | 8 116 | 116.2 | 481 | 1.09 ms | 52 / 22 / 6 / 19 % | 288 | 25 % | 73 % | 3.86 |
+
+GPU run 9 (2026-10-24, ~$0.30, `checkpoints/gpu_probe_9`): a third T4 server buys 7 % more
+states/s, not 50 %. The three servers are still the binding side (6 % idle) but less of their
+time is eval: the rounds are half the size (237 → 116 states), so the T4 needs 9.4 µs per state
+instead of 7.1 (the 4×2048 net amortises its per-round cost worse at the smaller batch), and
+reloads take 19 % (288 in the window: the publish cadence is tied to learner steps, the learner
+now runs 32 steps/s, every server reloads 1.6 times per second at ~120 ms each). The actors
+still wait 25 %: that is queueing behind the other actors' rounds, not starvation. Meanwhile
+the single T4 learner is at 73 % train and the realized ratio slipped to 3.86 (< 4.0): at ~8.2k
+samples/s it is about to become the limit, so a fourth GPU would have to go to a second learner,
+not a fourth server. Order of levers unchanged: reload cost first (19 % of three servers), then
+pipelining the gather (22 %), then learner throughput (DDP on two GPUs, or a bigger local batch).
+
+**Champion configuration rerun** (laptop, `champion_config_local_B_actor1.log`; 3×512 net,
+400 sims, batch 512, ratio 15, 10 actors, 2 CPU servers): 69 107 → 122 682 states/s, i.e. the
+steady rate at ~384 states per position goes from ~180 to ~320 positions/s, now server-bound
+(servers 10 % idle, io 35 %). The sync runs that made the champion produced 88 pos/s (uttt_9,
+32 Modal cores) and 158 pos/s (uttt_10, this laptop, 14 workers); their 6.59 M positions took
+14.3 h, which the async system would do in ~5.7 h on this laptop at the same net, simulations
+and ratio. The learner is 15 % busy at ratio 15. (The probe's own pos/s, 234, lags: 400-sim
+games outlast the 60 s window.)

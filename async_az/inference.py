@@ -27,12 +27,14 @@ from .transport import ServerEndpoint, serve_once
 
 # How a server's time is partitioned (see ``Stats``):
 #   eval      forward pass
-#   io        rest of a non-empty round: take (unpickle) + split + reply (pickle)
-#   idle      rounds that found nothing waiting (within max_wait)
+#   io        rest of a non-empty round: receive + batch assembly + reply (the per-message work)
+#   idle      blocked in take before the first request arrived, whether one did (the rest of
+#             that round is io) or not (an ``empty`` take). Starvation, independent of max_wait:
+#             the actors are not posting fast enough to keep the server busy.
 #   reload    loading a newer version from the store
 #   version_lag_wait  refusing to serve while behind by more than max_version_lag (its reloads excluded)
 SERVER_SECTIONS = ("eval", "io", "idle", "reload", "version_lag_wait")
-SERVER_COUNTERS = ("rounds", "states", "reloads")
+SERVER_COUNTERS = ("rounds", "states", "reloads", "empty")
 
 
 class InferenceServer:
@@ -67,6 +69,9 @@ class InferenceServer:
             n = serve_once(self.ep, self._evaluate, self.version, self.max_requests, self.max_wait)
             if n == 0:
                 sec.rename("idle")
+                self.stats.count("empty")
+        if n:
+            self.stats.shift("io", "idle", self.ep.waited)   # blocked before the first request: starvation, not io
         return n
 
     def serve(self, stop, reporter: Reporter | None = None) -> Stats:

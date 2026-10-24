@@ -60,7 +60,7 @@ class KindProbe:
         return self.total - sum(self.times[k] for k in self.sections)
 
     def share(self, key: str) -> float:
-        v = self.remainder if key == "remainder" else self.times[key]
+        v = self.remainder if key == "remainder" else self.times.get(key, 0.0)   # older logs lack newer sections
         return v / self.total if self.total else 0.0
 
     @property
@@ -126,6 +126,7 @@ def _derive(kinds: dict[str, KindProbe]) -> dict[str, float]:
         d.update(mean_batch=c.get("states", 0) / rounds, rounds_per_s=c.get("rounds", 0) / (S.n * S.dt),
                  eval_per_round_ms=1e3 * S.n * S.times.get("t_eval", 0) / rounds,
                  server_idle=S.idle_share, server_eval=S.share("t_eval"), server_io=S.share("t_io"),
+                 empty_takes_per_s=c.get("empty", 0) / (S.n * S.dt),
                  server_reload=S.share("t_reload"), server_version_lag_wait=S.share("t_version_lag_wait"))
     if T and T.total > 0:
         steps = T.counts.get("steps", 0) / T.n      # every rank steps in lockstep: per rank, not summed
@@ -181,7 +182,8 @@ def format_probe(p: Probe) -> str:
         extra = ""
         if name == "server":
             extra = (f"batch {d.get('mean_batch', 0):5.1f}  rounds/s {d.get('rounds_per_s', 0):4.0f}  "
-                     f"eval/round {d.get('eval_per_round_ms', 0):.2f} ms  reloads {k.counts.get('reloads', 0):.0f}")
+                     f"eval/round {d.get('eval_per_round_ms', 0):.2f} ms  empty takes/s {d.get('empty_takes_per_s', 0):4.0f}  "
+                     f"reloads {k.counts.get('reloads', 0):.0f}")
         elif name == "trainer":
             extra = (f"steps {k.counts.get('steps', 0) / k.n:.0f} ({d.get('steps_per_s', 0):.2f}/s)  "
                      f"{d.get('ms_per_step', 0):.1f} ms/step  batches {k.counts.get('batches', 0) / k.n:.0f} per rank  "

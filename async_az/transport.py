@@ -126,6 +126,7 @@ class ActorEndpoint(Protocol):
 
 class ServerEndpoint(Protocol):
     """The inference server's handle (what ``serve_once`` calls; every carrier provides it)."""
+    waited: float   # seconds the last ``take`` spent blocked before its first request (0 if one was waiting)
 
     def take(self, max_items: int = 1 << 30, max_wait: float = 0.0) -> list[Request]:
         """Up to ``max_items`` waiting requests. Waits at most ``max_wait`` s for the first one,
@@ -187,15 +188,19 @@ class QueueServerEndpoint:
     def __init__(self, requests: _Q, inboxes: dict[int, _Q]):
         self._requests = requests
         self._inboxes = inboxes
+        self.waited = 0.0
 
     def take(self, max_items: int = 1 << 30, max_wait: float = 0.0) -> list[Request]:
         """Up to ``max_items`` waiting requests. Waits at most ``max_wait`` s for the first one,
         then grabs the rest without waiting. Empty list if nothing came."""
         out: list[Request] = []
+        t0 = time.perf_counter()
         try:
             out.append(self._requests.get(block=max_wait > 0, timeout=max_wait or None))
         except queue.Empty:
+            self.waited = time.perf_counter() - t0
             return out
+        self.waited = time.perf_counter() - t0
         while len(out) < max_items:
             try:
                 out.append(self._requests.get(block=False))
@@ -365,6 +370,7 @@ class SocketServerEndpoint:
         self._lsock: socket.socket | None = None
         self._conns: dict[int, Connection] = {}      # actor_id -> connection
         self._actor_of: dict[Connection, int] = {}
+        self.waited = 0.0
 
     def _bind(self) -> socket.socket:
         if self._lsock is None:
@@ -415,7 +421,9 @@ class SocketServerEndpoint:
     def take(self, max_items: int = 1 << 30, max_wait: float = 0.0) -> list[Request]:
         lsock = self._bind()
         max_items = min(max_items, self._begin_round())
+        t0 = time.perf_counter()
         ready = _wait([lsock, *self._conns.values()], timeout=max_wait)
+        self.waited = time.perf_counter() - t0
         out: list[Request] = []
         for obj in ready:
             if obj is lsock:

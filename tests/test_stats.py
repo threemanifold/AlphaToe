@@ -109,3 +109,14 @@ def test_state_books_time_only_while_on_and_overlaps_sections():
     assert d["on_braked"] == 4.0 and st.on_braked == 4.0
     assert st.t_sample == 2.0 and st.t_total == 6.0
     assert st.snapshot()["on_braked"] == 4.0
+
+
+def test_shift_moves_booked_seconds_between_sections():
+    c = FakeClock()
+    st = Stats(sections=("io", "wait"), clock=c)
+    with st.time("io"):
+        c.t += 3.0
+    st.shift("io", "wait", 1.25)
+    assert st.t_io == 1.75 and st.t_wait == 1.25 and st.t_total == 0.0
+    with pytest.raises(KeyError):
+        st.shift("io", "eval", 0.1)

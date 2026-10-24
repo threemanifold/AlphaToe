@@ -263,7 +263,7 @@ the GPU servers show their new headroom as smaller batches (77 → 68) at more r
 and 5 need and it removes the server's per-message allocation (which matters once the staging
 region is pinned and feeds the device directly), not because it bought throughput.
 
-Two consequences for the plan. (1) The server's `io` section must be split into `wait`
+Two consequences for the plan (the first done in the next section). (1) The server's `io` section must be split into `wait`
 (blocked for the first request of a round) and `io` (receive, batch assembly, reply) before
 step 4 is measured, or the shared-memory carrier will be judged against a number that is
 mostly arrival latency. (2) No current configuration is bound by the server's per-message
@@ -271,3 +271,36 @@ cost, so step 4 cannot show in states/s on any of them; it is measured for the s
 proper and for its effect on round latency (actor wait), and goes in only if that moves. The
 levers for throughput are elsewhere: actor CPU (the compiled game core), the servers' reloads
 on the GPU box (11 % at `publish_every` 20), and the latency hiding of K.
+
+### The server's io was mostly starvation: accounting fixed (2026-10-24)
+
+Sanity check first, `max_wait` 2 ms → 0.1 ms on small A (slots): states/s, eval and batch
+unchanged, idle 2 → 19 %, io 78 → 61 %. The direction confirmed the theory but the size did
+not, and the reason is mechanical: `connection.wait` is a poll selector with a timeout in whole
+milliseconds, so 0.1 ms became 1 ms and most blocked waits still fit inside a non-empty round.
+A setting cannot measure this; the server has to time it. Each server endpoint's `take` now
+records the seconds it was blocked before the first request (`waited`), and the server books
+that under `idle` whether or not a request arrived (an empty take is additionally counted,
+`empty`); `io` is the per-message work only. Idle and the former "wait" were the same
+physical state, blocked with nothing to do, so they are one section; the split is
+independent of `max_wait`. Probe prints `empty takes/s` next to `rounds/s`.
+
+| run | eval | io | idle (blocked) | empty takes/s | rounds/s | states/s |
+|---|---|---|---|---|---|---|
+| small A, old accounting | 19 % | 78 % | 2 % | – | 1 643 | 82 654 |
+| small A, new accounting | 19 % | 10 % | 70 % | 10 | 1 609 | 81 023 |
+| GPU run 5 (T4:4, 40 cores, 32 actors), old | 62 % | 25 % | 1 % | – | 609 | 82 613 |
+| GPU run 6, same config, new | 63 % | 16 % | 10 % | 3 | 609 | 82 481 |
+
+Locally the small net's servers do 0.06 ms of per-message work per round and are blocked 70 %
+of the time: 29 % utilised, a ceiling near 5 000 rounds/s each, the actors are the limit by a
+wide margin (the earlier inference of 0.26 ms per round from the sanity run was wrong, for the
+poll-granularity reason above). On the GPU box the queue is not always non-empty either: run
+5's 25 % io was 16 % per-message work plus 9 % blocked, so step 3's cut of the GPU servers' io
+was 31 → 16 % in real work, and the servers are 10 % starved there too (arrivals come in
+bursts as actors alternate their two groups). Everything else reproduced within noise (batch
+67.8 both, rounds/s 609 both, states/s −0.2 %). The per-round server overhead that a profile
+would attack is 0.06 ms locally and 0.26 ms for 2.8 requests on a container vCPU; the profile
+is postponed. Rows in `probe.jsonl` (run 6 tagged in `note`), snapshots in
+`checkpoints/gpu_probe_6`; the run 6 snapshots still carry the blocked time under `t_wait`
+(the section was merged into idle right after), the probe sums it into idle.

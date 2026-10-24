@@ -113,3 +113,25 @@ def test_actor_and_server_processes_over_mp_transport(tmp_path):
             ref, outcome, _ = play_selfplay_game(g, net, seed=game_seed(100 + i, j), **SP)
             rec = next(r for r in records if r.seed == game_seed(100 + i, j))
             _same_samples(rec.samples, ref); assert rec.outcome == outcome and np.all(rec.versions == 4)
+
+
+def test_server_books_blocked_wait_separately_from_io():
+    """A round's time blocked for its first request is ``idle`` (starvation) whether or not one
+    arrived, the rest of a non-empty round is ``io``; an empty take is counted."""
+    import threading, time
+    from agents.network import make_net
+    from async_az.inference import InferenceServer
+    from async_az.transport import LocalTransport
+    g = make_game("tictactoe")
+    t = LocalTransport()
+    ep = t.actor_endpoint(0, capacity=2)
+    server = InferenceServer(t.server_endpoint(), make_net(g, "mlp", 16, 1),
+                             version=0, max_wait=0.5)
+    obs, mask = g.encode(g.initial_state())[None].astype(np.uint8), g.legal_mask(g.initial_state())[None]
+    with server.stats.run():
+        assert server.step() == 0 and server.stats.empty == 1 and server.stats.t_idle >= 0.4
+        idle0 = server.stats.t_idle
+        threading.Timer(0.1, lambda: ep.post(obs, mask)).start()
+        assert server.step() == 1
+    assert server.stats.rounds == 1 and server.stats.t_idle - idle0 >= 0.08 and server.stats.t_io < 0.05
+    assert abs(server.stats.t_total - (server.stats.t_idle + server.stats.t_io + server.stats.t_eval)) < 0.02

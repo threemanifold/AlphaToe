@@ -131,6 +131,15 @@ class Stats:
     def count(self, name: str, n: int = 1) -> None:
         self.counts[name] += n
 
+    def shift(self, src: str, dst: str, seconds: float) -> None:
+        """Move ``seconds`` already booked under ``src`` to ``dst`` (both declared): for a part of a
+        closed section that turns out to belong elsewhere, e.g. the time a server round spent
+        blocked for its first request is ``wait``, not ``io``."""
+        if src not in self.seconds or dst not in self.seconds:
+            raise KeyError(f"undeclared section {src!r} or {dst!r}")
+        self.seconds[src] -= seconds
+        self.seconds[dst] += seconds
+
     def state(self, name: str, on: bool) -> None:
         """Declare the current value of a state; only the edges cost a clock read."""
         t0 = self._state_t0[name]

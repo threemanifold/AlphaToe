@@ -62,7 +62,7 @@ def cmd_run(args) -> None:
     base = dict(COMMON)
     if args.preset:
         base.update(PRESETS[args.preset])
-    for k in ("hidden", "layers", "actors", "servers", "sims", "batch", "ratio", "learners"):
+    for k in ("hidden", "layers", "actors", "servers", "sims", "batch", "ratio", "learners", "publish_every"):
         v = getattr(args, k)
         if v is not None:
             base[{"layers": "n_layers", "sims": "n_simulations", "batch": "batch_size", "ratio": "replay_ratio"}.get(k, k)] = v
@@ -94,7 +94,7 @@ def main(argv=None):
     r = sub.add_parser("run")
     r.add_argument("--preset", choices=sorted(PRESETS))
     r.add_argument("--configs", nargs="*", help="GxK per actor (default: the preset's)")
-    for k in ("hidden", "layers", "actors", "servers", "sims", "batch"):
+    for k in ("hidden", "layers", "actors", "servers", "sims", "batch", "publish-every"):
         r.add_argument(f"--{k}", type=int)
     r.add_argument("--ratio", type=float)
     r.add_argument("--learners", type=int)

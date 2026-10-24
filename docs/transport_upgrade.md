@@ -442,3 +442,23 @@ steady rate at ~384 states per position goes from ~180 to ~320 positions/s, now 
 14.3 h, which the async system would do in ~5.7 h on this laptop at the same net, simulations
 and ratio. The learner is 15 % busy at ratio 15. (The probe's own pos/s, 234, lags: 400-sim
 games outlast the 60 s window.)
+
+| run (T4:4, 40 cores, 32 actors, 3 T4 servers, 1 T4 learner, large preset, slots) | G×K | states/s | trained/s | req/s | batch | rounds/s | eval/round | server eval / io / idle / reload | actor wait | trainer train | ratio |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| run 9 | 48×2 | 167 644 | 8 116 | 6 985 | 116.2 | 481 | 1.09 ms | 52 / 22 / 6 / 19 % | 25 % | 73 % | 3.86 |
+| run 10 | 96×2 | 175 976 | 8 057 | 3 666 | 125.0 | 469 | 1.14 ms | 53 / 16 / 10 / 20 % | 19 % | 70 % | 4.21 |
+
+GPU run 10 (2026-10-24, ~$0.30, `checkpoints/gpu_probe_10`): doubling G halved the request
+rate (each request now carries 48 states) but the batch barely moved, 116 → 125, because the
+states arriving per server per round did not move either: 58.7k states/s × 2.13 ms. States/s
++5 %, io per state down (16 %: half the messages), and *both* sides are now partly idle at the
+same time, servers 10 % and actors 19 %, with the trainer at 70 %. That is the signature of a
+latency stall, not of a capacity limit, and the reloads are the candidate: 282 per window on
+three servers at ~120 ms each means a server is unavailable 20 % of its time in 120 ms chunks,
+every request that lands in one waits up to 120 ms, two groups of 48 states (~7 ms of actor
+work each) cannot hide that, and while those actors are stuck the other two servers see fewer
+arrivals too. The publish cadence is `publish_every` = 20 learner steps at 31.6 steps/s, i.e.
+1.6 reloads/s per server, a cadence chosen when the learner was ten times slower. Next
+experiment, one change: `publish_every` 100 (a reload every ~3 s, still a fraction of the
+sampled age), expecting the reload share to drop to ~4 % and the stall with it; after that,
+a cheaper reload (weights handed over without re-reading a file) if the share still matters.

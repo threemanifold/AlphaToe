@@ -133,6 +133,8 @@ def _derive(kinds: dict[str, KindProbe]) -> dict[str, float]:
                  ms_per_step=1e3 * T.remainder / steps if steps else 0.0)
     if R and R.total > 0:
         c = R.counts
+        if R.dt > 0:                       # the training-side headline: samples the learners consumed per second
+            d["trained_per_s"] = c.get("samples_consumed", 0) / R.dt
         d.update(replay_sample=R.share("t_sample"), replay_ingest=R.share("t_ingest"),
                  replay_braked=R.share("on_braked") if "on_braked" in R.times else 0.0,
                  ms_per_batch=1e3 * R.times.get("t_sample", 0) / max(c.get("rounds", 0), 1),
@@ -182,7 +184,8 @@ def format_probe(p: Probe) -> str:
                      f"eval/round {d.get('eval_per_round_ms', 0):.2f} ms  reloads {k.counts.get('reloads', 0):.0f}")
         elif name == "trainer":
             extra = (f"steps {k.counts.get('steps', 0) / k.n:.0f} ({d.get('steps_per_s', 0):.2f}/s)  "
-                     f"{d.get('ms_per_step', 0):.1f} ms/step  batches {k.counts.get('batches', 0) / k.n:.0f} per rank")
+                     f"{d.get('ms_per_step', 0):.1f} ms/step  batches {k.counts.get('batches', 0) / k.n:.0f} per rank  "
+                     f"trained {d.get('trained_per_s', 0):.0f} samples/s")
         elif name == "replay":
             extra = (f"batches {k.counts.get('rounds', 0):.0f} ({d.get('ms_per_batch', 0):.2f} ms each)  "
                      f"ingested {k.counts.get('games_added', 0):.0f} games {k.counts.get('positions_added', 0):.0f} positions  "

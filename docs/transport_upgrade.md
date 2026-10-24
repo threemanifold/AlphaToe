@@ -133,3 +133,27 @@ layout, no pickling) attacks the 79 %. The large net is now purely eval-bound (0
 eval) and gained only what the queue had still been costing it (+6-7 %); it needs a faster
 forward (a GPU), not a faster transport. The learner followed the budget: 740 steps in the
 small window against 400.
+
+### Requests per second and the training-side headline
+
+`req/s` is the actors' posting rate (requests counted in `post`, differenced over the window).
+`trained/s` is samples the learner consumed per second (the replay process's
+`samples_consumed`, differenced; added to the probe as `trained_per_s` after step 2, the rows
+below are steps × 256 / 60 from the logs). Note the budget: trained/s = replay ratio × positions
+finished per second as long as the learner keeps up, so it follows *finished* positions and, over
+a 60 s window with ~110 s games, lags and jitters the way pos/s does (step 1's large net shows
++28 % states/s and +0 % trained/s for that reason: the window caught a different phase of the
+games). states/s is the instantaneous rate; trained/s is the figure that matters and needs
+longer windows to be read precisely.
+
+| config | mode | req/s step 0 → 1 → 2 | states per request | trained/s step 0 → 1 → 2 | learner steps in 60 s |
+|---|---|---|---|---|---|
+| small | A | 2 025 → 2 264 → 3 387 | 24 → 24 → 24 | – | – |
+| small | B | 1 774 → 1 967 → 2 970 | 24 → 24 → 24 | 2 048 → 1 707 → 3 157 | 480 → 400 → 740 |
+| large | A | 1 178 → 1 412 → 1 495 | 24 → 24 → 24 | – | – |
+| large | B | 1 023 → 1 308 → 1 395 | 24 → 24 → 24 | 1 280 → 1 280 → 1 451 | 300 → 300 → 340 |
+
+Requests carry 24 states throughout (G48 / K2), so req/s is states/s / 24 and the two tell the
+same story; the rounds/s column (588 → 1 615 on the small net) is where the server's view of
+message rate changed. On the small net the learner trained 54 % more samples per second after
+step 2 than at the baseline; on the large net 13 %, bounded by the servers' forward pass.

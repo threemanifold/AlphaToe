@@ -16,6 +16,9 @@ the source packages are mounted on every run, so code changes need no rebuild.
 Resources are set with environment variables on the *local* side at launch time:
     MODAL_CPU=32 MODAL_MEM_GB=16 MODAL_TIMEOUT_H=12 uv run modal run --detach infra/modal_app.py --cmd "..."
 
+Modal caps a container at 40 physical cores (``MODAL_CPU=48`` is rejected at creation, free);
+``cpu`` counts physical cores, two vCPUs each, at ~$0.047 per core-hour.
+
 GPU runs (``--gpu``) use a second image with the CUDA torch wheel and ``MODAL_GPU`` (``"T4:4"`` =
 four T4s in one container). The async system assigns GPUs to processes itself through its device
 map, so the whole system runs in that one container; the probe of the async system on 4 GPUs:

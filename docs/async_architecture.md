@@ -618,6 +618,14 @@ against 62.6 ms with gloo on the laptop; the learner was 94 % idle either way, s
 cost, not a rate. Snapshots in `checkpoints/gpu_probe_1/` (volume `async/gpu_probe_1`), the
 row in `probe.jsonl` tagged `gpu: T4:4 (modal)`, and the run is in the report's detail view.
 
+**Later GPU probes (2026-10-24, after transport steps 1-2)** are logged in `docs/transport_upgrade.md`:
+with sockets 8 actors no longer wait on the T4 servers (3 %); with Modal's maximum of 40 cores
+and 32 actors the two T4 servers reach 83k states/s and 4 368 trained samples/s (batch 77 at
+1.1 ms per round, 14 µs per state, servers 1 % idle, learner 40 % busy), a third server with 8
+actors adds nothing because the actors are the limit. On GPUs the remaining server time is
+per-message io (31 %) and reloads (10 % at `publish_every` 20), the transport's step 3 and the
+push-weights item.
+
 **Learning test (2026-10-23).** `tests/test_async_learns.py` is the outcome check for the
 assembled system: tictactoe through `train_async` for 8000 steps (about 70 s here), then the
 raw policy head and a 100-sim search agent against minimax (random optimal moves) from the

@@ -181,3 +181,40 @@ case needs cheaper actors (compiled game core) or more CPU nodes (disaggregation
 server side a bigger batch per round (a longer `max_wait` once actors are plentiful) and step
 5's staging. One fix from this run: on Linux an actor that exits with unread responses resets
 its socket instead of closing it; the server's `take` now drops the connection on either.
+
+### More actors vs more servers (Modal T4:4, 2026-10-24)
+
+Two follow-up runs on the same box and preset (large net, socket transport, 1 learner on a T4,
+180 s warm-up, 60 s window). Run 3 asks the question "what do the T4 servers reach when actors
+are plentiful": the container's CPU raised to Modal's cap of 40 physical cores (48 is rejected at
+creation: *"CPU request out of bounds. Must be between 0.125 and 40 cores"*) and 32 actors.
+Run 4 keeps 16 cores and 8 actors and adds a third GPU server, to compare with the step 2 run.
+
+| run | cores | actors | servers | states/s | per actor | actor wait | server eval / io / idle / reload | batch | eval/round | per state | pos/s | trained/s | learner busy |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| step 2 | 16 | 8 | 2 | 22 687 | 2 836 | 3 % | 48 / 31 / 19 / 2 % | 28 | 1.20 ms | 43 µs | 176 | 707 | 6 % |
+| run 4 | 16 | 8 | 3 | 25 355 | 3 169 | 4 % | 37 / 28 / 31 / 3 % | 26 | 1.17 ms | 44 µs | 278 | 1 069 | 10 % |
+| run 3 | 40 | 32 | 2 | 83 051 | 2 595 | 11 % | 58 / 31 / 1 / 10 % | 77 | 1.08 ms | 14 µs | 1 079 | 4 368 | 40 % |
+
+Run 3 is the headline: four times the actors gave 3.7× the states (83k/s, 2.5× the laptop's
+best) and 6× the trained samples per second (4 368/s against 707), with the two T4 servers now
+at 1 % idle and the learner 40 % busy at 16.8 steps/s (23.7 ms per step of 256 on a T4). The
+batch per round grew 28 → 77 at the same 1.1 ms per round, i.e. 14 µs per state: the GPU's
+forward was latency-bound before and the bigger batch was nearly free, exactly as predicted.
+The servers' time now splits 58 % eval, 31 % io (per-message pickling: step 3's target, unchanged
+by the GPU), 10 % reloads (102 reloads in 60 s at 61 ms each: 0.84 versions/s × 2 servers; with
+a faster learner `publish_every` 20 is too eager for a 4×2048 net and this becomes a real cost,
+see step 6/push weights). The actors are at 11 % wait, so the box is now balanced between actor
+CPU and the servers' io; the next factor comes from step 3 (cheaper messages → more eval share)
+and, after that, more actor cores than one Modal container can hold (disaggregation).
+
+Run 4 answers the "more servers" question: with the actors at 3 % wait a third server has no
+work to take, so the servers' idle rose 19 → 31 % and the batch fell 28 → 26. states/s rose
+12 % (per actor 2 836 → 3 169), which is within host-to-host variance between two Modal
+containers and in any case cannot come from server capacity that was not used; the learner was
+over 90 % idle in both runs and was never the limit. The pos/s and trained/s columns move more
+(176 → 278, 707 → 1 069) than states/s does because 60 s windows catch different game phases
+(129 vs 91 states per finished position); read states/s for the comparison. Rows are in
+`probe.jsonl` (run 4's row was rebuilt from its snapshots: both containers appended to the same
+file on the volume and the later commit won; the `note` field says so), snapshots in
+`checkpoints/gpu_probe_3`, `gpu_probe_4`. Cost: about $0.35 and $0.25.

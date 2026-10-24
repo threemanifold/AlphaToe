@@ -1,0 +1,10 @@
+24-state request: float32 41070 bytes, uint8 11908 bytes; descriptor: 40 bytes
+queue float32 request   producers=1 consumers=1:    81105 msgs/s
+queue float32 request   producers=8 consumers=1:     6797 msgs/s
+queue float32 request   producers=8 consumers=2:     7571 msgs/s
+queue uint8 request     producers=1 consumers=1:    78254 msgs/s
+queue uint8 request     producers=8 consumers=1:    11677 msgs/s
+queue uint8 request     producers=8 consumers=2:     9366 msgs/s
+queue descriptor        producers=1 consumers=1:   105035 msgs/s
+queue descriptor        producers=8 consumers=1:    12323 msgs/s
+queue descriptor        producers=8 consumers=2:    14416 msgs/s

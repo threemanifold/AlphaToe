@@ -1,0 +1,101 @@
+# Transport upgrade: working log (throwaway)
+
+Measure, change one thing, measure again. Each step gets a before/after table here; the
+durable conclusions move to `async_architecture.md` when the upgrade is done. All numbers:
+this laptop unless marked Modal; 120 s warm-up, 60 s window; Ultimate, 100 sims, G48 K2.
+
+## The two standard configurations
+
+Both with **8 actors and 2 servers** (the case where the shared request queue collapsed):
+
+| label | net | what it is bound by today |
+|---|---|---|
+| `small` | MLP 2x256 | transport: the server spends ~2/3 of its time unpickling requests |
+| `large` | MLP 4x2048 | the forward pass: the server is ~85 % eval |
+
+Each configuration is measured two ways:
+
+* **A, actors + servers only** (`analysis.async_az.throughput --steady 120 60 --no-serial`): the
+  hot path without a learner. Columns: states/s, states/s per actor, actor wait, server
+  eval / io / idle, mean batch.
+* **B, full system** (`analysis.async_az.probe run`, 1 learner): the same plus the learner
+  and the replay process, the bottleneck verdict, and the realized ratio.
+
+Commands (results land in `analysis/async_az/results/transport/<step>_<config>_<A|B>.log` and,
+for B, as tagged rows in `analysis/async_az/results/probe.jsonl`):
+
+    uv run python -m analysis.async_az.throughput --steady 120 60 --no-serial --configs 48x2 --actors 8 --servers 2 --hidden 256 --layers 2
+    uv run python -m analysis.async_az.throughput --steady 120 60 --no-serial --configs 48x2 --actors 8 --servers 2 --hidden 2048 --layers 4
+    uv run python -m analysis.async_az.probe run --preset small --actors 8 --servers 2
+    uv run python -m analysis.async_az.probe run --preset large --actors 8 --servers 2
+
+## The full battery (for later steps)
+
+| # | measurement | tool | isolates | time |
+|---|---|---|---|---|
+| M1 | transport microbenchmark, messages/s 1→1, 8→1, 8→2, request- and descriptor-sized | `transport_bench.py` | the carrier alone | 1 min |
+| M2 | actors + servers only (A above), also 1 and 4 actors | `throughput.py --steady` | the hot path | 15 min |
+| M3 | full system presets, 1 learner (B above), twice each | `probe.py run` | standard rows, noise visible | 12 min |
+| M4 | Modal T4:4: large, 2 nccl learners, 2 GPU servers, 8 actors | `modal_app.py --gpu` | GPU server batch / eval / idle | 4 min, ~$0.20, on approval |
+| M5 | learning test, 1 and 2 learners | `pytest -m slow` | correctness gate | 3 min |
+
+## Implementation steps (one commit each, measured before and after)
+
+0. **Baseline** on the current commit (this file's first tables).
+1. **uint8 observations on the wire.** Actor sends encoded planes as uint8; server converts to
+   float32 after receipt (on the device once there is one). Payload /4. Watch: mean batch (the
+   64 KB pipe ceiling), server io share, the 8-actor rows.
+2. **Pair connections.** Server listens on a Unix socket, actors connect; one connection per
+   (actor, server); server-side `wait`; least-in-flight server choice. Messages still pickled,
+   so this isolates the lock removal. Watch: states/s at 8 actors, server idle. First version
+   that works across nodes.
+3. **Slot layout as the wire format.** Payload spec from the game's shapes; raw bytes
+   (`send_bytes` / `recv_bytes_into`) into a preallocated staging region on the server; no
+   pickling. Watch: small-net server io share (64 % today).
+4. **Shared-memory carrier.** Per-actor slot regions, descriptors over the pair connection
+   (colocated case only). Expect less than step 3; if within noise, off by default.
+5. **GPU server staging.** Pinned host buffer, one copy to the device per round, uint8 →
+   float32 on the device. Measured by M4 only.
+6. **Addresses as configuration.** Per-actor server address lists, local first: the handover
+   point to Ray / multi-node. Parity only.
+
+## Results
+
+### Step 0: baseline (commit f498e46, 2026-10-24)
+
+| config | mode | states/s | per actor | actor wait | server eval / io / idle | batch | eval/round | learner train / wait | ms/step | bottleneck |
+|---|---|---|---|---|---|---|---|---|---|---|
+| small | A | 48 608 | 6 076 | 44 % | 9 / 34 / 56 % | 50.0 | 0.20 ms | – | – | actor (44 %) |
+| small | B | 42 582 | 5 323 | 46 % | 9 / 31 / 60 % | 50.2 | 0.20 ms | 5 % / 95 % | 6.3 | actor (46 %) |
+| large | A | 28 272 | 3 534 | 63 % | 73 / 17 / 10 % | 84.2 | 4.34 ms | – | – | server (10 %) |
+| large | B | 24 550 | 3 069 | 65 % | 70 / 15 / 14 % | 82.2 | 4.66 ms | 29 % / 71 % | 58.0 | server (14 %) |
+
+Reading: with the small net *both* sides are idle, actors 44 % and servers 56 %, the signature
+of the shared request queue between them (the probe's verdict "actor" is the smaller idle share;
+the real limit is the bridge). With the large net the servers are the limit (73 % eval, 10 %
+idle), and the two concurrent forwards cost 4.3 ms per round of 84 against 2.5 ms per round of
+61 on one server (cache / core contention, as before). Full system costs 10-13 % states/s against
+actors + servers alone (the learner and the replay process take cores).
+
+### Step 1: uint8 observations on the wire (2026-10-24)
+
+One line in `Actor.post` (`.astype(np.uint8)`); the server's `predict_batch` already converts to
+float32. A 24-state request shrinks from 41 070 to 11 908 pickled bytes. Microbenchmark
+(shared `mp.Queue`, messages/s): 8→1 producers 6 797 → 11 677 (+72 %), 8→2 7 571 → 9 366.
+
+| config | mode | states/s before → after | Δ | actor wait | server eval / io / idle | batch | bottleneck |
+|---|---|---|---|---|---|---|---|
+| small | A | 48 608 → 54 340 | +12 % | 44 → 39 % | 9 / 34 / 56 → 11 / 35 / 54 % | 50 → 46 | actor (both sides idle) |
+| small | B | 42 582 → 47 218 | +11 % | 46 → 42 % | 9 / 31 / 60 → 10 / 32 / 58 % | 50 → 47 | actor (both sides idle) |
+| large | A | 28 272 → 33 888 | +20 % | 63 → 56 % | 73 / 17 / 10 → 85 / 13 / 2 % | 84 → 90 | server (2 % idle) |
+| large | B | 24 550 → 31 386 | +28 % | 65 → 55 % | 70 / 15 / 14 → 85 / 12 / 2 % | 82 → 88 | server (2 % idle) |
+
+Reading. The large net gained the most: its servers went from 10-14 % idle to 2 %, so the queue
+had been starving even the eval-bound servers, and the smaller messages now keep them full
+(the remaining limit is the forward pass, 85 % eval). The small net gained 11-12 % and keeps
+the queue signature: actors 39-42 % and servers 54-58 % idle, and the server's io *share* did
+not move, because that time is per message (queue get, lock, framing), not per byte; message
+rate rose with throughput. The mean batch did not rise either, so the 64 KB pipe was not what
+set it; arrival rate against the 2 ms round wait does. Both point at step 2: the cost is the
+message count through one lock, which only per-pair connections remove. Learner numbers
+unchanged (the budget sets its rate). Commit: see git log (step 1).

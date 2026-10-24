@@ -90,10 +90,12 @@ def main(argv=None):
     ap.add_argument("--mode", choices=["queue", "pipes"], default="queue")
     ap.add_argument("--shapes", nargs="+", default=["1x1", "4x1", "8x1", "8x2"], help="producersxconsumers")
     args = ap.parse_args(argv)
-    big = dict(obs=np.zeros((16, 3, 9, 9), np.float32), mask=np.zeros((16, 81), bool))
-    tiny = dict(slot=3, n=16, rid=12345)
-    print(f"request-like message: {len(pickle.dumps(big))} bytes; descriptor: {len(pickle.dumps(tiny))} bytes")
-    for name, payload in [("16-state request", big), ("descriptor", tiny)]:
+    big = dict(obs=np.zeros((24, 5, 9, 9), np.float32), mask=np.zeros((24, 81), bool))   # Ultimate, G48 K2: 24 states
+    small = dict(obs=np.zeros((24, 5, 9, 9), np.uint8), mask=np.zeros((24, 81), bool))    # the same as bytes (step 1)
+    tiny = dict(slot=3, n=24, rid=12345)
+    print(f"24-state request: float32 {len(pickle.dumps(big))} bytes, uint8 {len(pickle.dumps(small))} bytes; "
+          f"descriptor: {len(pickle.dumps(tiny))} bytes")
+    for name, payload in [("float32 request", big), ("uint8 request", small), ("descriptor", tiny)]:
         for shape in args.shapes:
             n_prod, n_cons = (int(x) for x in shape.split("x"))
             r = run(args.mode, n_prod, n_cons, payload)

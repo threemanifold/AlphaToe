@@ -102,7 +102,9 @@ class Actor:
             slots = [s for s in sorted(pending) if s % cfg.groups == g and s not in busy]
             if not slots:
                 return
-            obs = np.stack([self.game.encode(pending[s]) for s in slots])
+            # the wire carries bytes: every game encodes 0/1 planes (the replay buffer stores them as
+            # uint8 for the same reason); the server converts to float32 on its side
+            obs = np.stack([self.game.encode(pending[s]) for s in slots]).astype(np.uint8)
             mask = np.stack([self.game.legal_mask(pending[s]) for s in slots])
             rid = ep.post(obs, mask)
             in_flight[rid] = slots

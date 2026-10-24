@@ -71,7 +71,7 @@ def selfplay_game(game: Game, n_simulations: int = 100, c: float = 1.4,
         records.append((game.encode(state), info["policy"], game.legal_mask(state), state.player))
         versions.append(last_version if v_min is None else v_min)
         action = search.choose(root, temperature=1.0 if ply < temperature_moves else 0.0)
-        root = root.children[action]
+        root = search.child(root, action)   # reuse the subtree
         state = root.state
         ply += 1
     outcome = int(state.outcome)

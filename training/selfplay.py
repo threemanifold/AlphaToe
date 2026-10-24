@@ -38,7 +38,7 @@ def play_selfplay_game(game: Game, net, n_simulations: int = 100, c: float = 1.4
         records.append((game.encode(state), info["policy"], game.legal_mask(state), state.player))
         action = search.choose(root, temperature=1.0 if ply < temperature_moves else 0.0)
         history.append((state, action, info))
-        root = root.children[action]  # reuse the subtree
+        root = search.child(root, action)  # reuse the subtree
         state = root.state
         ply += 1
     outcome = state.outcome

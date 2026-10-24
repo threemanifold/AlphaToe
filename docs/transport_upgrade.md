@@ -339,3 +339,61 @@ and states/s rose 3.6 % because the box is actor-bound (actors 90 % work, 10 % w
 faster round only shortens their wait a little. The servers' io share rose 16 → 20 % with the
 round count (per round it is unchanged, 0.27 ms), which is now the largest non-eval cost on
 the GPU box and what pipelining would take off the critical path. ~$0.35 + $0.03 for the check.
+
+## Where an actor's time goes (profile, 2026-10-24)
+
+Every configuration measured so far is actor-bound, so the next lever is the actor's own
+per-state cost. `analysis/async_az/actor_profile.py` runs one actor in-process (G48 K2, 100
+sims, Ultimate) against an endpoint that answers inline with the small net, so no transport
+and no other process is in the picture. Laptop (M4 Pro), 30 s each:
+
+| run | states/s | µs per state |
+|---|---|---|
+| unprofiled | 12 786 | 78 (of which inline eval ≈ 4) |
+| under cProfile | 6 564 | profiler roughly doubles small calls |
+
+Profiled shares (cumulative, 197k states): `encode` 50 %, `_expand` 31 % (`next_state` 27 %,
+1.59 M calls = 8.1 children per leaf), `_select_child` 6 %, inline eval 5 %, everything else
+(backup, generators, absorb, stats) 8 %. Unprofiled per-call microbench on 880 mid-game states:
+`encode` 30.8 µs, `next_state` 2.9 µs, expanding all children 19.2 µs (incl. `Node`), `legal_mask`
+1.6 µs, `is_terminal` 0.7 µs, `_select_child` (9 children) 0.8 µs, a 3-level generator round trip
+0.06 µs, `np.stack` of a 24-state batch 0.2 µs per state. The cProfile shares are inflated for
+the two functions made of thousands of tiny calls (`encode` calls `action_to_rc` 81+ times, `kron`
+twice; `next_state` does `divmod`, two tuple copies and a generator-based `winner`), so the honest
+split is roughly encode 40 %, expand 25 %, select+backup 5 %, eval 5 %, the rest interpreter
+overhead spread over the loop.
+
+Two findings before any compiled core: (1) `encode` builds the 9×9 planes through 81 Python
+calls and two `np.kron`; a precomputed index map does the same in numpy in 9.0 µs (bit-identical
+on the 880 states), i.e. ~22 µs of the 78 are avoidable in pure numpy; (2) expansion creates all
+8 child states eagerly and the search visits a small fraction of them (100 sims, ~840 states built
+per move); creating a child's state on its first selection would cut most of the 19 µs. Both are
+Python changes with bit-for-bit parity; together they bring the actor to ~35 µs per state (~2×).
+A compiled core attacks what remains (rules, tree and encode in machine code, ~1–3 µs per state)
+and is what makes one core able to feed a GPU server.
+
+### Actor step 1 as built: index-map encode + lazy child states (2026-10-24)
+
+`UltimateTicTacToe.encode` gathers the five planes through two precomputed maps (global cell →
+action, cell → local board): no per-cell Python, no `kron`; 30 → 8 µs, bit-identical to the loop
+version (which lives on in `tests/test_games.py` as the reference). `MCTS._expand` now records a
+prior per legal move but builds a child's state only when the search first descends into it
+(`MCTS.child`, used by `_simulate`, both self-play loops and `MCTSAgent`); children keep their
+`legal_actions` order so noise, `choose` and `root_info` are unchanged. Counted over ten games:
+752 states built per ply before, 93 visited, so 7 of 8 `next_state` calls are gone.
+`tests/test_search_regression.py` replays five seeded games (frozen before the change, with a
+state-seeded evaluator) and checks every observation, mask and visit distribution bit for bit;
+the slow learning test passed. Single actor in-process: 12 786 → 30 831 states/s.
+
+| config (laptop, slots, 8 actors × 2 servers) | before | after |
+|---|---|---|
+| small A (2×256) states/s | 82 654 (actors 3 % idle, servers 70 % blocked) | **173 460** (actors 6 % idle, servers 42 % idle, eval 39 %) |
+| large A (4×2048) states/s | 37 476 (eval-bound, actors 49 % idle) | 38 609 (eval-bound, actors 76 % idle) |
+| small B states/s, pos/s, trained/s | 68 986, 767, 3 043 | **159 206, 1 744, 6 982** |
+
+Reading: 2.1× on the actor-bound configs, which stay actor-bound (the two CPU servers now spend
+39 % in eval); the eval-bound large config is unchanged, as it must be, and its actors are now
+three quarters idle, so the same actors could feed about twice the server capacity. Per actor
+this is ~22k states/s on a laptop core; the remaining 45 µs per state are the search loop's
+interpreter overhead, the leaf's own `next_state` + `legal_actions` (×3) + encode (~13 µs) and
+the response absorb; that is what a compiled core would take.

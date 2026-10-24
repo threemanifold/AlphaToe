@@ -31,9 +31,12 @@ from .evaluators import Evaluator, RolloutEvaluator
 
 
 class Node:
+    """A tree node. ``state`` is ``None`` for a child that has never been selected: expansion
+    records every legal move's prior but builds a child's state only when the search first
+    descends into it (:meth:`MCTS.child`), which is about one child in eight on Ultimate."""
     __slots__ = ("state", "prior", "visit_count", "value_sum", "children")
 
-    def __init__(self, state: State, prior: float):
+    def __init__(self, state: State | None, prior: float):
         self.state = state
         self.prior = prior
         self.visit_count = 0
@@ -110,7 +113,7 @@ class MCTS:
         node, path = root, [root]
         # 1. select: descend while the node has children
         while node.expanded:
-            node = self._select_child(node)
+            node = self.child(node, self._select_action(node))
             path.append(node)
         # 2./3. expand + evaluate the leaf (or read off the terminal result)
         if node.is_terminal:
@@ -126,21 +129,30 @@ class MCTS:
             value = -value
 
     def _expand(self, node: Node, priors: np.ndarray) -> None:
+        """One child per legal move, in ``legal_actions`` order (noise, ``choose`` and ``root_info``
+        rely on that order); the children's states are built lazily by :meth:`child`."""
         for a in self.game.legal_actions(node.state):
-            node.children[a] = Node(self.game.next_state(node.state, a), float(priors[a]))
+            node.children[a] = Node(None, float(priors[a]))
 
-    def _select_child(self, node: Node) -> Node:
-        best, best_score = None, -math.inf
+    def child(self, node: Node, action: int) -> Node:
+        """``node``'s child for ``action``, with its state built on first use."""
+        c = node.children[action]
+        if c.state is None:
+            c.state = self.game.next_state(node.state, action)
+        return c
+
+    def _select_action(self, node: Node) -> int:
+        best, best_score = -1, -math.inf
         sqrt_n = math.sqrt(node.visit_count)
         log_n = math.log(node.visit_count) if node.visit_count > 0 else 0.0
-        for child in node.children.values():
+        for a, child in node.children.items():
             q = -child.value()  # child's value is for the opponent
             if self.rule == "puct":
                 score = q + self.c * child.prior * sqrt_n / (1 + child.visit_count)
             else:
                 score = math.inf if child.visit_count == 0 else q + self.c * math.sqrt(log_n / child.visit_count)
             if score > best_score:
-                best, best_score = child, score
+                best, best_score = a, score
         return best
 
     def _add_root_noise(self, root: Node) -> None:
@@ -207,8 +219,8 @@ class MCTSAgent:
             if self.root.state == state:
                 return self.root
             for child in self.root.children.values():          # opponent's reply
-                if child.state == state:
-                    return child
+                if child.state == state:                       # (a never-visited child has no state
+                    return child                               #  and no subtree: nothing to reuse)
                 for grandchild in child.children.values():    # ...after our planned move
                     if grandchild.state == state:
                         return grandchild
@@ -224,5 +236,5 @@ class MCTSAgent:
         info = self.search.root_info(root)
         info["reused_visits"] = int(root.visit_count - self.n_simulations)
         self.last_root = root
-        self.root = root.children[action] if self.reuse_tree else None
+        self.root = self.search.child(root, action) if self.reuse_tree else None
         return action, info

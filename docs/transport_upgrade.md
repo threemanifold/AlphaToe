@@ -397,3 +397,22 @@ three quarters idle, so the same actors could feed about twice the server capaci
 this is ~22k states/s on a laptop core; the remaining 45 µs per state are the search loop's
 interpreter overhead, the leaf's own `next_state` + `legal_actions` (×3) + encode (~13 µs) and
 the response absorb; that is what a compiled core would take.
+
+| run (T4:4, 40 cores, 32 actors, 2 T4 servers, 1 learner, large preset, slots) | states/s | trained/s | batch | rounds/s | eval/round | server eval / io / idle / reload | actor wait | bottleneck |
+|---|---|---|---|---|---|---|---|---|
+| run 7, before the actor changes | 85 474 | 4 146 | 61.5 | 696 | 0.84 ms | 59 / 20 / 11 / 10 % | 10 % | actors |
+| run 8, index-map encode + lazy children | **156 722** | 6 322 | 236.6 | 331 | 1.69 ms | 56 / 24 / 4 / 16 % | 30 % | servers (4 % idle) |
+
+GPU run 8 (2026-10-24, ~$0.30, snapshots in `checkpoints/gpu_probe_8`): the box flipped from
+actor-bound to server-bound. The 32 actors post 6 530 requests/s (1.83× run 7), the servers
+answer in rounds of 237 states (3.8× larger) at 331 rounds/s, and states/s rose 1.83× to 157k
+with the actors now waiting 30 % of the time. Per state the T4 round is 7.1 µs (1.69 ms / 237),
+down from 13.7 µs, because the bigger batch amortises the per-round cost; eval is 56 % of the
+server's life, io 24 % (0.73 ms per round, up from 0.27 ms with the 3.8× larger gather), and
+reloads 16 % (148 in the window, the same `publish_every` cadence but each reload now costs a
+larger share of a busier server). The learner is at 54 % train (6 322 trained/s) and the
+realized ratio stays 4.0, so the trainer is not the limit either. Levers from here, in order of
+expected value: the reload cost (16 %: reload less often or swap weights on the device without
+rebuilding), pipelining the gather/upload with the forward pass (io 24 %), and a third server
+(the actors, 30 % idle, can feed it: this is run 4's question asked again with the servers now
+the binding side).

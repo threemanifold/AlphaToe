@@ -1,0 +1,10 @@
+24-state request: float32 41070 bytes, uint8 11908 bytes; descriptor: 40 bytes
+raw 24-state request: 11680 bytes; header: 16 bytes
+raw   uint8 slot        producers=1 consumers=1:   163648 msgs/s
+raw   uint8 slot        producers=4 consumers=1:   183493 msgs/s
+raw   uint8 slot        producers=8 consumers=1:   165121 msgs/s
+raw   uint8 slot        producers=8 consumers=2:   143551 msgs/s
+raw   header            producers=1 consumers=1:   166373 msgs/s
+raw   header            producers=4 consumers=1:   168199 msgs/s
+raw   header            producers=8 consumers=1:    22362 msgs/s
+raw   header            producers=8 consumers=2:   143786 msgs/s

@@ -31,7 +31,7 @@ def test_local_mode_matches_serial_loop(tmp_path):
     assert (tmp_path / "sync" / "params" / "v000003.pt").exists()
 
 
-@pytest.mark.parametrize("transport", ["queue", "socket"])
+@pytest.mark.parametrize("transport", ["queue", "socket", "slots"])
 def test_mp_mode_matches_local_mode(tmp_path, transport):
     cfg = SyncConfig.from_train_config(TC, per_row=True, games=4, groups=2)
     net_l, m_l, buf_l = train_sync(cfg, mode="local", verbose=False)

@@ -34,7 +34,8 @@ from async_az.actor import ActorConfig, run_actor_process
 from async_az.inference import run_server_process
 from async_az.probe import format_probe, probe
 from async_az.stats import StatsLog
-from async_az.transport import MPTransport, SocketTransport
+from async_az.payload import Payload
+from async_az.transport import MPTransport, SlotTransport, SocketTransport
 from games import make_game
 from training.selfplay import play_selfplay_game
 
@@ -58,6 +59,8 @@ def actor_run(game_name, path, n_games, sims, G, K, n_actors, n_servers, max_wai
     ctx = mp.get_context("spawn")
     if transport == "socket":
         ts = [SocketTransport(n_servers)]          # one address per server; the actor balances across them
+    elif transport == "slots":
+        ts = [SlotTransport(n_servers, Payload.for_game(make_game(game_name), -(-G // K)))]
     else:
         ts = [MPTransport(ctx) for _ in range(n_servers if split else 1)]
     cfg = ActorConfig(n_simulations=sims, games=G, groups=K)
@@ -156,7 +159,7 @@ def main(argv=None):
     ap.add_argument("--actors", type=int, default=1)
     ap.add_argument("--servers", type=int, default=1, help="inference server processes sharing the request queue")
     ap.add_argument("--split", action="store_true", help="one request queue per server (actors assigned round-robin)")
-    ap.add_argument("--transport", choices=["queue", "socket"], default="queue", help="see async_az.transport")
+    ap.add_argument("--transport", choices=["queue", "socket", "slots"], default="queue", help="see async_az.transport")
     ap.add_argument("--hidden", type=int, default=512); ap.add_argument("--layers", type=int, default=3)
     ap.add_argument("--max-wait", type=float, default=0.002)
     ap.add_argument("--server-threads", type=int, default=1)

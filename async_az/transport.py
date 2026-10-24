@@ -37,7 +37,20 @@ shared lock; the server multiplexes its actors with ``connection.wait``; the act
 request to the server with the fewest of its own requests in flight. Endpoints are plain data
 (addresses) until first use, so they can be handed to a spawned process or built by a launcher
 that never shared a parent with the server. Messages are still pickled ``Request`` /
-``Response`` objects here; the raw slot layout is the next step.
+``Response`` objects here.
+
+:class:`SlotTransport` (transport step 3) keeps step 2's connections and replaces the pickled
+objects with the slot layout of :mod:`async_az.payload` as the wire format: the actor packs a
+request into one of its ``capacity`` slots and sends the used prefix with ``send_bytes``; the
+server receives each message with ``recv_bytes_into`` into a row of a preallocated staging
+region and hands out views into it (valid until its next ``take``); responses go back the same
+way. Nothing is pickled or allocated on the hot path. Both ends are built from the same
+:class:`~async_az.payload.Payload`, whose signature is checked in the handshake. Selected with
+``transport="slots"``; ``"socket"`` stays as the pickled reference.
+
+The endpoint interface (:class:`ActorEndpoint`, :class:`ServerEndpoint`) is a ``Protocol``: the
+rest of the system only ever calls ``post`` / ``drain`` / ``wait`` and ``take`` / ``reply``, so
+any carrier that provides them plugs in (that is how a shared-memory carrier will, too).
 """
 from __future__ import annotations
 
@@ -55,13 +68,15 @@ from typing import Protocol
 
 import numpy as np
 
+from .payload import Payload
+
 
 @dataclass
 class Request:
     actor_id: int
     request_id: int
-    obs: np.ndarray    # (n, *obs_shape)
-    mask: np.ndarray   # (n, action_size) bool
+    obs: np.ndarray    # (n, *obs_shape); on the slots carrier a view into the server's staging region,
+    mask: np.ndarray   # (n, action_size) bool; valid until the server's next ``take`` (copy to keep)
 
     @property
     def n(self) -> int:
@@ -90,8 +105,40 @@ class _Q(Protocol):  # the subset of queue.Queue / multiprocessing.Queue we use
     def get(self, block: bool = True, timeout: float | None = None): ...
 
 
-class ActorEndpoint:
-    """One actor's handle on the transport. Picklable for ``multiprocessing`` (holds queues)."""
+class ActorEndpoint(Protocol):
+    """One actor's handle on the transport (what the actor calls; every carrier provides it)."""
+    actor_id: int
+    capacity: int
+    in_flight: int
+
+    def post(self, obs: np.ndarray, mask: np.ndarray) -> int:
+        """Send one batch; returns its ``request_id``. Never blocks (:class:`InboxFull` at ``capacity``)."""
+        ...
+
+    def drain(self) -> list[Response]:
+        """All responses that have arrived; never blocks."""
+        ...
+
+    def wait(self, timeout: float | None = None) -> list[Response]:
+        """Block until at least one response has arrived (or ``timeout``), then drain."""
+        ...
+
+
+class ServerEndpoint(Protocol):
+    """The inference server's handle (what ``serve_once`` calls; every carrier provides it)."""
+
+    def take(self, max_items: int = 1 << 30, max_wait: float = 0.0) -> list[Request]:
+        """Up to ``max_items`` waiting requests. Waits at most ``max_wait`` s for the first one,
+        then grabs the rest without waiting. Empty list if nothing came."""
+        ...
+
+    def reply(self, responses: list[Response]) -> None:
+        """Route each response to its owner."""
+        ...
+
+
+class QueueActorEndpoint:
+    """One actor's handle on a queue transport. Picklable for ``multiprocessing`` (holds queues)."""
 
     def __init__(self, actor_id: int, capacity: int, outbox: _Q, inbox: _Q):
         self.actor_id = actor_id
@@ -134,8 +181,8 @@ class ActorEndpoint:
         return [first] + self.drain()
 
 
-class ServerEndpoint:
-    """The inference server's handle: take waiting requests, reply to their owners."""
+class QueueServerEndpoint:
+    """The inference server's handle on a queue transport: one shared request queue, one inbox per actor."""
 
     def __init__(self, requests: _Q, inboxes: dict[int, _Q]):
         self._requests = requests
@@ -169,18 +216,18 @@ class _QueueTransport:
     def _make_queue(self) -> _Q:
         raise NotImplementedError
 
-    def actor_endpoint(self, actor_id: int, capacity: int = 64) -> ActorEndpoint:
+    def actor_endpoint(self, actor_id: int, capacity: int = 64) -> QueueActorEndpoint:
         """Create (in the parent) the endpoint for ``actor_id``; hand it to that actor."""
         if actor_id in self._inboxes:
             raise ValueError(f"actor {actor_id} already registered")
         inbox = self._make_queue()
         self._inboxes[actor_id] = inbox
-        return ActorEndpoint(actor_id, capacity, self._requests, inbox)
+        return QueueActorEndpoint(actor_id, capacity, self._requests, inbox)
 
-    def server_endpoint(self, index: int = 0) -> ServerEndpoint:
+    def server_endpoint(self, index: int = 0) -> QueueServerEndpoint:
         """Create after all actor endpoints: the server must know every inbox. Every server gets
         the same endpoint (``index`` is for transports where servers differ)."""
-        return ServerEndpoint(self._requests, dict(self._inboxes))
+        return QueueServerEndpoint(self._requests, dict(self._inboxes))
 
     def close(self) -> None:
         pass
@@ -255,8 +302,18 @@ class SocketActorEndpoint:
         if self._conns is None:
             self._conns = [_connect(a, self.buffer_bytes, self.connect_timeout) for a in self.addresses]
             for c in self._conns:
-                c.send(("actor", self.actor_id))       # handshake: the server maps the connection to us
+                c.send(("actor", self.actor_id, self._signature()))   # handshake: the server maps the connection to us
         return self._conns
+
+    # the wire format, overridden by the slots carrier
+    def _signature(self):
+        return None
+
+    def _send_request(self, conn: Connection, rid: int, obs: np.ndarray, mask: np.ndarray) -> None:
+        conn.send(Request(self.actor_id, rid, obs, mask))
+
+    def _recv_response(self, conn: Connection) -> Response:
+        return conn.recv()
 
     def post(self, obs: np.ndarray, mask: np.ndarray) -> int:
         if self.in_flight >= self.capacity:
@@ -269,7 +326,7 @@ class SocketActorEndpoint:
         self._rr = (j + 1) % n
         rid = self._next_id
         self._next_id += 1
-        conns[j].send(Request(self.actor_id, rid, obs, mask))
+        self._send_request(conns[j], rid, obs, mask)
         self._owner[rid] = j
         self.load[j] += 1
         self.in_flight += 1
@@ -283,7 +340,7 @@ class SocketActorEndpoint:
         out: list[Response] = []
         for c in self._open():
             while c.poll():
-                r = c.recv()
+                r = self._recv_response(c)
                 self._absorb(r)
                 out.append(r)
         return out
@@ -324,11 +381,27 @@ class SocketServerEndpoint:
         sock, _ = self._lsock.accept()
         _set_buffers(sock, self.buffer_bytes)
         conn = Connection(sock.detach())
-        tag, actor_id = conn.recv()
+        tag, actor_id, signature = conn.recv()
         if tag != "actor":
             raise ValueError(f"bad handshake {tag!r}")
+        self._check_signature(actor_id, signature)
         self._conns[actor_id] = conn
         self._actor_of[conn] = actor_id
+
+    # the wire format, overridden by the slots carrier
+    def _check_signature(self, actor_id: int, signature) -> None:
+        if signature is not None:
+            raise ValueError(f"actor {actor_id} speaks the slot layout {signature}; this server expects pickled messages")
+
+    def _begin_round(self) -> int:
+        """Called at the start of ``take``; returns how many requests this round may hold."""
+        return 1 << 30
+
+    def _recv_request(self, conn: Connection) -> Request:
+        return conn.recv()
+
+    def _send_response(self, conn: Connection, r: Response) -> None:
+        conn.send(r)
 
     def _drop(self, conn: Connection) -> None:
         actor_id = self._actor_of.pop(conn)
@@ -341,6 +414,7 @@ class SocketServerEndpoint:
 
     def take(self, max_items: int = 1 << 30, max_wait: float = 0.0) -> list[Request]:
         lsock = self._bind()
+        max_items = min(max_items, self._begin_round())
         ready = _wait([lsock, *self._conns.values()], timeout=max_wait)
         out: list[Request] = []
         for obj in ready:
@@ -349,7 +423,7 @@ class SocketServerEndpoint:
                 continue
             while len(out) < max_items and obj.poll():
                 try:
-                    out.append(obj.recv())
+                    out.append(self._recv_request(obj))
                 except (EOFError, ConnectionError):   # the actor is gone (Linux resets the socket if it left
                     self._drop(obj)                   # with unread responses; macOS gives EOF)
                     break
@@ -357,7 +431,7 @@ class SocketServerEndpoint:
 
     def reply(self, responses: list[Response]) -> None:
         for r in responses:
-            self._conns[r.actor_id].send(r)
+            self._send_response(self._conns[r.actor_id], r)
 
     def close(self) -> None:
         for c in list(self._conns.values()):
@@ -402,13 +476,104 @@ class SocketTransport:
                 pass
 
 
-def make_transport(kind: str, ctx=None, n_servers: int = 1):
-    """``"queue"``: one shared request queue (``MPTransport``); ``"socket"``: per-pair connections."""
+# ====================================================================== slots (raw bytes)
+class SlotActorEndpoint(SocketActorEndpoint):
+    """Step 2's connections, step 3's wire format: ``capacity`` request slots (one per request in
+    flight; ``send_bytes`` has copied the used prefix out before it returns, so on sockets one
+    would do, but the shared-memory carrier needs one per in-flight request and the slot index
+    already travels in the header) and one response scratch buffer. Responses are copied out of
+    the scratch, since the actor's games keep their priors across rounds."""
+
+    def __init__(self, actor_id: int, capacity: int, addresses: list[str], payload: Payload,
+                 buffer_bytes: int = 1 << 20, connect_timeout: float = 60.0):
+        super().__init__(actor_id, capacity, addresses, buffer_bytes, connect_timeout)
+        self.payload = payload
+        self._slots: list[bytearray] | None = None
+        self._free: list[int] = []
+        self._slot_of: dict[int, int] = {}      # request_id -> slot
+        self._scratch: bytearray | None = None
+
+    def _signature(self):
+        return self.payload.signature
+
+    def _send_request(self, conn: Connection, rid: int, obs: np.ndarray, mask: np.ndarray) -> None:
+        if self._slots is None:
+            self._slots = [bytearray(self.payload.request_bytes) for _ in range(self.capacity)]
+            self._free = list(range(self.capacity))
+            self._scratch = bytearray(self.payload.response_bytes)
+        k = self._free.pop()
+        self._slot_of[rid] = k
+        conn.send_bytes(self.payload.pack_request(self._slots[k], self.actor_id, rid, k, obs, mask))
+
+    def _recv_response(self, conn: Connection) -> Response:
+        conn.recv_bytes_into(self._scratch)
+        actor_id, rid, n, version, priors, values = self.payload.unpack_response(self._scratch)
+        self._free.append(self._slot_of.pop(rid))
+        return Response(actor_id, rid, priors.copy(), values.copy(), version)
+
+
+class SlotServerEndpoint(SocketServerEndpoint):
+    """Receives each request into the next row of a staging region of ``rows`` request slots and
+    returns views into it (valid until the next ``take``; a round holds at most ``rows``
+    requests, the rest wait in their sockets); packs responses into one scratch buffer."""
+
+    def __init__(self, address: str, payload: Payload, buffer_bytes: int = 1 << 20, rows: int = 256):
+        super().__init__(address, buffer_bytes)
+        self.payload, self.rows = payload, rows
+        self._staging = bytearray(rows * payload.request_bytes)
+        self._scratch = bytearray(payload.response_bytes)
+        self._row = 0
+
+    def _check_signature(self, actor_id: int, signature) -> None:
+        if signature != self.payload.signature:
+            raise ValueError(f"actor {actor_id} sends payload {signature}, this server expects {self.payload.signature}")
+
+    def _begin_round(self) -> int:
+        self._row = 0
+        return self.rows
+
+    def _recv_request(self, conn: Connection) -> Request:
+        size = self.payload.request_bytes
+        off = self._row * size
+        self._row += 1
+        conn.recv_bytes_into(self._staging, off)
+        actor_id, rid, n, _slot, obs, mask = self.payload.unpack_request(memoryview(self._staging)[off:off + size])
+        return Request(actor_id, rid, obs, mask)
+
+    def _send_response(self, conn: Connection, r: Response) -> None:
+        conn.send_bytes(self.payload.pack_response(self._scratch, r.actor_id, r.request_id, r.version, r.priors, r.values))
+
+
+class SlotTransport(SocketTransport):
+    """``SocketTransport`` with the slot layout as the wire format (``payload`` from the game)."""
+
+    def __init__(self, n_servers: int, payload: Payload, addresses: list[str] | None = None,
+                 buffer_bytes: int = 1 << 20, rows: int = 256):
+        super().__init__(n_servers, addresses, buffer_bytes)
+        self.payload, self.rows = payload, rows
+
+    def actor_endpoint(self, actor_id: int, capacity: int = 64) -> SlotActorEndpoint:
+        return SlotActorEndpoint(actor_id, capacity, self.addresses, self.payload, self.buffer_bytes)
+
+    def server_endpoint(self, index: int = 0) -> SlotServerEndpoint:
+        return SlotServerEndpoint(self.addresses[index], self.payload, self.buffer_bytes, self.rows)
+
+
+TRANSPORTS = ("queue", "socket", "slots")
+
+
+def make_transport(kind: str, ctx=None, n_servers: int = 1, payload: Payload | None = None):
+    """``"queue"``: one shared request queue (``MPTransport``); ``"socket"``: per-pair connections,
+    pickled messages; ``"slots"``: per-pair connections, the slot layout (needs ``payload``)."""
     if kind == "queue":
         return MPTransport(ctx)
     if kind == "socket":
         return SocketTransport(n_servers)
-    raise ValueError(f"unknown transport {kind!r} (queue | socket)")
+    if kind == "slots":
+        if payload is None:
+            raise ValueError("the slots transport needs a Payload (from the game's shapes)")
+        return SlotTransport(n_servers, payload)
+    raise ValueError(f"unknown transport {kind!r} ({' | '.join(TRANSPORTS)})")
 
 
 def serve_once(server: ServerEndpoint, evaluate_batch, version: int,

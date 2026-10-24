@@ -3,7 +3,9 @@ import numpy as np
 import pytest
 
 from agents import MCTS, Node, UniformEvaluator
-from async_az.transport import InboxFull, LocalTransport, MPTransport, Response, SocketTransport, serve_once
+from async_az.payload import HEADER_BYTES, Payload
+from async_az.transport import (InboxFull, LocalTransport, MPTransport, Response, SlotTransport, SocketTransport,
+                                serve_once)
 from games import make_game
 
 
@@ -147,10 +149,18 @@ def test_mp_transport_roundtrip_with_actor_processes():
     assert results == {i: True for i in range(n_actors)}
 
 
-def test_socket_transport_roundtrip_with_actor_processes():
+def _pair_transport(kind, n_servers, obs_shape, action_size, max_states, obs_dtype="uint8"):
+    """Step 2 (pickled) or step 3 (slot layout) over the same connections."""
+    if kind == "socket":
+        return SocketTransport(n_servers)
+    return SlotTransport(n_servers, Payload(obs_shape, action_size, max_states, obs_dtype))
+
+
+@pytest.mark.parametrize("kind", ["socket", "slots"])
+def test_socket_transport_roundtrip_with_actor_processes(kind):
     """Step 2: per-pair connections; two servers in this process, three actors in their own."""
     ctx = __import__("multiprocessing").get_context("spawn")
-    t = SocketTransport(2)
+    t = _pair_transport(kind, 2, (3,), 4, 2, "float32")       # _actor_proc echoes values > 255
     n_actors, n_requests = 3, 5
     eps = [t.actor_endpoint(i, capacity=4) for i in range(n_actors)]
     servers = [t.server_endpoint(0), t.server_endpoint(1)]
@@ -177,8 +187,9 @@ def test_socket_transport_roundtrip_with_actor_processes():
     t.close()
 
 
-def test_socket_actor_posts_to_the_least_loaded_server():
-    t = SocketTransport(2)
+@pytest.mark.parametrize("kind", ["socket", "slots"])
+def test_socket_actor_posts_to_the_least_loaded_server(kind):
+    t = _pair_transport(kind, 2, (3,), 4, 2)
     servers = [t.server_endpoint(0), t.server_endpoint(1)]
     for s in servers:
         s.take(max_wait=0)                                   # bind before the actor connects
@@ -200,8 +211,9 @@ def test_socket_actor_posts_to_the_least_loaded_server():
     t.close()
 
 
-def test_socket_server_drops_an_actor_that_left():
-    t = SocketTransport(1)
+@pytest.mark.parametrize("kind", ["socket", "slots"])
+def test_socket_server_drops_an_actor_that_left(kind):
+    t = _pair_transport(kind, 1, (2,), 4, 1)
     srv = t.server_endpoint(0)
     srv.take(max_wait=0)
     ep = t.actor_endpoint(3, capacity=4)
@@ -217,3 +229,96 @@ def test_socket_server_drops_an_actor_that_left():
     assert srv.actors == []
     srv.close()
     t.close()
+
+
+# --------------------------------------------------------------------- step 3: the slot layout
+
+def test_payload_layout_roundtrip_sizes_and_views():
+    p = Payload((5, 9, 9), 81, 24)
+    assert (p.obs_row, p.mask_row) == (405, 81)
+    assert p.request_bytes == HEADER_BYTES + 24 * (405 + 81) and p.response_bytes == HEADER_BYTES + 24 * 82 * 4
+    buf = bytearray(p.request_bytes)
+    obs = np.random.default_rng(0).integers(0, 2, (5, 5, 9, 9)).astype(np.uint8)
+    mask = np.random.default_rng(1).random((5, 81)) > 0.5
+    msg = p.pack_request(buf, actor_id=3, request_id=17, slot=1, obs=obs, mask=mask)
+    assert len(msg) == p.request_size(5) == HEADER_BYTES + 5 * 486
+    a, rid, n, slot, o, m = p.unpack_request(buf)
+    assert (a, rid, n, slot) == (3, 17, 5, 1) and np.array_equal(o, obs) and np.array_equal(m, mask)
+    assert o.base is not None and not o.flags.owndata            # a view into buf, not a copy
+    buf[HEADER_BYTES] ^= 1                                         # ... so a write to the buffer shows through it
+    assert o.flat[0] != obs.flat[0]
+    rb = bytearray(p.response_bytes)
+    priors = np.random.default_rng(2).random((5, 81)).astype(np.float32)
+    values = np.random.default_rng(3).random(5).astype(np.float32)
+    msg = p.pack_response(rb, 3, 17, version=9, priors=priors, values=values)
+    assert len(msg) == p.response_size(5)
+    a, rid, n, v, pr, va = p.unpack_response(rb)
+    assert (a, rid, n, v) == (3, 17, 5, 9) and np.array_equal(pr, priors) and np.array_equal(va, values)
+    with pytest.raises(ValueError):                                # more states than the slot holds
+        p.pack_request(buf, 0, 0, 0, np.zeros((25, 5, 9, 9), np.uint8), np.ones((25, 81), bool))
+    with pytest.raises(ValueError):                                # the wrong game
+        p.pack_request(buf, 0, 0, 0, np.zeros((2, 2, 3, 3), np.uint8), np.ones((2, 9), bool))
+    assert Payload.for_game(make_game("ultimate"), 24) == p
+
+
+def _bound(server):
+    server.take(max_wait=0)   # bind before the actor connects
+
+
+def test_slots_serve_once_splits_a_mixed_batch_like_the_queue():
+    t = SlotTransport(1, Payload((2,), 3, 3, "float32"))
+    server = t.server_endpoint(0); _bound(server)
+    a0, a1 = t.actor_endpoint(0, capacity=2), t.actor_endpoint(1, capacity=2)
+    a0._open(); a1._open()
+    for _ in range(2):
+        server.take(max_wait=0.05)                                 # accept both connections (one per take)
+    a0.post(np.full((3, 2), 1.0, np.float32), np.array([[1, 0, 1]] * 3, bool))
+    a1.post(np.full((2, 2), 2.0, np.float32), np.array([[0, 1, 1]] * 2, bool))
+    assert serve_once(server, lambda o, m: (_uniform_batch(o, m)[0], o[:, 0]), version=3, max_wait=0.5) == 5
+    (r0,), (r1,) = a0.wait(1.0), a1.wait(1.0)
+    assert r0.priors.shape == (3, 3) and np.allclose(r0.priors, [[0.5, 0, 0.5]] * 3) and np.all(r0.values == 1)
+    assert r1.priors.shape == (2, 3) and np.allclose(r1.priors, [[0, 0.5, 0.5]] * 2) and np.all(r1.values == 2)
+    assert r0.version == 3 and a0.in_flight == 0 and a1.in_flight == 0
+    assert r0.priors.flags.owndata                                 # the actor's copy outlives the scratch buffer
+    a0.close(); a1.close(); server.close(); t.close()
+
+
+def test_slots_request_views_live_until_the_next_take():
+    """The contract behind the zero-copy receive: a Request's arrays describe the staging row
+    they were received into, which the next ``take`` reuses."""
+    t = SlotTransport(1, Payload((2,), 2, 1))
+    server = t.server_endpoint(0); _bound(server)
+    ep = t.actor_endpoint(0, capacity=4)
+    ep.post(np.array([[1, 1]], np.uint8), np.ones((1, 2), bool))
+    server.take(max_wait=0.05)                                     # accept
+    (first,) = server.take(max_wait=0.5)
+    kept = first.obs.copy()
+    assert np.array_equal(first.obs, [[1, 1]])
+    ep.post(np.array([[2, 2]], np.uint8), np.ones((1, 2), bool))
+    (second,) = server.take(max_wait=0.5)
+    assert np.array_equal(second.obs, [[2, 2]]) and np.array_equal(first.obs, [[2, 2]])   # same row, overwritten
+    assert np.array_equal(kept, [[1, 1]])                                                 # the copy is yours
+    ep.close(); server.close(); t.close()
+
+
+def test_slots_server_refuses_an_actor_with_another_layout():
+    t = SlotTransport(1, Payload((2,), 2, 1))
+    server = t.server_endpoint(0); _bound(server)
+    other = SlotTransport(1, Payload((3,), 2, 1), addresses=t.addresses)   # same address, a different game
+    ep = other.actor_endpoint(0, capacity=1)
+    ep.post(np.zeros((1, 3), np.uint8), np.ones((1, 2), bool))
+    with pytest.raises(ValueError, match="expects"):
+        server.take(max_wait=0.5)
+    ep.close(); server.close(); t.close()
+
+
+def test_slots_round_is_bounded_by_the_staging_rows():
+    t = SlotTransport(1, Payload((2,), 2, 1), rows=2)
+    server = t.server_endpoint(0); _bound(server)
+    ep = t.actor_endpoint(0, capacity=3)
+    for k in range(3):
+        ep.post(np.array([[k, k]], np.uint8), np.ones((1, 2), bool))
+    server.take(max_wait=0.05)                                     # accept
+    assert [r.request_id for r in server.take(max_wait=0.5)] == [0, 1]      # two rows: the third waits
+    assert [r.request_id for r in server.take(max_wait=0.5)] == [2]
+    ep.close(); server.close(); t.close()

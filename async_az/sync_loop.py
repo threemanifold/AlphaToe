@@ -42,6 +42,7 @@ from .controller import Controller
 from .inference import InferenceServer, run_server_process
 from .params import ParameterStore
 from .replay_buffer import GameReplayBuffer, PrefetchSampler, ReplayClient, _fresh_arrays, run_replay_process
+from .payload import Payload
 from .transport import LocalTransport, make_transport
 
 
@@ -75,7 +76,7 @@ class SyncConfig:
     groups: int = 2                  # K: requests in flight per actor
     actors: int = 1                  # mp mode
     servers: int = 1                 # mp mode
-    transport: str = "queue"         # mp mode: "queue" or "socket" (see transport.py)
+    transport: str = "queue"         # mp mode: "queue", "socket" or "slots" (see transport.py)
     per_row: bool = False            # one state per forward pass (exact parity with the serial loop)
     prefetch: int = 2                # minibatch requests in flight (mp mode)
     max_wait: float = 0.002
@@ -221,7 +222,8 @@ class _MP:
         # semaphores by name only after they have imported, and Process.start() drops the
         # parent's own references to the arguments, so a local that goes out of scope here
         # would be unlinked before the child can open it.
-        self.transport = t = make_transport(cfg.transport, ctx, cfg.servers)
+        self.transport = t = make_transport(cfg.transport, ctx, cfg.servers,
+                                            payload=Payload.for_game(game, -(-cfg.games // cfg.groups)))
         self.cmd_queues = [ctx.Queue() for _ in range(cfg.actors)]
         self.stats_queue, self.ingest, self.stop = ctx.Queue(), ctx.Queue(), ctx.Event()
         self.eps = eps = [t.actor_endpoint(i, capacity=cfg.groups) for i in range(cfg.actors)]

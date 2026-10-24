@@ -42,6 +42,7 @@ from .params import ParameterStore
 from .probe import flatten, probe
 from .replay_buffer import run_replay_process
 from .stats import Snapshot, StatsLog
+from .payload import Payload
 from .transport import make_transport
 
 
@@ -84,7 +85,8 @@ class AsyncConfig:
     servers: int = 1
     games: int = 16                  # G per actor
     groups: int = 2                  # K per actor
-    transport: str = "queue"         # actor <-> server carrier: "queue" (one shared mp.Queue) or "socket" (per-pair)
+    transport: str = "queue"         # actor <-> server carrier: "queue" (one shared mp.Queue), "socket" (per-pair,
+                                     # pickled) or "slots" (per-pair, raw slot layout); see transport.py
     per_row: bool = False
     prefetch: int = 2
     max_wait: float = 0.002
@@ -101,6 +103,10 @@ class AsyncConfig:
     def controller_config(self) -> ControllerConfig:
         return ControllerConfig(self.replay_ratio, self.batch_size, self.max_version_lag,
                                 self.min_positions, self.max_owed_batches)
+
+    def payload(self, game) -> Payload:
+        """The slot layout: a request carries one group's states, at most ceil(G / K) of them."""
+        return Payload.for_game(game, -(-self.games // self.groups))
 
     def device_map(self) -> tuple[list[str], list[str]]:
         """``(learner devices, server devices)``, one entry per process."""
@@ -147,7 +153,7 @@ class _Runtime:
 
     def __init__(self, cfg: AsyncConfig, game, store: ParameterStore, ctx, t_start: float):
         self.cfg, self.store = cfg, store
-        self.transport = t = make_transport(cfg.transport, ctx, cfg.servers)
+        self.transport = t = make_transport(cfg.transport, ctx, cfg.servers, payload=cfg.payload(game))
         self.eps = eps = [t.actor_endpoint(i, capacity=cfg.groups) for i in range(cfg.actors)]
         self.ingest = ctx.Queue(maxsize=4 * cfg.actors * cfg.games)   # fills only when generation is braked
         self.reports = ctx.Queue()           # every child's snapshots, and the learners' messages, in order

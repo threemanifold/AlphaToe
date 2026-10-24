@@ -138,6 +138,21 @@ response = { actor_id, request_id, priors[n, A], values[n], version_start, versi
   requests later). Shared memory (actor-owned slot regions, small descriptors, zero copy
   on the host side) is a later optimisation behind the same interface, to be measured
   against the queue version. Multi-node: the same message over a socket.
+- Transport upgrade (2026-10-24, log in `docs/transport_upgrade.md`): uint8 observations
+  on the wire (step 1), one connection per (actor, server) pair over Unix or TCP sockets with
+  the server multiplexing by `connection.wait` (step 2, `SocketTransport`), and the slot
+  layout as the wire format (step 3, `SlotTransport`): a `Payload` spec built from the game's
+  shapes says where every byte of a request (header, n obs rows, n mask rows) and of a
+  response (header, priors, values) lives; the actor packs into one of its K slots and sends
+  the used prefix with `send_bytes`, the server receives with `recv_bytes_into` into a
+  preallocated staging region and hands out views valid until its next `take`; no pickling
+  or allocation on the hot path, and both ends check the payload signature in the handshake.
+  The endpoint interface is a `Protocol` (`post`/`drain`/`wait`, `take`/`reply`), so the
+  carriers are interchangeable by name (`transport="queue" | "socket" | "slots"`). The same
+  layout is the memory layout of the shared-memory carrier (step 4, colocated only: the
+  server reads the actor's region and only the header crosses the connection), and the
+  carrier can be chosen per (actor, server) pair, which is what makes colocated and
+  disaggregated topologies an address list rather than a design fork.
 
 ## Weight pickup
 
@@ -211,9 +226,10 @@ buffer process, parameter store with pull, controller, sync driver with the pari
 (step 4, done) → async driver, periodic metrics, steady-state benchmark, first async run
 (step 5, done) → monitoring: one ``Stats`` object per process with timed sections (step 6a,
 done) and a fixed probe over the snapshot log (step 6b, done) → learners as processes behind a
-parallel strategy (step 7a, done) → DDP on gloo, N learners (step 7b, done) → transport v2 (per-pair
-pipes, shared-memory payload; after discussion) → evaluator → push weights → compiled game core
-→ multi-node transport.
+parallel strategy (step 7a, done) → DDP on gloo, N learners (step 7b, done) → transport upgrade
+(uint8 wire, per-pair sockets, slot layout: done; shared-memory carrier, GPU staging, addresses
+as configuration: next) → Ray as the control plane → evaluator → push weights → compiled game
+core → multi-node experiments.
 
 ## Step 4 (2026-10-19): the loop rebuilt from the components
 

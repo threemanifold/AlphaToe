@@ -98,7 +98,7 @@ def main(argv=None):
         r.add_argument(f"--{k}", type=int)
     r.add_argument("--ratio", type=float)
     r.add_argument("--learners", type=int)
-    r.add_argument("--transport", choices=["queue", "socket"], default="queue", help="actor <-> server carrier")
+    r.add_argument("--transport", choices=["queue", "socket", "slots"], default="queue", help="actor <-> server carrier")
     r.add_argument("--backend", default="gloo", help="process group backend for 2+ learners (nccl on GPUs)")
     r.add_argument("--learner-devices", help="comma list, one per learner (default: cpu)")
     r.add_argument("--server-devices", help="comma list, one per server (default: cpu)")

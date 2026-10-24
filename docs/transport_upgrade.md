@@ -218,3 +218,56 @@ over 90 % idle in both runs and was never the limit. The pos/s and trained/s col
 `probe.jsonl` (run 4's row was rebuilt from its snapshots: both containers appended to the same
 file on the volume and the later commit won; the `note` field says so), snapshots in
 `checkpoints/gpu_probe_3`, `gpu_probe_4`. Cost: about $0.35 and $0.25.
+
+### Step 3: the slot layout as the wire format (2026-10-24)
+
+`async_az/payload.py` (`Payload`: obs shape and dtype, action size, `max_states` = ceil(G / K);
+request = 16 B header + n obs rows + n mask rows, response = header + n priors rows + n values;
+`pack_*` / `unpack_*` over any buffer, views made per message) and `SlotTransport` in
+`transport.py`: step 2's connections, `send_bytes` of the used prefix of one of the actor's K
+slots, `recv_bytes_into` a row of the server's preallocated staging region, views handed out
+(valid until the next `take`), responses packed the same way and copied out on the actor; the
+payload signature is checked in the handshake. The endpoint interface became a `Protocol`
+(`ActorEndpoint` / `ServerEndpoint`; the queue classes are `Queue*Endpoint`), so `serve_once`'s
+type now says what it means. `transport="slots"`; `"socket"` stays as the pickled reference.
+Suite 131 passed, slow learning test passed, sync parity holds on `slots`.
+
+Microbenchmark `--mode raw` (`send_bytes` / `recv_bytes_into`, no pickle), messages/s against
+step 2's pickled pipes: 11 680 B slot 1→1 163 648 (134 938), 8→1 165 121 (18 487), 8→2
+143 551 (150 673); 16 B header 8→2 143 786 (159 508 for 40 B descriptors). Raw and pickled
+pipes are the same within noise at 8→2: pickling 12 KB arrays was never the per-message floor,
+the wake-up and the two syscalls are (~7 µs per message either way).
+
+| config | mode | states/s step 2 → 3 | Δ | actor wait | server eval / io / idle | batch | rounds/s | trained/s |
+|---|---|---|---|---|---|---|---|---|
+| small | A | 81 290 → 82 654 | +2 % | 3 → 3 % | 18 / 79 / 2 → 19 / 78 / 2 % | 25 → 25 | 1 615 → 1 643 | – |
+| small | B | 71 269 → 68 986 | −3 % | 4 → 3 % | 23 / 72 / 4 → 23 / 71 / 5 % | 26 → 26 | 1 391 → 1 354 | 3 157 → 3 043 |
+| large | A | 35 872 → 37 476 | +4 % | 50 → 49 % | 92 / 8 / 0 → 93 / 7 / 0 % | 88 → 87 | 205 → 214 | – |
+| large | B | 33 482 → 33 222 | −1 % | 50 → 50 % | 91 / 8 / 0 → 92 / 7 / 0 % | 87 → 86 | 193 → 194 | 1 451 → 1 386 |
+| GPU, run 3 config | B | 83 051 → 82 613 | 0 % | 11 → 12 % | 58 / 31 / 1 → 62 / 25 / 1 % (reload 10 → 11) | 77 → 68 | 537 → 609 | 4 368 → 4 452 |
+
+(GPU row: Modal T4:4, 40 cores, 32 actors, 2 T4 servers, 1 T4 learner, 4.3 min, ~$0.35;
+`checkpoints/gpu_probe_5`.)
+
+Reading: no change in states/s anywhere, which the microbench had already said, and a
+correction to step 2's reading of the small net. Its 78 % server "io" is not per-message
+work: at 1 643 rounds/s per server with 1.05 requests per round, io is 0.47 ms per round for
+one receive, one concatenate and one send, far more than a message costs (7 µs); most of it is
+the server blocked in `wait` for the *next* request to arrive. That wait counts as io because
+`idle` is only charged to rounds where nothing arrives within `max_wait` (2 ms), and with
+inter-arrivals of 0.6 ms nothing ever misses. The small net has been actor-bound since step 2
+(actors 97 % work, servers starved), the large net is eval-bound (93 %), and the GPU box is
+actor-bound too (actors 88 % work, 2 580 states/s each against the 2 836 of the 8-actor run);
+the GPU servers show their new headroom as smaller batches (77 → 68) at more rounds (537 →
+609) and io 31 → 25 %, not as states/s. The step is kept because it is the layout steps 4
+and 5 need and it removes the server's per-message allocation (which matters once the staging
+region is pinned and feeds the device directly), not because it bought throughput.
+
+Two consequences for the plan. (1) The server's `io` section must be split into `wait`
+(blocked for the first request of a round) and `io` (receive, batch assembly, reply) before
+step 4 is measured, or the shared-memory carrier will be judged against a number that is
+mostly arrival latency. (2) No current configuration is bound by the server's per-message
+cost, so step 4 cannot show in states/s on any of them; it is measured for the server's io
+proper and for its effect on round latency (actor wait), and goes in only if that moves. The
+levers for throughput are elsewhere: actor CPU (the compiled game core), the servers' reloads
+on the GPU box (11 % at `publish_every` 20), and the latency hiding of K.

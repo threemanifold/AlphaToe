@@ -1,5 +1,6 @@
 """Step 4: the synchronous driver reproduces training.loop bit for bit (local and mp modes)."""
 import numpy as np
+import pytest
 import torch
 
 from async_az.sync_loop import SyncConfig, train_sync
@@ -30,11 +31,12 @@ def test_local_mode_matches_serial_loop(tmp_path):
     assert (tmp_path / "sync" / "params" / "v000003.pt").exists()
 
 
-def test_mp_mode_matches_local_mode(tmp_path):
+@pytest.mark.parametrize("transport", ["queue", "socket"])
+def test_mp_mode_matches_local_mode(tmp_path, transport):
     cfg = SyncConfig.from_train_config(TC, per_row=True, games=4, groups=2)
     net_l, m_l, buf_l = train_sync(cfg, mode="local", verbose=False)
-    cfg_mp = SyncConfig.from_train_config(TC, per_row=True, games=2, groups=1, actors=2, servers=1, prefetch=3,
-                                          out_dir=str(tmp_path / "mp"))
+    cfg_mp = SyncConfig.from_train_config(TC, per_row=True, games=2, groups=1, actors=2, servers=2, prefetch=3,
+                                          out_dir=str(tmp_path / "mp"), transport=transport)
     net_m, m_m, buf_m = train_sync(cfg_mp, mode="mp", verbose=False)
     _same_weights(net_m, net_l)
     for k in ("obs", "policy", "mask", "z", "versions"):

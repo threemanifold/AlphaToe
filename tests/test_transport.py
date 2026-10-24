@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from agents import MCTS, Node, UniformEvaluator
-from async_az.transport import InboxFull, LocalTransport, MPTransport, Response, serve_once
+from async_az.transport import InboxFull, LocalTransport, MPTransport, Response, SocketTransport, serve_once
 from games import make_game
 
 
@@ -145,3 +145,56 @@ def test_mp_transport_roundtrip_with_actor_processes():
         p.join(timeout=10)
     assert served == n_actors * n_requests * 2
     assert results == {i: True for i in range(n_actors)}
+
+
+def test_socket_transport_roundtrip_with_actor_processes():
+    """Step 2: per-pair connections; two servers in this process, three actors in their own."""
+    ctx = __import__("multiprocessing").get_context("spawn")
+    t = SocketTransport(2)
+    n_actors, n_requests = 3, 5
+    eps = [t.actor_endpoint(i, capacity=4) for i in range(n_actors)]
+    servers = [t.server_endpoint(0), t.server_endpoint(1)]
+    done_q = ctx.Queue()
+    procs = [ctx.Process(target=_actor_proc, args=(ep, n_requests, done_q)) for ep in eps]
+    for p in procs:
+        p.start()
+    served, results = 0, {}
+    while len(results) < n_actors:
+        for srv in servers:
+            served += serve_once(srv, lambda o, m: (_uniform_batch(o, m)[0], o[:, 0]), version=1, max_wait=0.02)
+        while True:
+            try:
+                aid, ok = done_q.get(block=False); results[aid] = ok
+            except Exception:
+                break
+    for p in procs:
+        p.join(timeout=10)
+    assert served == n_actors * n_requests * 2
+    assert results == {i: True for i in range(n_actors)}
+    assert all(s.actors == [0, 1, 2] for s in servers)      # every actor connected to every server
+    for s in servers:
+        s.close()
+    t.close()
+
+
+def test_socket_actor_posts_to_the_least_loaded_server():
+    t = SocketTransport(2)
+    servers = [t.server_endpoint(0), t.server_endpoint(1)]
+    for s in servers:
+        s.take(max_wait=0)                                   # bind before the actor connects
+    ep = t.actor_endpoint(7, capacity=8)
+    obs, mask = np.zeros((2, 3), np.uint8), np.ones((2, 4), bool)
+    r0, r1 = ep.post(obs, mask), ep.post(obs, mask)
+    assert ep.load == [1, 1]                                 # round-robin while tied
+    for s in servers:
+        s.take(max_wait=0.05)                                # accepts the connection (handshake)
+    reqs0 = servers[0].take(max_wait=0.05)
+    assert [r.request_id for r in reqs0] == [r0] and servers[0].actors == [7]
+    servers[0].reply([Response(7, r0, np.zeros((2, 4), np.float32), np.zeros(2, np.float32), 1)])
+    assert [r.request_id for r in ep.wait(timeout=1.0)] == [r0] and ep.load == [0, 1]
+    assert ep.post(obs, mask) == 2 and ep.load == [1, 1]     # the idle server gets the next one
+    assert ep.in_flight == 2
+    ep.close()
+    for s in servers:
+        s.close()
+    t.close()

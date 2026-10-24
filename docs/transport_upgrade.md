@@ -99,3 +99,37 @@ rate rose with throughput. The mean batch did not rise either, so the 64 KB pipe
 set it; arrival rate against the 2 ms round wait does. Both point at step 2: the cost is the
 message count through one lock, which only per-pair connections remove. Learner numbers
 unchanged (the budget sets its rate). Commit: see git log (step 1).
+
+### Step 2: pair connections (2026-10-24)
+
+`SocketTransport` in `async_az/transport.py`: the server listens at a Unix socket path, actors
+connect (retrying until it is up), one connection per (actor, server), single writer and
+reader each; the server multiplexes with `connection.wait` and accepts late actors inside
+`take`; the actor posts to the server with the fewest of its own requests in flight; 1 MB
+socket buffers. Messages still pickled. Selected with `transport="socket"` (async and sync
+configs, `--transport socket` on both runners); the queue transport stays the default and the
+reference. Sync-loop parity holds bit for bit on sockets with two servers.
+
+Microbenchmark, per-pair pipes (messages/s): uint8 request 1→1 134 938, 8→1 18 487 (one
+reader unpickling everything), 8→2 150 673; descriptors 8→1 159 508. Against the shared queue's
+11 677 / 9 366 for 8→1 / 8→2.
+
+| config | mode | states/s step 1 → 2 | Δ | vs baseline | actor wait | server eval / io / idle | batch | rounds/s | bottleneck |
+|---|---|---|---|---|---|---|---|---|---|
+| small | A | 54 340 → 81 290 | +50 % | +67 % | 39 → 3 % | 11 / 35 / 54 → 18 / 79 / 2 % | 46 → 25 | 588 → 1 615 | server (2 % idle), actors 3 % |
+| small | B | 47 218 → 71 269 | +51 % | +67 % | 42 → 4 % | 10 / 32 / 58 → 23 / 72 / 4 % | 47 → 26 | 504 → 1 391 | actor (4 %), servers 4 % |
+| large | A | 33 888 → 35 872 | +6 % | +27 % | 56 → 50 % | 85 / 13 / 2 → 92 / 8 / 0 % | 90 → 88 | 188 → 205 | server (0 % idle) |
+| large | B | 31 386 → 33 482 | +7 % | +36 % | 55 → 50 % | 85 / 12 / 2 → 91 / 8 / 0 % | 88 → 87 | 178 → 193 | server (0 % idle) |
+
+Reading. The bridge is gone: on the small net the actors' wait fell from 39 % to 3 % and the
+servers' idle from 54 % to 2 %, so both sides are now saturated at once, a balanced system,
+and states/s rose by half (two thirds over the baseline). What the servers do with their time
+is the next target: 79 % of it is `io`, i.e. per-message work (unpickling a request, pickling
+a response, the wait call) at 1 600 rounds/s, and only 18 % the forward pass. The mean batch
+halved (46 → 25) because requests now arrive as fast as the actors post them and the server
+drains what is there each round instead of accumulating behind a lock; more, smaller rounds
+is the right behaviour for latency and is why the actors stopped waiting. Step 3 (raw slot
+layout, no pickling) attacks the 79 %. The large net is now purely eval-bound (0 % idle, 92 %
+eval) and gained only what the queue had still been costing it (+6-7 %); it needs a faster
+forward (a GPU), not a faster transport. The learner followed the budget: 740 steps in the
+small window against 400.

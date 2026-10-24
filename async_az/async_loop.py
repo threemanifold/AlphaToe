@@ -42,7 +42,7 @@ from .params import ParameterStore
 from .probe import flatten, probe
 from .replay_buffer import run_replay_process
 from .stats import Snapshot, StatsLog
-from .transport import MPTransport
+from .transport import make_transport
 
 
 @dataclass
@@ -84,6 +84,7 @@ class AsyncConfig:
     servers: int = 1
     games: int = 16                  # G per actor
     groups: int = 2                  # K per actor
+    transport: str = "queue"         # actor <-> server carrier: "queue" (one shared mp.Queue) or "socket" (per-pair)
     per_row: bool = False
     prefetch: int = 2
     max_wait: float = 0.002
@@ -146,7 +147,7 @@ class _Runtime:
 
     def __init__(self, cfg: AsyncConfig, game, store: ParameterStore, ctx, t_start: float):
         self.cfg, self.store = cfg, store
-        self.transport = t = MPTransport(ctx)
+        self.transport = t = make_transport(cfg.transport, ctx, cfg.servers)
         self.eps = eps = [t.actor_endpoint(i, capacity=cfg.groups) for i in range(cfg.actors)]
         self.ingest = ctx.Queue(maxsize=4 * cfg.actors * cfg.games)   # fills only when generation is braked
         self.reports = ctx.Queue()           # every child's snapshots, and the learners' messages, in order
@@ -177,7 +178,7 @@ class _Runtime:
         self.actors = []
         self.procs = [*self.learners, self.replay]
         self.ready = self._wait_ready()
-        self.servers = [_spawn(ctx, server_devs[j], target=run_server_process, args=(t.server_endpoint(), None, self.stop),
+        self.servers = [_spawn(ctx, server_devs[j], target=run_server_process, args=(t.server_endpoint(j), None, self.stop),
                                kwargs=dict(max_wait=cfg.max_wait, per_row=cfg.per_row, store=store,
                                            slot=store.register_server(), max_version_lag=cfg.max_version_lag,
                                            report_queue=self.reports, report_every=cfg.report_every,
@@ -250,6 +251,7 @@ class _Runtime:
         time.sleep(0.2)              # let the last snapshots land
         self._closing = True
         self._collector.join(5)
+        self.transport.close()
 
 
 def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict], None] | None = None):

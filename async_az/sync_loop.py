@@ -42,7 +42,7 @@ from .controller import Controller
 from .inference import InferenceServer, run_server_process
 from .params import ParameterStore
 from .replay_buffer import GameReplayBuffer, PrefetchSampler, ReplayClient, _fresh_arrays, run_replay_process
-from .transport import LocalTransport, MPTransport
+from .transport import LocalTransport, make_transport
 
 
 @dataclass
@@ -75,6 +75,7 @@ class SyncConfig:
     groups: int = 2                  # K: requests in flight per actor
     actors: int = 1                  # mp mode
     servers: int = 1                 # mp mode
+    transport: str = "queue"         # mp mode: "queue" or "socket" (see transport.py)
     per_row: bool = False            # one state per forward pass (exact parity with the serial loop)
     prefetch: int = 2                # minibatch requests in flight (mp mode)
     max_wait: float = 0.002
@@ -220,7 +221,7 @@ class _MP:
         # semaphores by name only after they have imported, and Process.start() drops the
         # parent's own references to the arguments, so a local that goes out of scope here
         # would be unlinked before the child can open it.
-        self.transport = t = MPTransport(ctx)
+        self.transport = t = make_transport(cfg.transport, ctx, cfg.servers)
         self.cmd_queues = [ctx.Queue() for _ in range(cfg.actors)]
         self.stats_queue, self.ingest, self.stop = ctx.Queue(), ctx.Queue(), ctx.Event()
         self.eps = eps = [t.actor_endpoint(i, capacity=cfg.groups) for i in range(cfg.actors)]
@@ -230,10 +231,10 @@ class _MP:
         self.replay = ctx.Process(target=run_replay_process,
                                   args=(game.name, cfg.window * cfg.games_per_iter, cfg.augment, cfg.seed,
                                         self.ingest, [service_end], True))
-        self.servers = [ctx.Process(target=run_server_process, args=(t.server_endpoint(), None, self.stop),
+        self.servers = [ctx.Process(target=run_server_process, args=(t.server_endpoint(j), None, self.stop),
                                     kwargs=dict(max_wait=cfg.max_wait, per_row=cfg.per_row, store=store,
                                                 slot=store.register_server()))
-                        for _ in range(cfg.servers)]
+                        for j in range(cfg.servers)]
         self.actors = [ctx.Process(target=run_actor_process,
                                    args=(game.name, ep, cfg.actor_config(), cfg.seed * 1000 + i, None, self.ingest,
                                          self.stats_queue, self.cmd_queues[i]))

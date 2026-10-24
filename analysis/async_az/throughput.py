@@ -34,7 +34,7 @@ from async_az.actor import ActorConfig, run_actor_process
 from async_az.inference import run_server_process
 from async_az.probe import format_probe, probe
 from async_az.stats import StatsLog
-from async_az.transport import MPTransport
+from async_az.transport import MPTransport, SocketTransport
 from games import make_game
 from training.selfplay import play_selfplay_game
 
@@ -50,19 +50,22 @@ def serial(game, net, n_games, sims):
 
 
 def actor_run(game_name, path, n_games, sims, G, K, n_actors, n_servers, max_wait, threads, split=False,
-              steady=None):
+              steady=None, transport="queue"):
     """``n_servers`` server processes share one request queue (each sees every inbox).
     ``split``: one transport per server instead, actor i on server i % n_servers (diagnostic:
     fewer writers per queue; no load balancing). ``steady=(warmup, window)``: steady-state
     mode (see the module docstring); ``n_games`` is then ignored."""
     ctx = mp.get_context("spawn")
-    ts = [MPTransport(ctx) for _ in range(n_servers if split else 1)]
+    if transport == "socket":
+        ts = [SocketTransport(n_servers)]          # one address per server; the actor balances across them
+    else:
+        ts = [MPTransport(ctx) for _ in range(n_servers if split else 1)]
     cfg = ActorConfig(n_simulations=sims, games=G, groups=K)
     eps = [ts[i % len(ts)].actor_endpoint(i, capacity=K) for i in range(n_actors)]
     sink, stats_q, sstats_q, stop = ctx.Queue(), ctx.Queue(), ctx.Queue(), ctx.Event()
     stop_actors = ctx.Event()            # actors stop first, while the servers still drain the request queue
     reports = ctx.Queue() if steady else None
-    servers = [ctx.Process(target=run_server_process, args=(ts[j % len(ts)].server_endpoint(), path, stop),
+    servers = [ctx.Process(target=run_server_process, args=(ts[j % len(ts)].server_endpoint(j), path, stop),
                            kwargs=dict(max_wait=max_wait, threads=threads, stats_queue=sstats_q,
                                        report_queue=reports, report_every=0.5, server_id=j))
                for j in range(n_servers)]
@@ -153,6 +156,7 @@ def main(argv=None):
     ap.add_argument("--actors", type=int, default=1)
     ap.add_argument("--servers", type=int, default=1, help="inference server processes sharing the request queue")
     ap.add_argument("--split", action="store_true", help="one request queue per server (actors assigned round-robin)")
+    ap.add_argument("--transport", choices=["queue", "socket"], default="queue", help="see async_az.transport")
     ap.add_argument("--hidden", type=int, default=512); ap.add_argument("--layers", type=int, default=3)
     ap.add_argument("--max-wait", type=float, default=0.002)
     ap.add_argument("--server-threads", type=int, default=1)
@@ -173,7 +177,7 @@ def main(argv=None):
     for c in args.configs:
         G, K = (int(x) for x in c.split("x"))
         r = actor_run(args.game, str(path), args.games, args.sims, G, K, args.actors, args.servers,
-                      args.max_wait, args.server_threads, args.split, args.steady)
+                      args.max_wait, args.server_threads, args.split, args.steady, args.transport)
         n = r["games"] if args.steady else args.games * args.actors
         rows.append(dict(config=f"G{G}xK{K} actors{args.actors} servers{args.servers}{' split' if args.split else ''}", games_per_s=n / r["wall"], **r))
         print(f"G={G:3d} K={K:3d} A={args.actors} S={args.servers}{'s' if args.split else ' '}: {n} games {r['wall']:6.1f}s  {n / r['wall']:.3f} games/s  "

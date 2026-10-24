@@ -4,6 +4,7 @@ import multiprocessing as mp
 import time
 
 import numpy as np
+import pytest
 import torch
 
 from agents.network import make_net
@@ -172,10 +173,12 @@ def test_reporter_and_log_windows():
     assert Reporter(None, "x", 0).maybe(lambda: {}) is False      # disabled: no-op
 
 
-def test_async_driver_trains_and_reports(tmp_path):
+@pytest.mark.parametrize("transport", ["queue", "socket"])
+def test_async_driver_trains_and_reports(tmp_path, transport):
     cfg = AsyncConfig(game="tictactoe", n_simulations=10, hidden=16, n_layers=1, batch_size=16, window_games=60,
-                      replay_ratio=2.0, min_positions=50, publish_every=10, total_steps=60, actors=2, servers=1,
-                      games=4, groups=2, report_every=0.2, out_dir=str(tmp_path / "run"), ckpt_every=3)
+                      replay_ratio=2.0, min_positions=50, publish_every=10, total_steps=60, actors=2, servers=2,
+                      games=4, groups=2, report_every=0.2, out_dir=str(tmp_path / "run"), ckpt_every=3,
+                      transport=transport)
     net, m, log = train_async(cfg, verbose=False)
     assert [r["version"] for r in m] == list(range(1, 7)) and m[-1]["step"] == 60
     assert m[-1]["samples_consumed"] == 60 * 16
@@ -183,6 +186,7 @@ def test_async_driver_trains_and_reports(tmp_path):
     assert m[-1]["window_version_max"] <= 6 and m[-1]["sampled_age_mean"] >= 0
     assert {s.kind for s in log.snapshots} == {"actor", "server", "replay", "trainer"}
     assert sorted(log.ids("actor")) == [0, 1] and log.latest("actor", 0).final
+    assert sorted(log.ids("server")) == [0, 1] and all(log.latest("server", j).data["states"] > 0 for j in (0, 1))
     assert (tmp_path / "run" / "snapshots.jsonl").exists() and (tmp_path / "run" / "params" / "v000006.pt").exists()
     ck = tmp_path / "run" / "checkpoint"                      # a directory, written whole by the publisher
     run = json.loads((ck / "run.json").read_text())

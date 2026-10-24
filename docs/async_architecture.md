@@ -153,6 +153,14 @@ response = { actor_id, request_id, priors[n, A], values[n], version_start, versi
   server reads the actor's region and only the header crosses the connection), and the
   carrier can be chosen per (actor, server) pair, which is what makes colocated and
   disaggregated topologies an address list rather than a design fork.
+- GPU server staging (2026-10-24, transport step 5): on a CUDA device the inference server
+  gathers the round into pinned uint8/bool buffers, uploads them non-blocking, casts on the
+  device, and brings the outputs back into pinned float32 buffers with one synchronisation
+  (`Staging` in `inference.py`, `forward_masked` on the nets; `predict_batch` is unchanged for
+  CPU callers). 1.03 → 0.84 ms per round on a T4 at batch ~65. The loop is still sequential;
+  pipelining (upload round i+1 while round i computes) is the reserved follow-up these buffers
+  are for. The shared-memory carrier (step 4) is deferred: it saves only the socket copies, not
+  the message count, and does not interact with staging.
 
 ## Weight pickup
 
@@ -227,8 +235,8 @@ buffer process, parameter store with pull, controller, sync driver with the pari
 (step 5, done) → monitoring: one ``Stats`` object per process with timed sections (step 6a,
 done) and a fixed probe over the snapshot log (step 6b, done) → learners as processes behind a
 parallel strategy (step 7a, done) → DDP on gloo, N learners (step 7b, done) → transport upgrade
-(uint8 wire, per-pair sockets, slot layout: done; shared-memory carrier, GPU staging, addresses
-as configuration: next) → Ray as the control plane → evaluator → push weights → compiled game
+(uint8 wire, per-pair sockets, slot layout, honest server accounting, GPU pinned staging: done;
+shared-memory carrier deferred; addresses as configuration: next) → Ray as the control plane → evaluator → push weights → compiled game
 core → multi-node experiments.
 
 ## Step 4 (2026-10-19): the loop rebuilt from the components

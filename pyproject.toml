@@ -30,5 +30,6 @@ packages = ["games", "agents", "viz", "bandits", "scripts", "analysis", "trainin
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["slow: trains for real (minutes); excluded by default, run with -m slow"]
+markers = ["slow: trains for real (minutes); excluded by default, run with -m slow",
+           "gpu: needs CUDA; skipped without it (run on a GPU container)"]
 addopts = "-m 'not slow'"

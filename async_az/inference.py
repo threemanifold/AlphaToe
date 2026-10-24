@@ -23,7 +23,7 @@ import numpy as np
 
 from .params import ParameterStore, version_of
 from .stats import Reporter, Stats
-from .transport import ServerEndpoint, serve_once
+from .transport import Request, ServerEndpoint, serve_once
 
 # How a server's time is partitioned (see ``Stats``):
 #   eval      forward pass
@@ -35,6 +35,54 @@ from .transport import ServerEndpoint, serve_once
 #   version_lag_wait  refusing to serve while behind by more than max_version_lag (its reloads excluded)
 SERVER_SECTIONS = ("eval", "io", "idle", "reload", "version_lag_wait")
 SERVER_COUNTERS = ("rounds", "states", "reloads", "empty")
+
+
+class Staging:
+    """The GPU server's host buffers (transport step 5): the round's batch is gathered into
+    pinned uint8/bool input buffers, copied to the device in one non-blocking transfer each
+    and cast to float32 there, and the outputs come back into pinned float32 buffers with one
+    stream synchronisation; responses are packed from views of those (valid until the next
+    round). Removes the host-side float32 conversion (4x the bytes on the bus) and one of the
+    two synchronisations of ``predict_batch``; the buffers and the single sync point are what a
+    pipelined server (upload round i+1 while round i computes) will build on. Grows on demand.
+    ``pin=False`` is the same path on pageable memory (tests, CPU)."""
+
+    def __init__(self, device: str, pin: bool = True):
+        import torch
+        self._torch, self.device, self.pin = torch, torch.device(device), pin
+        self.capacity = 0
+        self._obs = self._mask = self._priors = self._values = None
+
+    def _ensure(self, n: int, obs_shape: tuple, obs_dtype, action_size: int) -> None:
+        if n <= self.capacity and self._obs is not None and self._obs.shape[1:] == obs_shape and self._obs.dtype == obs_dtype:
+            return
+        torch, cap = self._torch, max(n, 2 * self.capacity, 256)
+        mk = lambda shape, dtype: torch.empty(shape, dtype=dtype, pin_memory=self.pin)
+        self._obs, self._mask = mk((cap, *obs_shape), obs_dtype), mk((cap, action_size), torch.bool)
+        self._priors, self._values = mk((cap, action_size), torch.float32), mk((cap,), torch.float32)
+        self.capacity = cap
+
+    def gather(self, reqs: list[Request]) -> tuple[np.ndarray, np.ndarray]:
+        """Concatenate the requests' states into the pinned input buffers; returns views."""
+        n = sum(r.n for r in reqs)
+        first = reqs[0]
+        self._ensure(n, tuple(first.obs.shape[1:]), self._torch.from_numpy(first.obs[:0]).dtype, first.mask.shape[1])
+        obs, mask = self._obs.numpy()[:n], self._mask.numpy()[:n]
+        np.concatenate([r.obs for r in reqs], out=obs)
+        np.concatenate([r.mask for r in reqs], out=mask)
+        return obs, mask
+
+    def evaluate(self, net, n: int) -> tuple[np.ndarray, np.ndarray]:
+        """Forward the gathered batch of ``n`` states; returns views into the pinned outputs."""
+        torch, dev = self._torch, self.device
+        x = self._obs[:n].to(dev, non_blocking=True)
+        m = self._mask[:n].to(dev, non_blocking=True)
+        probs, values = net.forward_masked(x if x.dtype == torch.float32 else x.float(), m)
+        self._priors[:n].copy_(probs, non_blocking=True)
+        self._values[:n].copy_(values, non_blocking=True)
+        if dev.type == "cuda":
+            torch.cuda.current_stream(dev).synchronize()
+        return self._priors.numpy()[:n], self._values.numpy()[:n]
 
 
 class InferenceServer:
@@ -50,6 +98,7 @@ class InferenceServer:
         self.net.to(device).eval()
         self.stats = Stats(SERVER_SECTIONS, SERVER_COUNTERS)
         self._torch = torch
+        self.staging = Staging(device) if torch.device(device).type == "cuda" and not per_row else None
         self._report()
 
     def _evaluate(self, obs: np.ndarray, mask: np.ndarray):
@@ -57,6 +106,8 @@ class InferenceServer:
             if self.per_row:
                 out = [self.net.predict(o, m) for o, m in zip(obs, mask)]
                 priors, values = np.stack([p for p, _ in out]), np.array([v for _, v in out], dtype=np.float32)
+            elif self.staging is not None:
+                priors, values = self.staging.evaluate(self.net, len(obs))   # obs/mask are its gathered views
             else:
                 priors, values = self.net.predict_batch(obs, mask)
         self.stats.count("rounds")
@@ -66,7 +117,8 @@ class InferenceServer:
     def step(self) -> int:
         """One round; returns states served (0 if nothing was waiting within ``max_wait``)."""
         with self.stats.time("io") as sec:        # eval nests inside and is excluded from io
-            n = serve_once(self.ep, self._evaluate, self.version, self.max_requests, self.max_wait)
+            n = serve_once(self.ep, self._evaluate, self.version, self.max_requests, self.max_wait,
+                           **({"gather": self.staging.gather} if self.staging is not None else {}))
             if n == 0:
                 sec.rename("idle")
                 self.stats.count("empty")

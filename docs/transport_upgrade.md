@@ -304,3 +304,38 @@ would attack is 0.06 ms locally and 0.26 ms for 2.8 requests on a container vCPU
 is postponed. Rows in `probe.jsonl` (run 6 tagged in `note`), snapshots in
 `checkpoints/gpu_probe_6`; the run 6 snapshots still carry the blocked time under `t_wait`
 (the section was merged into idle right after), the probe sums it into idle.
+
+### Step 5: pinned staging on the GPU server (2026-10-24)
+
+Decision after the accounting fix: the shared-memory carrier (step 4) is deferred. It would
+save the socket copies of ~20 KB per request, a fraction of the 16 % server io on the GPU box
+and none of the message count, and it does not interact with GPU staging: with either carrier
+the batch has to be gathered from many actors' slots into one contiguous buffer. It stays in
+the design as the negotiated per-connection carrier (header says the slot, server reads it in
+place if it can attach the actor's region, inline otherwise), to be built when a colocated GPU
+node is actor-rich enough to make the servers' per-message cost the limit.
+
+Step 5 as built: `forward_masked(x, mask)` on the nets is the tensor-level inference and
+`predict_batch` its numpy wrapper (CPU path unchanged, bit for bit); `serve_once` takes a
+`gather` callable; on a CUDA device the inference server owns a `Staging`: pinned uint8/bool
+input buffers the round is gathered into, one non-blocking upload each, the float32 cast on
+the device, outputs copied non-blocking into pinned float32 buffers and one stream sync, with
+responses packed from views of those. Removes the host-side uint8 → float32 conversion (4× the
+bytes on the bus) and one of the two synchronisations. Grows on demand; `pin=False` runs the
+same path on pageable memory for the CPU tests. The loop shape is unchanged: pipelining
+(upload round i+1 while round i computes) is reserved for later and is what these buffers and
+the single sync point are for. `analysis/async_az/gpu_check.py` is the CUDA equivalence check
+and microbench for a GPU container (pytest is not in the image): staging == `predict_batch`
+to 1e-6, and 1.24 → 1.04 ms per gather + eval of 65 states on a T4 (4×2048 net) in isolation.
+
+| run (T4:4, 40 cores, 32 actors, 2 T4 servers, slots) | eval/round | batch | rounds/s | server eval / io / idle / reload | actor wait | states/s | trained/s |
+|---|---|---|---|---|---|---|---|
+| run 6, before | 1.03 ms | 67.8 | 609 | 63 / 16 / 10 / 11 % | 11 % | 82 481 | 3 974 |
+| run 7, pinned staging | 0.84 ms | 61.5 | 696 | 59 / 20 / 11 / 10 % | 10 % | 85 474 | 4 146 |
+
+Reading: the round's eval cost fell 18 % (1.03 → 0.84 ms at a slightly smaller batch; per state
+15.2 → 13.7 µs), the servers answer more rounds per second (609 → 696) with smaller batches,
+and states/s rose 3.6 % because the box is actor-bound (actors 90 % work, 10 % wait) and the
+faster round only shortens their wait a little. The servers' io share rose 16 → 20 % with the
+round count (per round it is unchanged, 0.27 ms), which is now the largest non-eval cost on
+the GPU box and what pipelining would take off the critical path. ~$0.35 + $0.03 for the check.

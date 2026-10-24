@@ -584,18 +584,23 @@ def make_transport(kind: str, ctx=None, n_servers: int = 1, payload: Payload | N
     raise ValueError(f"unknown transport {kind!r} ({' | '.join(TRANSPORTS)})")
 
 
+def gather(reqs: list[Request]) -> tuple[np.ndarray, np.ndarray]:
+    """The batch of a round: the requests' states concatenated (fresh arrays)."""
+    return np.concatenate([r.obs for r in reqs]), np.concatenate([r.mask for r in reqs])
+
+
 def serve_once(server: ServerEndpoint, evaluate_batch, version: int,
-               max_items: int = 1 << 30, max_wait: float = 0.0) -> int:
+               max_items: int = 1 << 30, max_wait: float = 0.0, gather=gather) -> int:
     """One server round: take waiting requests, evaluate them as a single batch, reply.
 
-    ``evaluate_batch(obs (B, *shape), mask (B, A)) -> (priors (B, A), values (B,))``.
-    Returns the number of states served (0 if nothing was waiting). This is the kernel the
-    inference server process loops over."""
+    ``gather(requests) -> (obs (B, *shape), mask (B, A))`` builds the batch (the default
+    concatenates into fresh arrays; the GPU server gathers into pinned buffers);
+    ``evaluate_batch(obs, mask) -> (priors (B, A), values (B,))``. Returns the number of
+    states served (0 if nothing was waiting). This is the kernel the inference server loops over."""
     reqs = server.take(max_items, max_wait)
     if not reqs:
         return 0
-    obs = np.concatenate([r.obs for r in reqs])
-    mask = np.concatenate([r.mask for r in reqs])
+    obs, mask = gather(reqs)
     priors, values = evaluate_batch(obs, mask)
     priors = np.asarray(priors, dtype=np.float32)
     values = np.asarray(values, dtype=np.float32)

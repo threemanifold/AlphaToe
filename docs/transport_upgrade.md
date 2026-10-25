@@ -597,3 +597,21 @@ host CPU pressure ~15 %. GPU stock of the cheap cards (A5000, 3090, L4) was LOW 
 the time; the REST catalog `GET api.runpod.io/v2/catalog/datacenters?include=GPU_AVAILABILITY`
 lists stock per datacenter. Next: the task YAML for the launcher (step 3) and a short 1-GPU
 run with resume (step 4).
+
+## RunPod via SkyPilot, steps 3-4: the launcher on a pod, resume on the volume (2026-10-25)
+
+`infra/sky/train_async.yaml` (workdir sync with `.skyignore`, `uv sync` with the cache on the
+volume, `AZ_OUT_DIR=/workspace`, `RUN`/`ARGS` task envs). Run `rp_test_1` on one L4 pod
+(6-vCPU quota, $0.59/h, ~20 min pod time ≈ $0.20): segment 1 `sky launch` with 4 actors G16,
+one server and the learner sharing the GPU, publish every 20 steps, arena every 5 versions
+(6 games at 100 sims vs 200-sim MCTS, uttt_10 it200 from the volume, self-gap 5), keep every
+5th + last 3; segment 2 `sky exec --resume` on the same pod. First launch to run start ~8 min,
+nearly all the first `uv sync` writing 5.7 GB of torch + CUDA libraries to the network volume;
+the resume launch started within a minute from the cache. Results pulled with
+`infra/sky/vol.sh sync`: 97 contiguous metrics rows, resumed at v47 (332 s elapsed; v46 ended
+at 302 s, ~30 s refill with G16), counters and losses continuous, final checkpoint v97 with
+`resumes` 1, 40 arena rows over 14 versions (mcts / reference / self), params pruned exactly
+to the rule (31 files, all measured versions kept). Throughput on this box: ~40k states/s and
+~145 pos/s from 4 actors, server-bound with batches of ~18 (one server sharing the L4 with the
+learner, 4 actors x 2 groups x 8 states: round overhead dominates at this size); actors ~23 %
+wait. A test box, not a throughput box. Pod torn down, API lists no pods.

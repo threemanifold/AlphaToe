@@ -38,6 +38,7 @@ from typing import Callable
 
 from games import make_game
 from .actor import ActorConfig, run_actor_process
+from .arena import ArenaConfig, run_arena_process
 from .controller import ControllerConfig
 from .inference import run_server_process
 from .learner import run_learner_process
@@ -99,6 +100,7 @@ class AsyncConfig:
     out_dir: str | None = None
     resume: bool = False             # continue from ``out_dir/checkpoint`` (see ``Resume``)
     fresh: bool = False              # start over in a used ``out_dir`` (its params, checkpoint and metrics are removed)
+    arena: ArenaConfig | None = None # the arena / pruning child (``arena.py``); needs ``out_dir``
     extra: dict = field(default_factory=dict)
 
     def actor_config(self) -> ActorConfig:
@@ -270,6 +272,11 @@ class _Runtime:
                         for j in range(cfg.servers)]
         # actor seeds: a resumed segment must not replay the first games' noise and sampling draws
         seed_base = cfg.seed * 1000 + (0 if resume is None else 1_000_003 * (resume.resumes + 1))
+        self.arena = None
+        if cfg.arena is not None:
+            self.arena = _process(ctx, target=run_arena_process, args=(cfg.out_dir, game.name, cfg.arena, self.stop),
+                                  name="arena")
+            self.arena.start()
         self.actors = [_process(ctx, target=run_actor_process,
                                    args=(game.name, ep, cfg.actor_config(), seed_base + i, None, self.ingest),
                                    kwargs=dict(stop_event=self.stop_actors, report_queue=self.reports,
@@ -278,7 +285,7 @@ class _Runtime:
         self.replay.start()
         for p in self.actors:
             p.start()
-        self.procs = [*self.learners, self.replay, *self.servers, *self.actors]
+        self.procs = [*self.learners, self.replay, *self.servers, *self.actors] + ([self.arena] if self.arena else [])
 
     def _collect(self) -> None:
         while not self._closing:
@@ -328,8 +335,8 @@ class _Runtime:
         for p in self.learners:
             p.join(30)
         self.stop_replay.set()
-        self.stop.set()
-        for p in [self.replay, *self.servers]:
+        self.stop.set()                      # servers and the arena (which terminates a match in progress)
+        for p in [self.replay, *self.servers] + ([self.arena] if self.arena else []):
             p.join(30)
         for p in self.procs:
             if p.is_alive():
@@ -383,6 +390,8 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
         raise ValueError("set total_steps and/or max_time")
     if cfg.learners > 1 and cfg.strategy == "single":
         raise ValueError("strategy 'single' is one learner; use 'ddp' (or leave strategy unset) for more")
+    if cfg.arena is not None and not cfg.out_dir:
+        raise ValueError("the arena needs out_dir (it reads params/ and writes arena.jsonl there)")
     game = make_game(cfg.game)
     out_dir = Path(cfg.out_dir) if cfg.out_dir else None
     resume: Resume | None = None
@@ -396,9 +405,9 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
             if not cfg.fresh:
                 raise FileExistsError(f"{out_dir} already holds a run; set resume=True (--resume) to continue it "
                                       "or fresh=True (--fresh) to start over")
-            for name in ("params", "checkpoint", "checkpoint.old", "checkpoint.tmp"):
+            for name in ("params", "checkpoint", "checkpoint.old", "checkpoint.tmp", "arena"):
                 shutil.rmtree(out_dir / name, ignore_errors=True)
-            for name in ("metrics.json", "snapshots.jsonl"):
+            for name in ("metrics.json", "snapshots.jsonl", "arena.jsonl"):
                 (out_dir / name).unlink(missing_ok=True)
         (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
     ctx = mp.get_context("spawn")

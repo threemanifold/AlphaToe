@@ -536,3 +536,25 @@ the 1.25 M-position window, store at v4503): versions 4501-4503 were dropped and
 the first cycle came 58 s after launch (loading the 832 MB window plus process start), losses,
 sampled age (~190), buffer size and the sample counters continued without a step, SIGTERM
 after two cycles left a checkpoint at v4503 with `resumes` = 1, no process left behind.
+
+## Arena and pruning as a child of the run (2026-10-25)
+
+`async_az/arena.py` replaces the standalone watcher. One child process of the driver (also
+runnable alone on a finished directory: `python -m async_az.arena --run NAME [--once]`) polls
+`params/latest` and, when due (`every_seconds` since the last measurement or `every_versions`
+since the last measured version, whichever first; 0 disables a trigger), plays the newest
+version against rollout MCTS (budget doubles after two saturated scores; replayed from the
+rows on resume), head-to-head against a reference checkpoint (`--arena-reference`, e.g. the
+previous champion) and against itself: the newest *measured* version at least `--arena-self-gap`
+older, always on disk. One row per (version, opponent) in `arena.jsonl` with `kind`
+mcts/reference/self and score = (W − L) / games. Matches run in subprocesses of the existing
+scripts (now with `--out`), in their own process group so a stop takes the pool workers along;
+the arena never touches the inference servers (decided: CPU child for now; later either a
+separate machine per measurement or an arena actor with pinned servers for nets that need
+batched inference, the seam being the two `play_*` functions). The same child prunes
+`params/` after every poll: measured versions, every `--keep-every`-th and the last
+`--keep-last` stay; `checkpoint/` is never touched. Smoke run through the launcher (ultimate,
+champion config, 150 s, arena every 3 versions with 4 games at 50 sims, reference uttt_10
+it200, self-gap 3, keep every 5 / last 3): v0 measured vs mcts and reference, v7 vs all three
+(self vs v0), params left {0, 5, 7, 10, 11, 12}, a match in progress at the close was ended
+with its workers. Six arena tests; suite 156 passed.

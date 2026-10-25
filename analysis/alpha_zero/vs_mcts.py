@@ -245,6 +245,7 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--workers", type=int, default=None, help="processes (default: AZ_WORKERS or all cores)")
     p.add_argument("--name", default=None, help="output file stem")
+    p.add_argument("--out", default=None, help="write the JSON here instead of plots/<name>.json, and no plot (the arena)")
     p.add_argument("--show", action="store_true")
     args = p.parse_args(argv)
 
@@ -262,13 +263,17 @@ def main(argv=None):
     stem = args.name or f"vs_{args.opponent}_{args.game}_{run_tag}_{args.mode}_g{args.games}"
     results = run_matches(args.game, specs, opponents, args.games, args.seed, args.workers)
 
-    (PLOTS / f"{stem}.json").write_text(json.dumps(
+    out_json = Path(args.out) if args.out else PLOTS / f"{stem}.json"
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(
         {"game": args.game, "games": args.games, "seed": args.seed, "mcts_rollouts": args.mcts_rollouts,
          "results": results}, indent=1))
     for r in results:
         vals = "  ".join(f"{m} {_metric(r, m):.2f}" for m in args.metric)
         print(f"  {r['agent_name']:>18} vs {r['opponent']:>14}:  W {r['wins']:>3}  D {r['draws']:>3}  L {r['losses']:>3}   {vals}")
 
+    if args.out:
+        return
     import matplotlib
     if not args.show:
         matplotlib.use("Agg")

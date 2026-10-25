@@ -558,3 +558,24 @@ champion config, 150 s, arena every 3 versions with 4 games at 50 sims, referenc
 it200, self-gap 3, keep every 5 / last 3): v0 measured vs mcts and reference, v7 vs all three
 (self vs v0), params left {0, 5, 7, 10, 11, 12}, a match in progress at the close was ended
 with its workers. Six arena tests; suite 156 passed.
+
+## Modal GPU dry run of resume + arena (2026-10-25, `gpu_resume_1`, T4:4 + 40 cores, ~9 min, ~$0.65)
+
+Two launches of `scripts.train_async` through `infra/modal_app.py --gpu` (`checkpoints/` root on
+the volume via `AZ_OUT_DIR`; learner cuda:0, 3 servers cuda:1-3; arena every 4 versions, 10
+games at 100 sims vs 200-sim MCTS, vs uttt_10 it200 on the volume, self-gap 4; keep every 2nd
++ last 3). Segment 1 (32 actors G96, 240 s): the first finished games appeared only after
+~200 s, so one version. Not slow: every actor ran 7.5k states/s from t = 20 s (235k states/s
+box-wide), but G games started together advance together, and at 400 sims a game is ~20k
+states, so the time to the first game is G x 20k / 7.5k s. Segment 2 (`--resume`, G48,
+max-time 520): resumed from v1 at 241 s elapsed, versions 2-3 at once from the owed budget,
+v4 after the ~110 s refill, then a version every ~3 s (33 steps/s, 170-190k states/s, learner
+~80 % idle), final checkpoint v29 with `resumes` = 1, arena rows for v4 and v27 (self: v27 beats
+v4 9-1-0; reference: 0-10 against the champion at 100 sims, as expected this early), params
+pruned to {even, 27, 28, 29}, clean exit and volume commit. One 60 s cycle (v27 -> v28) with
+the learner 97 % idle: the actors' game cohorts (all 32 actors restarted at the resume) finish
+in waves, so positions arrive in bursts until the cohorts desynchronise; a startup transient,
+seen in the laptop run too. Follow-ups: staggered game-slot starts in the actor (shorter
+time-to-first-game, no cohort waves, less work lost per resume); a `--report-every` flag (5 s
+snapshots are too coarse for 3 s cycles: the per-cycle probe is noisy); `ckpt_every` must be
+set for the box's version cadence (3 s here).

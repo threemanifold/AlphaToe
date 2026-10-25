@@ -1,0 +1,15 @@
+# Hello world: a one-GPU pod in the volume's datacenter, writes a line to the volume and exits.
+#   uv run sky launch -y -c az-hello infra/sky/hello.yaml && uv run sky down -y az-hello
+name: az-hello
+resources:
+  infra: runpod/RO/EU-RO-1
+  accelerators: [L4:1, RTX4090:1, RTXA5000:1]    # tried in order
+  autostop: {idle_minutes: 3, down: true}         # RunPod pods cannot be stopped, only torn down
+volumes:
+  /workspace: az-vol
+run: |
+  echo "host $(hostname)  nproc $(nproc)  $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader)"
+  df -h /workspace | tail -1
+  echo "hello from $(hostname) at $(date -u)" >> /workspace/hello.txt
+  cat /workspace/hello.txt
+  python3 --version; which uv || echo "no uv on the image"

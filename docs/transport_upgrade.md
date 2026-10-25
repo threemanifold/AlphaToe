@@ -579,3 +579,21 @@ seen in the laptop run too. Follow-ups: staggered game-slot starts in the actor 
 time-to-first-game, no cohort waves, less work lost per resume); a `--report-every` flag (5 s
 snapshots are too coarse for 3 s cycles: the per-cycle probe is noisy); `ckpt_every` must be
 set for the box's version cadence (3 s here).
+
+## RunPod via SkyPilot, steps 1-2 (2026-10-25)
+
+`skypilot[runpod]` 0.14.1 and the `runpod` SDK are in the `infra` extra; the key from `.env` is
+stored with `runpod config` (`~/.runpod/config.toml`), `sky check runpod` passes. Storage: a
+RunPod *network volume* (Secure Cloud only, one datacenter, attached at pod creation, mounts at
+`/workspace`, $0.07/GB-month) created by SkyPilot from `infra/sky/volume.yaml` (`az-vol`, 50 GiB,
+EU-RO-1; `infra: runpod/<country>/<datacenter>`), mounted by a task's `volumes:`; our code
+needs only `AZ_OUT_DIR=/workspace`. SkyPilot's RunPod backend cannot stop pods (tear down only;
+the volume keeps the state) and has no multi-node. Hello world (`infra/sky/hello.yaml`, L4,
+~10 min incl. checks, ~$0.10): launch to job done ~4 min; the pod is a container on a
+48-thread EPYC 9254 host with a cgroup quota of 5.1 CPUs (`RUNPOD_CPU_COUNT` 6, 62 GB RAM),
+`nproc` reports 1 and `os.cpu_count()` 48, so actor counts must come from the quota, not from
+either; a Python loop runs at ~60 % of the laptop's per-thread speed (3.10 vs 3.12 image);
+host CPU pressure ~15 %. GPU stock of the cheap cards (A5000, 3090, L4) was LOW everywhere at
+the time; the REST catalog `GET api.runpod.io/v2/catalog/datacenters?include=GPU_AVAILABILITY`
+lists stock per datacenter. Next: the task YAML for the launcher (step 3) and a short 1-GPU
+run with resume (step 4).

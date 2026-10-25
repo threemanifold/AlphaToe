@@ -1,0 +1,6 @@
+# RunPod network volume for the async runs (Secure Cloud only; pods must be in this datacenter).
+#   uv run sky volumes apply infra/sky/volume.yaml      uv run sky volumes ls      uv run sky volumes delete az-vol
+name: az-vol
+type: runpod-network-volume
+infra: runpod/RO/EU-RO-1     # <country>/<datacenter id>; standard volume tier, $0.07/GB-month
+size: 50Gi

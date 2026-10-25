@@ -1,0 +1,10 @@
+G=48 K=2 A=8 S=2 mlp 2x256
+window 60.0s:   68986 states/s   767.2 pos/s  15.55 games/s    2874 req/s    90 states/pos
+  actor   (x8): total  60.0s | wait    2.1s   3% | work   57.9s  97%
+  server  (x2): total  60.1s | eval   13.7s  23% | io   42.9s  71% | idle    2.9s   5% | reload    0.0s   0% | version_lag_wait    0.0s   0% | other    0.5s   1%
+                batch  25.5  rounds/s 1354  eval/round 0.17 ms  reloads 72
+  trainer (x1): total  60.3s | wait   52.0s  86% | train    8.3s  14%
+                steps 720 (11.94/s)  11.5 ms/step  batches 713 per rank  trained 3043 samples/s
+  replay  (x1): total  59.9s | sample    1.7s   3% | ingest    2.2s   4% | other   56.0s  94% | braked on   0.0s  0%
+                batches 712 (2.36 ms each)  ingested 929 games 45841 positions  buffer 74346  realized ratio 3.98  sampled age 33.9
+  bottleneck: actor (3% idle)

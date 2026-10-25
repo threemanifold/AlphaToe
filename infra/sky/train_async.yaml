@@ -1,0 +1,30 @@
+# The async launcher on a RunPod pod with the network volume (SkyPilot task).
+#
+#   uv run sky launch -y -c az infra/sky/train_async.yaml --env RUN=rp_test_1 --env ARGS="--max-time 300 ..."
+#   uv run sky exec az infra/sky/train_async.yaml --env RUN=rp_test_1 --env ARGS="--resume --max-time 600 ..."   # same pod
+#   uv run sky logs az            uv run sky down -y az            infra/sky/vol.sh ls checkpoints/rp_test_1/
+#
+# The repo is synced as the workdir (gitignored files stay home), `uv sync` builds the venv on the
+# pod with its cache on the volume (/workspace/.uv-cache: the CUDA torch wheel is fetched once),
+# and the launcher writes under AZ_OUT_DIR=/workspace, i.e. /workspace/checkpoints/<RUN>/ on the
+# volume. Size the actors by the pod's CPU quota (RUNPOD_CPU_COUNT), not by nproc or cpu_count.
+# RunPod pods cannot be stopped: autostop tears the pod down; the volume keeps the run.
+name: az-train
+resources:
+  infra: runpod/RO/EU-RO-1                       # the volume's datacenter
+  accelerators: [L4:1, RTXA5000:1, RTX4090:1]    # tried in order
+  autostop: {idle_minutes: 10, down: true}
+volumes:
+  /workspace: az-vol
+workdir: .
+envs:
+  RUN: rp_test
+  ARGS: "--max-time 300"
+setup: |
+  export UV_CACHE_DIR=/workspace/.uv-cache
+  uv sync --no-dev 2>&1 | tail -3
+  uv run python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')"
+run: |
+  export UV_CACHE_DIR=/workspace/.uv-cache AZ_OUT_DIR=/workspace PYTHONUNBUFFERED=1
+  echo "pod cpu quota: RUNPOD_CPU_COUNT=$RUNPOD_CPU_COUNT  gpu: $RUNPOD_GPU_NAME x$RUNPOD_GPU_COUNT  run: $RUN  args: $ARGS"
+  uv run python -m scripts.train_async --run "$RUN" $ARGS

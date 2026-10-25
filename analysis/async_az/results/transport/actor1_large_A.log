@@ -1,0 +1,7 @@
+G= 48 K=  2 A=8 S=2 : 388 games   60.0s  6.467 games/s   369.0 pos/s    38609 states/s  actor idle 76%  server idle/io/eval 1%/6%/93%  mean batch  92.7  requests 96513
+window 60.0s:   38609 states/s   369.0 pos/s   6.47 games/s    1609 req/s   105 states/pos
+  actor   (x8): total  60.0s | wait   45.6s  76% | work   14.4s  24%
+  server  (x2): total  60.3s | eval   55.9s  93% | io    3.9s   6% | idle    0.3s   1% | reload    0.0s   0% | version_lag_wait    0.0s   0% | other    0.2s   0%
+                batch  92.7  rounds/s  208  eval/round 4.45 ms  empty takes/s    0  reloads 0
+  bottleneck: server (1% idle)
+saved /Users/eyupsametbalkan/Desktop/repos/AlphaZero/analysis/async_az/plots/throughput_ultimate_s100_steady60_a8_srv2.json

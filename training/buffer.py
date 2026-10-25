@@ -53,6 +53,8 @@ class ReplayBuffer:
         self.n_sym = len(self.obs_perms) if augment else 1
         self._blocks: deque[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = deque(maxlen=window)
         self._cache: tuple | None = None   # concatenated view, rebuilt lazily after add_iteration
+        self._samples_since_add = 0
+        self.last_idx: np.ndarray | None = None   # positions drawn by the last sample() (for lag accounting)
 
     # ---------------------------------------------------------------- writing
     def add_iteration(self, samples: list[Sample]) -> None:
@@ -64,12 +66,37 @@ class ReplayBuffer:
         z = np.array([s.value for s in samples], dtype=np.float32)
         self._blocks.append((obs, pol, mask, z))
         self._cache = None
+        self._samples_since_add = 0
 
     # ---------------------------------------------------------------- reading
     def _all(self):
         if self._cache is None:
             self._cache = tuple(np.concatenate([b[i] for b in self._blocks]) for i in range(4))
         return self._cache
+
+    def _gather(self, idx: np.ndarray):
+        """Rows ``idx`` (flat indices in storage order) of the four arrays.
+
+        Uses the concatenated cache when it exists or when the buffer has been sampled a few
+        times without an insertion (the serial loop: one concatenation per iteration). When
+        games arrive between samples (the async replay process) the cache would be rebuilt for
+        every batch, O(buffer) per sample, so the rows are gathered block by block instead."""
+        if self._cache is None and self._samples_since_add >= 4:
+            self._all()
+        if self._cache is not None:
+            return tuple(a[idx] for a in self._cache)
+        blocks = list(self._blocks)
+        sizes = np.fromiter((len(b[3]) for b in blocks), dtype=np.int64, count=len(blocks))
+        ends = np.cumsum(sizes)
+        blk = np.searchsorted(ends, idx, side="right")
+        local = idx - (ends[blk] - sizes[blk])
+        out = [np.empty((len(idx), *blocks[0][a].shape[1:]), blocks[0][a].dtype) for a in range(4)]
+        for b in np.unique(blk):
+            sel = np.flatnonzero(blk == b)
+            rows = local[sel]
+            for a in range(4):
+                out[a][sel] = blocks[b][a][rows]
+        return tuple(out)
 
     def __len__(self) -> int:
         """Distinct positions in the window (symmetric copies are not counted)."""
@@ -90,17 +117,18 @@ class ReplayBuffer:
     def sample(self, batch_size: int, rng: np.random.Generator):
         """A minibatch (obs float32 (B, *obs_shape), policy float32, mask bool, z float32), each
         position under a random symmetry when ``augment`` is on."""
-        obs, pol, mask, z = self._all()
-        n = len(z)
+        n = len(self)
         idx = rng.integers(0, n, size=batch_size)   # with replacement; the batch is never capped by n
-        o, p, m = obs[idx], pol[idx], mask[idx]
+        self.last_idx = idx
+        self._samples_since_add += 1
+        o, p, m, z = self._gather(idx)
         if self.augment:
             k = rng.integers(0, self.n_sym, size=len(idx))
             rows = np.arange(len(idx))[:, None]
             o = o[rows, self.obs_perms[k]]
             p = p[rows, self.act_perms[k]]
             m = m[rows, self.act_perms[k]]
-        return (o.reshape(len(idx), *self.obs_shape).astype(np.float32), p.astype(np.float32), m, z[idx])
+        return (o.reshape(len(idx), *self.obs_shape).astype(np.float32), p.astype(np.float32), m, z)
 
     def arrays(self):
         """Raw (un-augmented) contents: obs float32 (N, *obs_shape), policy float32, mask, z."""
@@ -124,3 +152,4 @@ class ReplayBuffer:
                                  np.asarray(st["mask"][sl]), np.asarray(st["z"][sl])))
             start += n
         self._cache = None
+        self._samples_since_add = 0

@@ -14,6 +14,8 @@ dependencies = [
 dev = ["pytest>=8"]
 infra = [
     "modal>=1.6.2",
+    "runpod>=1.6.1",
+    "skypilot[runpod]>=0.10",
 ]
 
 [project.scripts]
@@ -26,7 +28,10 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["games", "agents", "viz", "bandits", "scripts", "analysis", "training"]
+packages = ["games", "agents", "viz", "bandits", "scripts", "analysis", "training", "async_az"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: trains for real (minutes); excluded by default, run with -m slow",
+           "gpu: needs CUDA; skipped without it (run on a GPU container)"]
+addopts = "-m 'not slow'"

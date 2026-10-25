@@ -41,17 +41,26 @@ class _PolicyValueBase(nn.Module):
 
     config: dict[str, Any]
 
-    # ---- numpy-facing inference -----------------------------------------
+    # ---- inference ---------------------------------------------------------
     @torch.no_grad()
-    def predict_batch(self, obs: np.ndarray, masks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """``obs`` (B, *obs_shape), ``masks`` (B, A) bool -> (priors (B, A), values (B,))."""
+    def forward_masked(self, x: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Tensor-level inference: ``x`` (B, *obs_shape) float32 and ``mask`` (B, A) bool on the net's
+        device -> (priors (B, A), values (B,)) tensors on that device. No host transfer; the caller
+        owns the copies (``predict_batch`` for numpy callers, the GPU server's pinned buffers)."""
         was_training = self.training
         self.eval()
-        logits, values = self(torch.as_tensor(obs, dtype=torch.float32))
-        probs = masked_log_softmax(logits, torch.as_tensor(masks, dtype=torch.bool)).exp()
+        logits, values = self(x)
+        probs = masked_log_softmax(logits, mask).exp()
         if was_training:
             self.train()
-        return probs.numpy(), values.numpy()
+        return probs, values
+
+    def predict_batch(self, obs: np.ndarray, masks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``obs`` (B, *obs_shape), ``masks`` (B, A) bool -> (priors (B, A), values (B,)) as numpy."""
+        dev = next(self.parameters()).device          # wherever the net lives (a CPU-only caller never notices)
+        probs, values = self.forward_masked(torch.as_tensor(obs, dtype=torch.float32, device=dev),
+                                            torch.as_tensor(masks, dtype=torch.bool, device=dev))
+        return probs.cpu().numpy(), values.cpu().numpy()
 
     def predict(self, obs: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, float]:
         priors, values = self.predict_batch(obs[None], mask[None])

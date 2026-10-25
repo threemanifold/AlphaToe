@@ -80,8 +80,9 @@ def draw_tree(game: Game, root: Node, max_depth: int = 3, top_k: int = 4, ax=Non
         color = cmap(0.5 + 0.5 * q_root) if node.visit_count else "#dddddd"
         ax.add_patch(FancyBboxPatch((x - 0.45, depth - 0.28), 0.9, 0.56, boxstyle="round,pad=0.02",
                                     fc=color, ec="k", lw=0.6, alpha=0.9, zorder=2))
-        who = symbol(-node.state.player)  # the player who made move `a`
-        tag = "T " if node.is_terminal else ""
+        who = symbol(parent.state.player)  # the player who made move `a`
+        child_state = node.state if node.state is not None else game.next_state(parent.state, a)  # unvisited: no state yet
+        tag = "T " if child_state.is_terminal else ""
         ax.text(x, depth, f"{tag}{who}:{game.action_to_str(a)}\nN={node.visit_count} Q={q_parent:+.2f}\nP={node.prior:.2f}",
                 ha="center", va="center", fontsize=7, zorder=3)
     ax.set_title(title or f"MCTS tree, {root.visit_count} simulations (top {top_k} per node, depth {max_depth}); colour = Q for {symbol(mover)}",

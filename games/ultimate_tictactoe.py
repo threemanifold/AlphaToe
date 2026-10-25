@@ -101,22 +101,20 @@ class UltimateTicTacToe(Game):
 
     def board_grid(self, state: UltimateState) -> np.ndarray:
         """81 cells as a (9, 9) array in global row/col coordinates."""
-        g = np.zeros((9, 9), dtype=np.int8)
-        for a, v in enumerate(state.board):
-            g[self.action_to_rc(a)] = v
-        return g
+        return np.array(state.board, dtype=np.int8)[_CELL_TO_ACTION].reshape(9, 9)
 
     # ---- network interface -----------------------------------------------
     def encode(self, state: UltimateState) -> np.ndarray:
+        # Everything is a gather through the precomputed action <-> global-cell maps below: no
+        # per-cell Python, no kron (the per-call overhead of numpy on 81 elements is the whole
+        # cost here, so the number of calls is what matters). 8 us vs 30 us for the loop version.
         p = state.player
-        g = self.board_grid(state).astype(np.float32) * p
-        macro = np.asarray(state.macro).reshape(3, 3)
-        mine = np.kron((macro == p).astype(np.float32), np.ones((3, 3), np.float32))
-        theirs = np.kron((macro == -p).astype(np.float32), np.ones((3, 3), np.float32))
-        legal = np.zeros((9, 9), np.float32)
-        for a in self.legal_actions(state):
-            legal[self.action_to_rc(a)] = 1.0
-        return np.stack([(g == 1), (g == -1), mine, theirs, legal]).astype(np.float32)
+        board = np.array(state.board, dtype=np.int8)[_CELL_TO_ACTION] * p      # my stones +1, in global order
+        macro = np.array(state.macro, dtype=np.int8)[_MACRO_OF_CELL]           # each cell's macro value
+        legal = np.zeros(81, dtype=np.bool_)
+        legal[self.legal_actions(state)] = True
+        planes = np.stack([board == 1, board == -1, macro == p, macro == -p, legal[_CELL_TO_ACTION]])
+        return planes.reshape(5, 9, 9).astype(np.float32)
 
     def symmetries(self, obs, policy):
         # Apply the same D4 symmetry to the macro layout and to every local
@@ -164,3 +162,16 @@ class UltimateTicTacToe(Game):
             b, c = t.split("/")
             return int(b) * 9 + int(c)
         return int(t)
+
+
+def _rc_of(action: int) -> tuple[int, int]:
+    b, c = divmod(action, 9)
+    return 3 * (b // 3) + c // 3, 3 * (b % 3) + c % 3
+
+
+# global cell index (row * 9 + col) -> action, and -> the local board the cell belongs to
+_CELL_TO_ACTION = np.empty(81, dtype=np.intp)
+for _a in range(81):
+    _r, _c = _rc_of(_a)
+    _CELL_TO_ACTION[_r * 9 + _c] = _a
+_MACRO_OF_CELL = _CELL_TO_ACTION // 9

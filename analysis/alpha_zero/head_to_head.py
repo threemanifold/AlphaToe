@@ -67,6 +67,7 @@ def main(argv=None):
     ap.add_argument("--temp-moves", type=int, default=0,
                     help="sample the first N plies from the visit counts (temperature 1); 0 = greedy throughout")
     ap.add_argument("--workers", type=int, default=None)
+    ap.add_argument("--out", default=None, help="write the JSON here instead of plots/h2h_...json (the arena)")
     args = ap.parse_args(argv)
     sa, sb = args.sims_a or args.sims, args.sims_b or args.sims
     workers = args.workers or int(os.environ.get("AZ_WORKERS") or 0) or os.cpu_count()
@@ -84,7 +85,8 @@ def main(argv=None):
           f"score {score:.2f} (A's view, SE ~{(0.5 / n ** 0.5):.2f})  in {time.time() - t0:.0f}s")
     PLOTS.mkdir(parents=True, exist_ok=True)
     stem = f"h2h_{args.game}_{Path(args.a).parent.name}_{Path(args.a).stem}_vs_{Path(args.b).parent.name}_{Path(args.b).stem}_g{n}"
-    out = PLOTS / (stem + (f"_t{args.temp_moves}" if args.temp_moves else "") + ".json")
+    out = Path(args.out) if args.out else PLOTS / (stem + (f"_t{args.temp_moves}" if args.temp_moves else "") + ".json")
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({**vars(args), **tally, "score_a": score}, indent=1))
     print("saved", out)
 

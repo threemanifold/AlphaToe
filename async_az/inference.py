@@ -1,0 +1,203 @@
+"""
+Inference server (step 3): loops over ``serve_once`` with a policy-value network.
+
+Takes whatever requests are waiting (up to ``max_requests``, waiting at most ``max_wait`` s
+for the first), evaluates them as one batch, replies with the weight ``version``. Never
+waits on an actor. ``device`` is a parameter; CPU for now.
+
+Weights: ``load(path)`` takes the version from inside the file (a ``ParameterStore`` wrote
+it); with a ``store``, ``maybe_reload()`` runs between rounds and pulls a newer version at
+that batch boundary, then reports what it serves in its store ``slot``.
+
+Generation bound (step 5): with ``max_version_lag`` the server refuses to answer while it is
+more than that many versions behind the store's newest, retrying the load until it has caught
+up; its actors then block on their inboxes. Because every round boundary pulls, the bound is
+only ever hit when a load fails or is slow; the brake that matters when the *trainer* is the
+slow side is the replay process's owed cap (see ``controller.py``).
+"""
+from __future__ import annotations
+
+import time
+
+import numpy as np
+
+from .params import ParameterStore, version_of
+from .stats import Reporter, Stats
+from .transport import Request, ServerEndpoint, serve_once
+
+# How a server's time is partitioned (see ``Stats``):
+#   eval      forward pass
+#   io        rest of a non-empty round: receive + batch assembly + reply (the per-message work)
+#   idle      blocked in take before the first request arrived, whether one did (the rest of
+#             that round is io) or not (an ``empty`` take). Starvation, independent of max_wait:
+#             the actors are not posting fast enough to keep the server busy.
+#   reload    loading a newer version from the store
+#   version_lag_wait  refusing to serve while behind by more than max_version_lag (its reloads excluded)
+SERVER_SECTIONS = ("eval", "io", "idle", "reload", "version_lag_wait")
+SERVER_COUNTERS = ("rounds", "states", "reloads", "empty")
+
+
+class Staging:
+    """The GPU server's host buffers (transport step 5): the round's batch is gathered into
+    pinned uint8/bool input buffers, copied to the device in one non-blocking transfer each
+    and cast to float32 there, and the outputs come back into pinned float32 buffers with one
+    stream synchronisation; responses are packed from views of those (valid until the next
+    round). Removes the host-side float32 conversion (4x the bytes on the bus) and one of the
+    two synchronisations of ``predict_batch``; the buffers and the single sync point are what a
+    pipelined server (upload round i+1 while round i computes) will build on. Grows on demand.
+    ``pin=False`` is the same path on pageable memory (tests, CPU)."""
+
+    def __init__(self, device: str, pin: bool = True):
+        import torch
+        self._torch, self.device, self.pin = torch, torch.device(device), pin
+        self.capacity = 0
+        self._obs = self._mask = self._priors = self._values = None
+
+    def _ensure(self, n: int, obs_shape: tuple, obs_dtype, action_size: int) -> None:
+        if n <= self.capacity and self._obs is not None and self._obs.shape[1:] == obs_shape and self._obs.dtype == obs_dtype:
+            return
+        torch, cap = self._torch, max(n, 2 * self.capacity, 256)
+        mk = lambda shape, dtype: torch.empty(shape, dtype=dtype, pin_memory=self.pin)
+        self._obs, self._mask = mk((cap, *obs_shape), obs_dtype), mk((cap, action_size), torch.bool)
+        self._priors, self._values = mk((cap, action_size), torch.float32), mk((cap,), torch.float32)
+        self.capacity = cap
+
+    def gather(self, reqs: list[Request]) -> tuple[np.ndarray, np.ndarray]:
+        """Concatenate the requests' states into the pinned input buffers; returns views."""
+        n = sum(r.n for r in reqs)
+        first = reqs[0]
+        self._ensure(n, tuple(first.obs.shape[1:]), self._torch.from_numpy(first.obs[:0]).dtype, first.mask.shape[1])
+        obs, mask = self._obs.numpy()[:n], self._mask.numpy()[:n]
+        np.concatenate([r.obs for r in reqs], out=obs)
+        np.concatenate([r.mask for r in reqs], out=mask)
+        return obs, mask
+
+    def evaluate(self, net, n: int) -> tuple[np.ndarray, np.ndarray]:
+        """Forward the gathered batch of ``n`` states; returns views into the pinned outputs."""
+        torch, dev = self._torch, self.device
+        x = self._obs[:n].to(dev, non_blocking=True)
+        m = self._mask[:n].to(dev, non_blocking=True)
+        probs, values = net.forward_masked(x if x.dtype == torch.float32 else x.float(), m)
+        self._priors[:n].copy_(probs, non_blocking=True)
+        self._values[:n].copy_(values, non_blocking=True)
+        if dev.type == "cuda":
+            torch.cuda.current_stream(dev).synchronize()
+        return self._priors.numpy()[:n], self._values.numpy()[:n]
+
+
+class InferenceServer:
+    def __init__(self, endpoint: ServerEndpoint, net, version: int = 0, max_requests: int = 64,
+                 max_wait: float = 0.002, device: str = "cpu", per_row: bool = False,
+                 store: ParameterStore | None = None, slot: int | None = None,
+                 max_version_lag: int | None = None):
+        import torch
+        self.ep, self.net, self.version = endpoint, net, version
+        self.max_requests, self.max_wait, self.device = max_requests, max_wait, device
+        self.per_row = per_row  # evaluate one state at a time (bit-identical to the serial evaluator; tests)
+        self.store, self.slot, self.max_version_lag = store, slot, max_version_lag
+        self.net.to(device).eval()
+        self.stats = Stats(SERVER_SECTIONS, SERVER_COUNTERS)
+        self._torch = torch
+        self.staging = Staging(device) if torch.device(device).type == "cuda" and not per_row else None
+        self._report()
+
+    def _evaluate(self, obs: np.ndarray, mask: np.ndarray):
+        with self.stats.time("eval"):
+            if self.per_row:
+                out = [self.net.predict(o, m) for o, m in zip(obs, mask)]
+                priors, values = np.stack([p for p, _ in out]), np.array([v for _, v in out], dtype=np.float32)
+            elif self.staging is not None:
+                priors, values = self.staging.evaluate(self.net, len(obs))   # obs/mask are its gathered views
+            else:
+                priors, values = self.net.predict_batch(obs, mask)
+        self.stats.count("rounds")
+        self.stats.count("states", len(obs))
+        return priors, values
+
+    def step(self) -> int:
+        """One round; returns states served (0 if nothing was waiting within ``max_wait``)."""
+        with self.stats.time("io") as sec:        # eval nests inside and is excluded from io
+            n = serve_once(self.ep, self._evaluate, self.version, self.max_requests, self.max_wait,
+                           **({"gather": self.staging.gather} if self.staging is not None else {}))
+            if n == 0:
+                sec.rename("idle")
+                self.stats.count("empty")
+        if n:
+            self.stats.shift("io", "idle", self.ep.waited)   # blocked before the first request: starvation, not io
+        return n
+
+    def serve(self, stop, reporter: Reporter | None = None) -> Stats:
+        """Rounds until ``stop()``; ``reporter`` (optional) emits a snapshot every period."""
+        rep = reporter or Reporter(None, "server", 0)
+        with self.stats.run():
+            while not stop():
+                rep.maybe(self.snapshot)
+                self.maybe_reload()
+                self.wait_version_lag_bound(stop)
+                self.step()
+        rep.final(self.snapshot)
+        return self.stats
+
+    def snapshot(self) -> dict:
+        d = self.stats.snapshot()
+        d["version"] = self.version
+        return d
+
+    # ------------------------------------------------------------- weights
+    def load(self, path: str) -> int:
+        """Swap in the weights at ``path``; the version comes from the file."""
+        from agents.network import PolicyValueNet
+        net = PolicyValueNet.load(path)
+        self.version = version_of(net)
+        self.net = net.to(self.device).eval()
+        self._report()
+        return self.version
+
+    def maybe_reload(self) -> bool:
+        """Pull: load the store's newest version if it is newer than ours (batch boundary)."""
+        if self.store is None or self.store.version <= self.version:
+            return False
+        with self.stats.time("reload"):
+            self.load(str(self.store.path(self.store.version)))
+        self.stats.count("reloads")
+        return True
+
+    def behind(self) -> int:
+        """Versions between the store's newest and what we serve (0 without a store)."""
+        return max(0, self.store.version - self.version) if self.store is not None else 0
+
+    def wait_version_lag_bound(self, stop, poll: float = 0.01) -> None:
+        """Generation bound: refuse to serve while more than ``max_version_lag`` behind."""
+        if self.max_version_lag is None:
+            return
+        with self.stats.time("version_lag_wait"):         # the reloads it triggers are booked as reload
+            while self.behind() > self.max_version_lag and not stop():
+                if not self.maybe_reload():
+                    time.sleep(poll)
+
+    def _report(self) -> None:
+        if self.store is not None and self.slot is not None:
+            self.store.report_loaded(self.slot, self.version)
+
+
+def run_server_process(endpoint: ServerEndpoint, net_path: str | None, stop_event, max_requests: int = 64,
+                       max_wait: float = 0.002, device: str = "cpu", threads: int = 1,
+                       per_row: bool = False, version: int = 0, stats_queue=None,
+                       store: ParameterStore | None = None, slot: int | None = None,
+                       max_version_lag: int | None = None, report_queue=None, report_every: float = 1.0,
+                       server_id: int = 0):
+    """Process entry point. Weights from ``net_path`` (version ``version``) or, with a ``store``
+    and no path, the store's newest version; the store is polled between rounds either way.
+    ``stats_queue`` gets the final stats snapshot; ``report_queue`` periodic ``Snapshot``s."""
+    import torch
+    torch.set_num_threads(threads)
+    from agents.network import PolicyValueNet
+    if net_path is None:
+        net, version = store.load()
+    else:
+        net = PolicyValueNet.load(net_path)
+    server = InferenceServer(endpoint, net, version, max_requests, max_wait, device, per_row, store, slot,
+                             max_version_lag)
+    stats = server.serve(stop_event.is_set, Reporter(report_queue, "server", server_id, report_every))
+    if stats_queue is not None:
+        stats_queue.put(stats.snapshot())

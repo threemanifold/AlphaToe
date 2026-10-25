@@ -1,0 +1,12 @@
+# What `workdir: .` does not sync to a SkyPilot cluster (used instead of .gitignore when present)
+.git/
+.venv/
+.env
+checkpoints/
+webapp/node_modules/
+webapp/dist/
+**/plots/
+**/datasets/
+**/__pycache__/
+.pytest_cache/
+analysis/async_az/results/report.html

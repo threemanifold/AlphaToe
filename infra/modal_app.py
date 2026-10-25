@@ -15,6 +15,18 @@ the source packages are mounted on every run, so code changes need no rebuild.
 
 Resources are set with environment variables on the *local* side at launch time:
     MODAL_CPU=32 MODAL_MEM_GB=16 MODAL_TIMEOUT_H=12 uv run modal run --detach infra/modal_app.py --cmd "..."
+
+Modal caps a container at 40 physical cores (``MODAL_CPU=48`` is rejected at creation, free);
+``cpu`` counts physical cores, two vCPUs each, at ~$0.047 per core-hour.
+
+GPU runs (``--gpu``) use a second image with the CUDA torch wheel and ``MODAL_GPU`` (``"T4:4"`` =
+four T4s in one container). The async system assigns GPUs to processes itself through its device
+map, so the whole system runs in that one container; the probe of the async system on 4 GPUs:
+    MODAL_GPU=T4:4 MODAL_CPU=16 MODAL_TIMEOUT_H=0.5 uv run modal run infra/modal_app.py --gpu --wait --cmd \
+      "analysis.async_az.probe run --preset large --learners 2 --servers 2 --backend nccl \
+       --learner-devices cuda:0,cuda:1 --server-devices cuda:2,cuda:3 --warmup 120 --window 60 \
+       --out /vol/async/probe_gpu.jsonl --out-dir /vol/async/gpu_probe_1"
+    uv run modal volume get alphazero-outputs async/gpu_probe_1 ./checkpoints/gpu_probe_1   # snapshots.jsonl etc.
 """
 from __future__ import annotations
 
@@ -30,13 +42,14 @@ from pathlib import Path
 import modal
 
 REPO = Path(__file__).resolve().parent.parent
-PACKAGES = ["games", "agents", "training", "scripts", "analysis"]
+PACKAGES = ["games", "agents", "training", "scripts", "analysis", "async_az"]
 SKIP_DEPS = {"pygame"}                       # GUI only; nothing headless imports it
 CPU_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"   # avoid the multi-GB CUDA wheel
 
 CPU = float(os.environ.get("MODAL_CPU", 32))
 MEM_MB = int(float(os.environ.get("MODAL_MEM_GB", 16)) * 1024)
 TIMEOUT_S = int(float(os.environ.get("MODAL_TIMEOUT_H", 12)) * 3600)
+GPU = os.environ.get("MODAL_GPU", "T4:4")      # for --gpu runs: "<type>:<count>", one container
 VOLUME_PATH = "/vol"
 
 
@@ -51,17 +64,22 @@ def _dependencies() -> list[str]:
 
 app = modal.App("alphazero")
 volume = modal.Volume.from_name("alphazero-outputs", create_if_missing=True)
+_ENV = {"MPLBACKEND": "Agg", "AZ_OUT_DIR": VOLUME_PATH, "AZ_WORKERS": str(int(CPU)), "PYTHONUNBUFFERED": "1"}
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .pip_install(*_dependencies(), extra_index_url=CPU_TORCH_INDEX)
-    .env({"MPLBACKEND": "Agg", "AZ_OUT_DIR": VOLUME_PATH, "AZ_WORKERS": str(int(CPU)), "PYTHONUNBUFFERED": "1"})
+    .env(_ENV)
+    .add_local_python_source(*PACKAGES)
+)
+gpu_image = (                                   # the default PyPI torch wheel on Linux is the CUDA build (nccl bundled)
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install(*_dependencies())
+    .env(_ENV)
     .add_local_python_source(*PACKAGES)
 )
 
 
-@app.function(image=image, volumes={VOLUME_PATH: volume}, cpu=CPU, memory=MEM_MB, timeout=TIMEOUT_S)
-def run(cmd: str) -> int:
-    """``cmd`` = "<module> <args...>", executed as ``python -m``. Returns the exit code."""
+def _run(cmd: str) -> int:
     argv = shlex.split(cmd)
     # the local launch baked the core count into the image; the module-level constants are local-side defaults
     print(f"[modal] AZ_WORKERS={os.environ.get('AZ_WORKERS')}, AZ_OUT_DIR={os.environ.get('AZ_OUT_DIR')}"
@@ -85,14 +103,31 @@ def run(cmd: str) -> int:
     return proc.returncode
 
 
+@app.function(image=image, volumes={VOLUME_PATH: volume}, cpu=CPU, memory=MEM_MB, timeout=TIMEOUT_S)
+def run(cmd: str) -> int:
+    """``cmd`` = "<module> <args...>", executed as ``python -m``. Returns the exit code."""
+    return _run(cmd)
+
+
+@app.function(image=gpu_image, gpu=GPU, volumes={VOLUME_PATH: volume}, cpu=CPU, memory=MEM_MB, timeout=TIMEOUT_S)
+def run_gpu(cmd: str) -> int:
+    """The same on a GPU container (``MODAL_GPU``); the command picks the devices per process."""
+    import subprocess as sp
+    print("[modal] " + sp.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+                              capture_output=True, text=True).stdout.replace("\n", "; "), flush=True)
+    return _run(cmd)
+
+
 @app.local_entrypoint()
-def main(cmd: str, wait: bool = False):
+def main(cmd: str, wait: bool = False, gpu: bool = False):
     """Starts the job and returns immediately (use ``modal run --detach``); ``--wait`` blocks and
-    streams until it finishes. Follow a detached job with ``modal app logs <app id>``."""
+    streams until it finishes; ``--gpu`` runs it on the GPU container. Follow a detached job
+    with ``modal app logs <app id>``."""
+    fn = run_gpu if gpu else run
     if wait:
-        code = run.remote(cmd)
+        code = fn.remote(cmd)
         if code:
             raise SystemExit(code)
         return
-    call = run.spawn(cmd)
+    call = fn.spawn(cmd)
     print(f"[modal] started; follow with:  uv run modal app logs {app.app_id}   (call {call.object_id})")

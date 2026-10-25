@@ -1,0 +1,16 @@
+{
+ "game": "ultimate",
+ "a": "/private/tmp/claude-501/-Users-eyupsametbalkan-Desktop-repos-AlphaZero/1ec39597-b2f4-4cb1-ab08-870318c33c5c/scratchpad/v004464.pt",
+ "b": "checkpoints/uttt_10/iter_200.pt",
+ "sims": 400,
+ "sims_a": null,
+ "sims_b": null,
+ "games": 100,
+ "seed": 1,
+ "temp_moves": 6,
+ "workers": 2,
+ "wins": 46,
+ "draws": 33,
+ "losses": 21,
+ "score_a": 0.625
+}

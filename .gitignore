@@ -1,4 +1,5 @@
 .venv/
+.env
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -7,3 +8,4 @@ dist/
 checkpoints/
 **/plots
 **/datasets
+analysis/async_az/results/report.html

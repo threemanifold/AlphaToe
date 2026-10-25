@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from agents import MCTS, MCTSAgent, MinimaxAgent, Node, RolloutEvaluator, UniformEvaluator, play_game
+from agents import MCTS, MCTSAgent, MinimaxAgent, Node, RolloutEvaluator, UniformEvaluator, drive, play_game
 from games import make_game
 
 
@@ -125,4 +125,147 @@ def test_tree_plot(tmp_path):
     a = MCTSAgent(150, seed=0)
     a.act(g, g.initial_state())
     ax = draw_tree(g, a.last_root, max_depth=3, top_k=3)
+    ax.figure.savefig(tmp_path / "tree.png")
+
+
+# ----------------------------------------------------------------- search as a coroutine
+
+def _drive_counting(search, game, ev):
+    """Drive a search coroutine by hand; return (root, number of requests)."""
+    n = 0
+    try:
+        req = next(search)
+        while True:
+            n += 1
+            req = search.send(ev.evaluate(game, req))
+    except StopIteration as done:
+        return done.value, n
+
+
+def test_search_coroutine_matches_run():
+    g = make_game("tictactoe")
+    s = g.play(g.initial_state(), [4, 0])
+    ev = UniformEvaluator()
+    a = MCTS(g, ev, dirichlet_alpha=0.3, seed=3).run(Node(s, 1.0), 150)
+    m = MCTS(g, ev, dirichlet_alpha=0.3, seed=3)
+    b, n_requests = _drive_counting(m.search(Node(s, 1.0), 150), g, ev)
+    ia, ib = MCTS(g, ev).root_info(a), m.root_info(b)
+    assert np.array_equal(ia["visits"], ib["visits"])
+    assert np.allclose(ia["q"], ib["q"], equal_nan=True)
+    assert ia["value"] == pytest.approx(ib["value"])
+    # one request for the root expansion + at most one per simulation (terminal leaves do not ask)
+    assert n_requests <= 151
+    assert drive(m.search(Node(s, 1.0), 0), lambda st: ev.evaluate(g, st)).expanded
+
+
+def test_terminal_leaves_never_yield():
+    g = make_game("connect2")
+    s = g.play(g.initial_state(), [1, 2])  # X to move; 0 wins at once
+    m = MCTS(g, UniformEvaluator(), seed=0)
+    root, n_requests = _drive_counting(m.search(Node(s, 1.0), 200), g, UniformEvaluator())
+    assert root.visit_count == 200
+    assert n_requests < 200  # many simulations end on terminal children
+    terminal = g.play(g.initial_state(), [1, 2, 0])
+    root, n_requests = _drive_counting(m.search(Node(terminal, 1.0), 10), g, UniformEvaluator())
+    assert n_requests == 0 and root.visit_count == 10
+
+
+def test_many_searches_driven_in_batches_match_serial():
+    """G independent searches advanced round-robin, their pending requests answered as one
+    batch per round (the actor pattern), give exactly the serial results."""
+    g = make_game("tictactoe")
+    ev = UniformEvaluator()
+    starts = [g.initial_state(), g.play(g.initial_state(), [4]), g.play(g.initial_state(), [0, 4]),
+              g.play(g.initial_state(), [0, 4, 8])]
+    serial = [MCTS(g, ev, dirichlet_alpha=0.3, seed=i).run(Node(s, 1.0), 120) for i, s in enumerate(starts)]
+    searches = {i: MCTS(g, ev, dirichlet_alpha=0.3, seed=i) for i in range(len(starts))}
+    gens = {i: searches[i].search(Node(s, 1.0), 120) for i, s in enumerate(starts)}
+    pending = {i: next(gen) for i, gen in gens.items()}  # first request of every game
+    roots, rounds = {}, 0
+    while pending:
+        rounds += 1
+        batch = [ev.evaluate(g, st) for st in pending.values()]  # one "forward pass" for all games
+        answers = dict(zip(list(pending), batch))
+        pending = {}
+        for i, ans in answers.items():
+            try:
+                pending[i] = gens[i].send(ans)
+            except StopIteration as done:
+                roots[i] = done.value
+    assert rounds > 1
+    for i, root in roots.items():
+        a, b = searches[i].root_info(serial[i]), searches[i].root_info(root)
+        assert np.array_equal(a["visits"], b["visits"]), i
+        assert np.allclose(a["q"], b["q"], equal_nan=True), i
+
+
+# ----------------------------------------------------------------- lazy expansion
+
+def _walk(node, parent=None, action=None):
+    yield node, parent, action
+    for a, c in node.children.items():
+        yield from _walk(c, node, a)
+
+
+@pytest.mark.parametrize("name", ["tictactoe", "ultimate"])
+def test_expansion_builds_states_only_on_the_selected_path(name):
+    """Every child has a prior; a child has a state iff the search descended into it, and that
+    state is the parent's ``next_state``. Children are kept in ``legal_actions`` order."""
+    g = make_game(name)
+    m = MCTS(g, UniformEvaluator(), dirichlet_alpha=0.3, seed=0)
+    s = g.initial_state()
+    root = m.run(Node(s, 1.0), 120)
+    n_states = n_none = 0
+    for node, parent, a in _walk(root):
+        if parent is None:
+            continue
+        assert list(parent.children) == g.legal_actions(parent.state)
+        if node.visit_count > 0:
+            assert node.state == g.next_state(parent.state, a)
+            n_states += 1
+        else:
+            assert node.state is None and not node.children
+            n_none += 1
+    assert n_states == 120 or name == "tictactoe"       # one new node per simulation (fewer with terminal repeats)
+    assert n_none > n_states                              # most children are never visited
+
+
+def test_child_materializes_once_and_is_the_same_node():
+    g = make_game("ultimate")
+    m = MCTS(g, UniformEvaluator(), seed=0)
+    root = m.run(Node(g.initial_state(), 1.0), 30)
+    a = next(a for a, c in root.children.items() if c.visit_count == 0)
+    lazy = root.children[a]
+    assert lazy.state is None
+    c = m.child(root, a)
+    assert c is lazy and c.state == g.next_state(root.state, a)
+    c.visit_count = 7
+    assert m.child(root, a) is c and m.child(root, a).visit_count == 7   # no rebuild
+
+
+def test_tree_reuse_after_an_unvisited_opponent_move():
+    """The opponent plays a move the agent never looked at: the agent continues from a fresh
+    root for that state (nothing to reuse) and the root's state is right."""
+    g = make_game("ultimate")
+    a = MCTSAgent(12, seed=0, reuse_tree=True)   # few sims: the chosen child has unvisited replies
+    s = g.initial_state()
+    act, _ = a.act(g, s)
+    s = g.next_state(s, act)
+    assert a.root.state == s                    # the chosen child is materialized for the next move
+    unvisited = [x for x, c in a.root.children.items() if c.visit_count == 0]
+    assert unvisited
+    s = g.next_state(s, unvisited[0])
+    _, info = a.act(g, s)
+    assert info["reused_visits"] == 0 and a.last_root.state == s
+
+
+def test_tree_plot_with_unvisited_children(tmp_path):
+    import os
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    from viz import draw_tree
+    g = make_game("ultimate")
+    a = MCTSAgent(40, seed=0)
+    a.act(g, g.initial_state())
+    assert any(c.state is None for c in a.last_root.children.values())
+    ax = draw_tree(g, a.last_root, max_depth=2, top_k=4)     # unvisited (lazy) children are drawn too
     ax.figure.savefig(tmp_path / "tree.png")

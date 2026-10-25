@@ -204,3 +204,51 @@ def test_random_games_terminate_and_play_game_history():
         assert len(hist) >= 1
         s0, a0, info = hist[0]
         assert s0 == g.initial_state() and "policy" in info
+
+
+# ----------------------------------------------------------------- Ultimate encode
+
+def _ultimate_encode_reference(game, state):
+    """The original per-cell implementation (loop + kron), kept as the definition of the planes."""
+    g = np.zeros((9, 9), dtype=np.int8)
+    for a, v in enumerate(state.board):
+        g[game.action_to_rc(a)] = v
+    p = state.player
+    g = g.astype(np.float32) * p
+    macro = np.asarray(state.macro).reshape(3, 3)
+    mine = np.kron((macro == p).astype(np.float32), np.ones((3, 3), np.float32))
+    theirs = np.kron((macro == -p).astype(np.float32), np.ones((3, 3), np.float32))
+    legal = np.zeros((9, 9), np.float32)
+    for a in game.legal_actions(state):
+        legal[game.action_to_rc(a)] = 1.0
+    return np.stack([(g == 1), (g == -1), mine, theirs, legal]).astype(np.float32)
+
+
+def test_ultimate_encode_and_grid_match_the_reference():
+    g = UltimateTicTacToe()
+    rng = np.random.default_rng(0)
+    n = 0
+    for _ in range(40):
+        s = g.initial_state()
+        while True:
+            obs = g.encode(s)
+            assert obs.dtype == np.float32 and obs.shape == g.observation_shape
+            assert np.array_equal(obs, _ultimate_encode_reference(g, s))
+            grid = g.board_grid(s)
+            assert grid.dtype == np.int8 and all(grid[g.action_to_rc(a)] == v for a, v in enumerate(s.board))
+            n += 1
+            if s.is_terminal:
+                break
+            s = g.next_state(s, int(rng.choice(g.legal_actions(s))))
+    assert n > 1500
+    # a hand-built state: O to move, confined to board 4, with one board won by each side and one full
+    board = [0] * 81
+    board[0:9] = [1, 1, 1, -1, -1, 0, 0, 0, 0]           # board 0 won by X
+    board[9:18] = [-1, -1, -1, 1, 1, 0, 0, 0, 0]         # board 1 won by O
+    board[18:27] = [1, -1, 1, 1, -1, -1, -1, 1, 1]       # board 2 full, drawn
+    s = type(g.initial_state())(player=-1, board=tuple(board), macro=(1, -1, FULL, 0, 0, 0, 0, 0, 0), active=4)
+    obs = g.encode(s)
+    assert np.array_equal(obs, _ultimate_encode_reference(g, s))
+    assert obs[2, 0:3, 3:6].all() and obs[2].sum() == 9       # "mine" for O = board 1 = macro row 0, col 1
+    assert obs[3, 0:3, 0:3].all() and obs[3].sum() == 9       # X's board 0
+    assert obs[4, 3:6, 3:6].sum() == 9 and obs[4].sum() == 9  # legal region = board 4 only

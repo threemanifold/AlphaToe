@@ -1,0 +1,92 @@
+# Ray runtime: the plan
+
+Branch `ray-runtime`, started 2026-10-25 from `main` (which now holds the whole async
+architecture, see `async_architecture.md` and the measurement log `transport_upgrade.md`).
+
+Goal: run the async AlphaZero system on a Ray cluster, first on one machine (laptop, Modal
+container, RunPod pod), then across nodes through SkyPilot. The current multiprocessing
+runtime is kept; Ray is a second runtime beside it. Concepts are in `ray_primer.md`.
+
+## Principles
+
+- **One program, one image.** The driver stays a Python script. It creates Ray actors instead
+  of processes; Ray places them on nodes by declared resources; every node runs the same code
+  from the same environment. No services, no per-role images.
+- **Roles do not change.** The self-play actor loop, the server loop, the replay service loop,
+  the learner loop and the arena are functions that take their endpoints, queues and events as
+  arguments (`run_actor_process`, `run_server_process`, `run_replay_process`,
+  `run_learner_process`, `run_arena_process`). They keep running verbatim inside Ray actors.
+  What changes is the runtime glue (`_Runtime` in `async_loop.py`) plus Ray-backed versions of
+  the primitives the roles are handed.
+- **Those primitives are the whole migration.** The cross-process surface of the roles is:
+
+  | link | today | on Ray |
+  |---|---|---|
+  | actor <-> server requests | transport (`queue` / `socket` / `slots`) | Ray queue transport, reusing the `queue` endpoints |
+  | actor -> replay (finished games) | `mp.Queue` | Ray queue |
+  | every role -> driver (snapshots, ready, cycle) | `mp.Queue` | Ray queue |
+  | driver -> roles (stop, stop_actors, stop_learners, finish, stop_replay) | `mp.Event` | flags actor, cached reads (poll <= 0.1 s) |
+  | store version board (version, per-server loaded) | `ctx.Value` / `ctx.Array` | board actor, cached version reads |
+  | learner <-> replay (sample / published / state) | `mp.Pipe` + `connection.wait` | channel interface: two Ray queues + wait-any |
+  | learners among themselves | torch process group (gloo / nccl), rendezvous `tcp://127.0.0.1:port` | same, rendezvous on rank 0's node IP |
+  | weights | files in `out_dir/params` | same; the directory must be visible to every node |
+
+- **Ray primitives only, no custom networking.** Optimisation of any link is a later, separate
+  discussion, driven by the step 7 measurement.
+- **Placement by resources.** A learner asks for a GPU or a fraction, a server likewise, a
+  self-play actor for one CPU. Ray sets the GPU mask inside each actor process, replacing the
+  `CUDA_VISIBLE_DEVICES` juggling of `_spawn`; fractional GPUs give the learner + server
+  colocation used on RunPod.
+- **Expect it to be slow at first.** Each queue put / get is a remote call of about a
+  millisecond, against 3 ms server rounds on small nets. The Ray path will lose to the `queue`
+  transport on the laptop by a clear factor; we measure and record it. For language-model-sized
+  rounds (seconds) the overhead vanishes, and that is the case being built for.
+
+## Preserve the current code (no fork)
+
+The multiprocessing runtime stays as is: it is the reference the sync bit-for-bit test runs
+on, the fast single-machine path, and the Modal path. The Ray runtime is a sibling module with
+the same surface, so the driver loop in `train_async` is shared and a config field picks the
+runtime. Two shared pieces need a behaviour-preserving refactor first, both covered by the
+existing suite:
+
+- the learner <-> replay pipe: the replay loop selects over its learners with
+  `multiprocessing.connection.wait` and `PrefetchSampler` blocks on `conn.poll`; these are the
+  only two places a role calls multiprocessing directly. They get a small channel interface
+  (send, recv, poll, wait-any) whose first implementation is the pipe it replaces;
+- the parameter store's shared memory (version counter, per-server loaded slots) moves behind
+  a board object the store delegates to; the multiprocessing board is today's shared values.
+
+Price: two runtimes (two small files) to maintain until Ray is proven.
+
+## Steps
+
+One commit per step; each ends with the suite green and, from step 4, a small Ray-path run on
+the laptop. Measurements go to `transport_upgrade.md` as before. Cloud spend only on explicit
+approval of box and duration.
+
+| # | step | status |
+|---|---|---|
+| 1 | **Install and baseline.** Ray as an optional extra. A scratch script measures on the laptop: actor call round trip, queue put / get, object-store transfer of one request batch. Numbers recorded as the reference for later results. | |
+| 2 | **Seams in the multiprocessing path, no behaviour change.** Channel interface for learner <-> replay; board behind the store; runtime-selection seam in `train_async`. Acceptance: the sync bit-for-bit test and the full suite. | |
+| 3 | **The Ray primitives** (new module): queue wrapper (maps Ray's `Empty` to `queue.Empty`), flags actor + cached events, board actor, two-queue channel with wait-any, Ray queue transport reusing `QueueActorEndpoint` / `QueueServerEndpoint`. Unit tests beside the transport and store tests. | |
+| 4 | **The Ray runtime.** A generic role actor running one of the existing entry functions; a runtime class mirroring `_Runtime` (same start order: learners, ready via the reports queue, replay, servers, actors, arena; liveness via the run references; close = events, bounded wait, kill). First end-to-end run: tiny tictactoe on the laptop. A few async tests parameterised over both runtimes. | |
+| 5 | **Stop, resume, arena on Ray.** The signal handler only sets events, so mostly verification: the SIGTERM test, the resume test and the arena driver test on the Ray runtime. | |
+| 6 | **Several learners on Ray.** Rendezvous address from the rank-0 learner actor (node IP + free port). The elastic-resume test on Ray with two gloo learners. | |
+| 7 | **Measure and write up.** Laptop comparison of the two runtimes at the same configuration: states/s, server idle, learner idle, per link. Input to the optimisation discussion (the existing `socket` transport is address-based and cross-node already: one candidate with no new transport code). | |
+| 8 | **Single-box cloud parity.** Launcher gains `--runtime ray`. Same RunPod task YAML, Ray local on the pod, resume on the volume. First cloud spend of the plan. | |
+| 9 | **Multi-node.** SkyPilot task with `num_nodes: 2`: the run section starts the Ray head and workers from the node rank variables, the driver runs on the head; learners and servers land on the GPU node, actors on the CPU node, by resource requests (GPU node offers few CPUs to Ray, or actors request a custom resource). Open item to settle first: shared storage for `out_dir` (params, checkpoint, arena) visible to all nodes: SkyPilot bucket mount or the provider's shared filesystem; depends on the cloud (Nebius first, per the earlier comparison). | |
+
+## Out of scope (separate decisions after step 7)
+
+- turning roles into actor classes with methods (the loops stay loops);
+- Ray Train for the learners (our `Strategy` runs torch distributed inside the role actors);
+- moving weights through the object store or NCCL broadcast instead of files;
+- any custom transport on the Ray path.
+
+## Agreed, still open from before
+
+- replay-ratio budget offset on resume (counters are cumulative; user deferred);
+- staggered game-slot starts (actor cohorts finish in waves after a restart);
+- `--report-every` launcher flag (5 s snapshots too coarse for 3 s GPU cycles);
+- `ckpt_every` must suit the box's version cadence.

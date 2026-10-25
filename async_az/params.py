@@ -63,6 +63,24 @@ class ParameterStore:
         self._version.value = version
         return path
 
+    def truncate(self, version: int) -> list[Path]:
+        """Resume: forget ``version`` and everything newer (files removed, ``latest`` rewound to
+        ``version - 1``), so that the resumed learner publishes its checkpoint as ``version``
+        exactly as a fresh one publishes 0. Call before the servers start. Returns the removed
+        files."""
+        removed = []
+        for f in sorted(self.root.glob("v*.pt")):
+            if int(f.stem[1:]) >= version:
+                f.unlink()
+                removed.append(f)
+        latest = self.root / "latest"
+        if version - 1 >= 0:
+            latest.write_text(str(version - 1))
+        elif latest.exists():
+            latest.unlink()
+        self._version.value = version - 1
+        return removed
+
     def load(self, version: int | None = None) -> tuple[PolicyValueNet, int]:
         """``(net, version)`` for ``version`` (default: the newest published)."""
         if version is None:

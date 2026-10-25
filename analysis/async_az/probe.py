@@ -72,7 +72,7 @@ def cmd_run(args) -> None:
         G, K = map(int, spec.split("x"))
         out_dir = args.out_dir or tempfile.mkdtemp(prefix="probe_")
         devices = {k: v.split(",") for k, v in (("learners", args.learner_devices), ("servers", args.server_devices)) if v}
-        cfg = AsyncConfig(**{**base, "games": G, "groups": K}, max_time=args.warmup + args.window + 2.0, out_dir=out_dir,
+        cfg = AsyncConfig(**{**base, "games": G, "groups": K}, max_time=args.warmup + args.window + 2.0, out_dir=out_dir, fresh=True,
                           learner_threads=args.learner_threads, backend=args.backend, devices=devices or None,
                           transport=args.transport)
         row = run_one(cfg, args.warmup, args.window)

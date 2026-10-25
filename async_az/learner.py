@@ -60,7 +60,8 @@ def write_checkpoint(out_dir: Path, strategy, trainer, run: dict, buffer_state: 
 
 
 def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_event, device: str = "cpu",
-                        init: str | None = None, t_start: float | None = None, finish_event=None):
+                        init: str | None = None, t_start: float | None = None, finish_event=None,
+                        resume=None):
     """Process entry point. ``cfg`` is the run's ``AsyncConfig``; ``conn`` this rank's replay pipe
     (``None`` for a rank that holds none); ``reports`` the driver's queue; ``init`` the process
     group's rendezvous (``world > 1``); ``t_start`` the run's wall-clock start (``max_time``
@@ -70,7 +71,11 @@ def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_e
     Two ways to end: ``stop_event`` is the hard stop (checked while waiting for a batch too; the
     learner leaves at once, no checkpoint), ``finish_event`` the graceful one (checked at the
     cycle boundary only: the current cycle completes, then publish, checkpoint and the final
-    cycle message, exactly as when ``total_steps`` / ``max_time`` run out)."""
+    cycle message, exactly as when ``total_steps`` / ``max_time`` run out).
+
+    ``resume`` (a ``Resume``, see ``async_loop.py``): every rank loads the checkpoint's model and
+    optimizer and continues at its version and step; the publisher publishes those weights as
+    that version (the driver has truncated the store to just below it)."""
     if cfg.learner_threads is not None:
         torch.set_num_threads(cfg.learner_threads)
     torch.manual_seed(cfg.seed)                   # the same initial weights on every rank
@@ -81,7 +86,10 @@ def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_e
     trainer = Trainer(strategy.wrap(net), lr=cfg.lr, weight_decay=cfg.weight_decay,
                       batch_size=strategy.local_batch(cfg.batch_size), value_weight=cfg.value_weight, seed=cfg.seed)
     out_dir = Path(cfg.out_dir) if cfg.out_dir else None
-    version, step = 0, 0
+    version, step, resumes = 0, 0, 0
+    if resume is not None:
+        strategy.load(resume.dir / "model", trainer)
+        version, step, resumes = resume.version, resume.step, resume.resumes + 1
     if strategy.is_publisher:
         strategy.publish(store, version, step=step)
         reports.put(("ready", rank, {"describe": net.describe(), "n_params": net.n_params()}))
@@ -104,7 +112,8 @@ def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_e
 
     def checkpoint(info: dict) -> None:
         if out_dir and strategy.is_publisher:
-            run = {"version": version, "step": step, "controller": info, "config": asdict(cfg)}
+            run = {"version": version, "step": step, "elapsed": time.time() - t_start, "resumes": resumes,
+                   "controller": info, "config": asdict(cfg)}
             write_checkpoint(out_dir, strategy, trainer, run, client.state() if client is not None else None)
 
     t_start = time.time() if t_start is None else t_start

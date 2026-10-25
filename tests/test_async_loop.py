@@ -260,3 +260,52 @@ def test_sigterm_finishes_the_cycle_and_checkpoints(tmp_path):
     assert (run / "params" / f"v{ck['version']:06d}.pt").exists()
     assert int((run / "params" / "latest").read_text()) == ck["version"]
     assert (run / "snapshots.jsonl").exists()
+
+
+def _tiny(tmp_path, **kw):
+    base = dict(game="tictactoe", n_simulations=10, hidden=16, n_layers=1, batch_size=16, window_games=60,
+                replay_ratio=2.0, min_positions=50, publish_every=10, actors=2, servers=1, games=4, groups=2,
+                report_every=0.2, out_dir=str(tmp_path / "run"))
+    return AsyncConfig(**{**base, **kw})
+
+
+def test_resume_continues_the_run(tmp_path):
+    """Segment 1 ends at version 4 with a checkpoint; two versions published after it (a crash
+    between checkpoints) are forgotten; segment 2 continues at version 5 with the same model,
+    buffer, counters and elapsed time, and the metrics file is one contiguous run."""
+    from agents.network import PolicyValueNet
+    from async_az.params import ParameterStore
+    run = tmp_path / "run"
+    net1, m1, _ = train_async(_tiny(tmp_path, total_steps=40, ckpt_every=4), verbose=False)
+    assert [r["version"] for r in m1] == [1, 2, 3, 4]
+    ck = json.loads((run / "checkpoint" / "run.json").read_text())
+    assert ck["version"] == 4 and ck["resumes"] == 0 and ck["elapsed"] > 0
+    buffer_positions = int(torch.load(run / "checkpoint" / "buffer.pt", weights_only=False)["block_sizes"].sum())
+    # the crash: versions 5 and 6 reached the store and the metrics, the checkpoint stayed at 4
+    store = ParameterStore(run / "params")
+    store.publish(net1, 5, step=50); store.publish(net1, 6, step=60)
+    (run / "metrics.json").write_text(json.dumps(m1 + [{**m1[-1], "version": 5}, {**m1[-1], "version": 6}]))
+    with pytest.raises(FileExistsError):
+        train_async(_tiny(tmp_path, total_steps=80), verbose=False)       # a used directory needs resume or fresh
+    with pytest.raises(ValueError):
+        train_async(_tiny(tmp_path, total_steps=80, hidden=32, resume=True), verbose=False)   # architecture differs
+
+    net2, m2, log = train_async(_tiny(tmp_path, total_steps=80, ckpt_every=100, resume=True), verbose=False)
+    assert [r["version"] for r in m2] == list(range(1, 9)) and m2[4]["step"] == 50 and m2[-1]["step"] == 80
+    assert m2[:4] == m1                                                 # the old rows kept, the crash rows dropped
+    assert m2[4]["elapsed"] > m1[-1]["elapsed"]                        # elapsed time continues
+    assert m2[-1]["samples_consumed"] == 80 * 16                       # the controller counters continued
+    assert m2[4]["positions"] >= buffer_positions                      # the window came back before new games
+    assert m2[4]["window_version_max"] == 4 and m2[-1]["window_version_max"] >= 5   # played with v4 first, then newer
+    assert sorted(int(f.stem[1:]) for f in (run / "params").glob("v*.pt")) == list(range(0, 9))
+    assert PolicyValueNet.load(run / "params" / "v000004.pt").meta["version"] == 4   # republished checkpoint
+    assert net2.meta["version"] == 8 and int((run / "params" / "latest").read_text()) == 8
+    ck = json.loads((run / "checkpoint" / "run.json").read_text())
+    assert ck["version"] == 8 and ck["resumes"] == 1 and ck["controller"]["samples_consumed"] == 80 * 16
+    assert (run / "snapshots_to_v4.jsonl").exists() and (run / "snapshots.jsonl").exists()
+    assert {s.kind for s in log.snapshots} == {"actor", "server", "replay", "trainer"}
+
+    # fresh: start over in the same directory
+    net3, m3, _ = train_async(_tiny(tmp_path, total_steps=20, fresh=True), verbose=False)
+    assert [r["version"] for r in m3] == [1, 2] and net3.meta["version"] == 2
+    assert sorted(int(f.stem[1:]) for f in (run / "params").glob("v*.pt")) == [0, 1, 2]

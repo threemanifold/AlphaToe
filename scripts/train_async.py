@@ -7,7 +7,9 @@ moves) on the laptop layout that measured ~320 positions/s (10 actors G48 K2, 2 
 1 learner, slots transport). Output under ``checkpoints/<run>/``: ``params/vNNNNNN.pt`` (every
 published version, loadable by ``PolicyValueNet.load`` and the arena scripts), ``metrics.json``
 (one row per publish cycle), ``snapshots.jsonl``, ``config.json``, ``checkpoint/`` (every
-``--ckpt-every`` versions). No resume yet: a stopped run restarts from scratch.
+``--ckpt-every`` versions). A used run directory is refused unless ``--resume`` (continue from
+its checkpoint: model, optimizer, replay window, counters, elapsed time) or ``--fresh`` (start
+over) is given.
 
     caffeinate -i nohup uv run python -m scripts.train_async --run async_uttt_1 > checkpoints/async_uttt_1.log 2>&1 &
 
@@ -44,6 +46,8 @@ def main(argv=None):
     ap.add_argument("--transport", default="slots", choices=["queue", "socket", "slots"])
     ap.add_argument("--max-time", type=float, default=7 * 24 * 3600, help="seconds (default: a week, i.e. until stopped)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--resume", action="store_true", help="continue the run in checkpoints/<run> from its checkpoint")
+    ap.add_argument("--fresh", action="store_true", help="start over in a used checkpoints/<run>")
     args = ap.parse_args(argv)
     out_dir = Path("checkpoints") / args.run
     cfg = AsyncConfig(game=args.game, n_simulations=args.sims, temperature_moves=args.temperature_moves,
@@ -52,7 +56,7 @@ def main(argv=None):
                       publish_every=args.publish_every, max_time=args.max_time, ckpt_every=args.ckpt_every,
                       learner_threads=args.learner_threads, actors=args.actors, servers=args.servers,
                       games=args.games, groups=args.groups, transport=args.transport, report_every=5.0,
-                      seed=args.seed, out_dir=str(out_dir))
+                      seed=args.seed, out_dir=str(out_dir), resume=args.resume, fresh=args.fresh)
     print(f"run {args.run} -> {out_dir}")
     train_async(cfg)
 

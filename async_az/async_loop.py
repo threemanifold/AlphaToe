@@ -26,6 +26,7 @@ import json
 import multiprocessing as mp
 import os
 import queue
+import shutil
 import signal
 import socket
 import threading
@@ -96,6 +97,8 @@ class AsyncConfig:
     report_every: float = 1.0
     seed: int = 0
     out_dir: str | None = None
+    resume: bool = False             # continue from ``out_dir/checkpoint`` (see ``Resume``)
+    fresh: bool = False              # start over in a used ``out_dir`` (its params, checkpoint and metrics are removed)
     extra: dict = field(default_factory=dict)
 
     def actor_config(self) -> ActorConfig:
@@ -119,6 +122,61 @@ class AsyncConfig:
             raise ValueError(f"devices: need {self.learners} learner and {self.servers} server entries, "
                              f"got {len(learners)} and {len(servers)}")
         return learners, servers
+
+
+ARCH_KEYS = ("game", "arch", "hidden", "n_layers", "channels")   # must match the saved run to resume
+
+
+@dataclass
+class Resume:
+    """What a resumed run continues from: the checkpoint directory (``run.json``, ``model/``,
+    ``buffer.pt``), its version and step, the controller counters, the elapsed time at that
+    point and how many times the run was resumed before. Each process reads its own part:
+    the learners the model, the replay process the buffer and counters, the driver the
+    metrics; the store is truncated to just below ``version`` so the learner republishes it."""
+    dir: Path
+    version: int
+    step: int
+    controller: dict
+    elapsed: float
+    resumes: int
+
+
+def find_checkpoint(out_dir: Path) -> Path | None:
+    """``out_dir/checkpoint``, or ``checkpoint.old`` if a crash hit between the two renames of
+    ``write_checkpoint``; ``None`` when there is none."""
+    for name in ("checkpoint", "checkpoint.old"):
+        if (out_dir / name / "run.json").exists():
+            return out_dir / name
+    return None
+
+
+def load_resume(out_dir: Path, cfg: AsyncConfig) -> Resume:
+    ck = find_checkpoint(out_dir)
+    if ck is None:
+        raise FileNotFoundError(f"{out_dir}: no checkpoint to resume from")
+    run = json.loads((ck / "run.json").read_text())
+    saved = run.get("config", {})
+    bad = [k for k in ARCH_KEYS if saved.get(k) != getattr(cfg, k)]
+    if bad:
+        raise ValueError(f"cannot resume {out_dir}: {bad} differ from the saved run "
+                         f"({ {k: saved.get(k) for k in bad} })")
+    version = int(run["version"])
+    metrics = load_metrics(out_dir, version)
+    elapsed = float(run.get("elapsed", metrics[-1]["elapsed"] if metrics else 0.0))
+    return Resume(ck, version, int(run["step"]), dict(run.get("controller", {})), elapsed, int(run.get("resumes", 0)))
+
+
+def load_metrics(out_dir: Path, up_to_version: int) -> list[dict]:
+    """The metrics rows of a run up to ``up_to_version`` (rows after the checkpoint belong to the
+    versions the store forgets on resume)."""
+    if not (out_dir / "metrics.json").exists():
+        return []
+    return [m for m in json.loads((out_dir / "metrics.json").read_text()) if m["version"] <= up_to_version]
+
+
+def has_run(out_dir: Path) -> bool:
+    return (out_dir / "params" / "latest").exists() or find_checkpoint(out_dir) is not None
 
 
 def _free_port() -> int:
@@ -164,7 +222,8 @@ class _Runtime:
     Start order: learners first (the publisher writes version 0 to the store and reports
     ``ready``), then the replay process, the servers (which load version 0) and the actors."""
 
-    def __init__(self, cfg: AsyncConfig, game, store: ParameterStore, ctx, t_start: float):
+    def __init__(self, cfg: AsyncConfig, game, store: ParameterStore, ctx, t_start: float,
+                 resume: Resume | None = None):
         self.cfg, self.store = cfg, store
         self.transport = t = make_transport(cfg.transport, ctx, cfg.servers, payload=cfg.payload(game))
         self.eps = eps = [t.actor_endpoint(i, capacity=cfg.groups) for i in range(cfg.actors)]
@@ -188,13 +247,17 @@ class _Runtime:
             conns.append(service_end)
             self.learners.append(_spawn(ctx, learner_devs[r], target=run_learner_process,
                                         args=(r, cfg.learners, cfg, store, learner_end, self.reports, self.stop_learners),
-                                        kwargs=dict(init=init, t_start=t_start, finish_event=self.finish),
+                                        kwargs=dict(init=init, t_start=t_start, finish_event=self.finish,
+                                                    resume=resume),
                                         name=f"learner{r}"))
             learner_end.close()              # the child holds the only copy: its exit is EOF for the replay process
         self.replay = _process(ctx, target=run_replay_process,
                                   args=(game.name, cfg.window_games, cfg.augment, cfg.seed, self.ingest, conns, False),
                                   kwargs=dict(controller=cfg.controller_config(), report_queue=self.reports,
-                                              report_every=cfg.report_every, stop_event=self.stop_replay), name="replay")
+                                              report_every=cfg.report_every, stop_event=self.stop_replay,
+                                              resume=None if resume is None else
+                                              {"buffer": str(resume.dir / "buffer.pt"), "controller": resume.controller,
+                                               "version": resume.version}), name="replay")
         self.servers = []
         self.actors = []
         self.procs = [*self.learners, self.replay]
@@ -205,8 +268,10 @@ class _Runtime:
                                            report_queue=self.reports, report_every=cfg.report_every,
                                            server_id=j), name=f"server{j}")
                         for j in range(cfg.servers)]
+        # actor seeds: a resumed segment must not replay the first games' noise and sampling draws
+        seed_base = cfg.seed * 1000 + (0 if resume is None else 1_000_003 * (resume.resumes + 1))
         self.actors = [_process(ctx, target=run_actor_process,
-                                   args=(game.name, ep, cfg.actor_config(), cfg.seed * 1000 + i, None, self.ingest),
+                                   args=(game.name, ep, cfg.actor_config(), seed_base + i, None, self.ingest),
                                    kwargs=dict(stop_event=self.stop_actors, report_queue=self.reports,
                                                report_every=cfg.report_every), name=f"actor{i}")
                        for i, ep in enumerate(eps)]
@@ -320,18 +385,36 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
         raise ValueError("strategy 'single' is one learner; use 'ddp' (or leave strategy unset) for more")
     game = make_game(cfg.game)
     out_dir = Path(cfg.out_dir) if cfg.out_dir else None
+    resume: Resume | None = None
     if out_dir:
         out_dir.mkdir(parents=True, exist_ok=True)
+        if cfg.resume:
+            resume = load_resume(out_dir, cfg)
+            if (out_dir / "snapshots.jsonl").exists():      # the previous segment's log, set aside
+                os.replace(out_dir / "snapshots.jsonl", out_dir / f"snapshots_to_v{resume.version}.jsonl")
+        elif has_run(out_dir):
+            if not cfg.fresh:
+                raise FileExistsError(f"{out_dir} already holds a run; set resume=True (--resume) to continue it "
+                                      "or fresh=True (--fresh) to start over")
+            for name in ("params", "checkpoint", "checkpoint.old", "checkpoint.tmp"):
+                shutil.rmtree(out_dir / name, ignore_errors=True)
+            for name in ("metrics.json", "snapshots.jsonl"):
+                (out_dir / name).unlink(missing_ok=True)
         (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
     ctx = mp.get_context("spawn")
     store = ParameterStore(out_dir / "params" if out_dir else Path(_tmpdir()) / "params", ctx)
-    t_start = time.time()                 # wall-clock stamps (t_start, t0, t1) align with the children's snapshots
-    rt = _Runtime(cfg, game, store, ctx, t_start)
-    metrics: list[dict] = []
+    if resume is not None:
+        store.truncate(resume.version)   # the learner republishes the checkpoint as this version
+    # wall-clock stamps (t_start, t0, t1) align with the children's snapshots; on resume the elapsed
+    # time (and max_time) continue from the checkpoint
+    t_start = time.time() - (resume.elapsed if resume is not None else 0.0)
+    rt = _Runtime(cfg, game, store, ctx, t_start, resume)
+    metrics: list[dict] = load_metrics(out_dir, resume.version) if resume is not None else []
     if verbose:
         print(f"{cfg.game}: {rt.ready['describe']}, {rt.ready['n_params']} params, async: {cfg.actors} actors x "
               f"G{cfg.games} K{cfg.groups}, {cfg.servers} server(s), {cfg.learners} learner(s), ratio {cfg.replay_ratio}, "
-              f"window {cfg.window_games} games, publish every {cfg.publish_every} steps")
+              f"window {cfg.window_games} games, publish every {cfg.publish_every} steps"
+              + (f", resumed from v{resume.version} (step {resume.step}, {resume.elapsed:.0f}s)" if resume else ""))
     with _signals_finish(rt, verbose):
         try:
             while True:

@@ -70,6 +70,12 @@ class Controller:
         cap = self.cfg.max_owed_batches
         return cap is not None and self.samples_owed > cap * self.cfg.batch_size
 
+    def load_counters(self, d: dict) -> None:
+        """Resume from ``counters()`` of a checkpoint (the owed balance continues)."""
+        self.positions_generated = int(d["positions_generated"])
+        self.samples_consumed = int(d["samples_consumed"])
+        self.trainer_version = int(d["trainer_version"])
+
     def counters(self) -> dict:
         return {"positions_generated": self.positions_generated, "samples_consumed": self.samples_consumed,
                 "samples_owed": float(self.samples_owed), "trainer_version": self.trainer_version}

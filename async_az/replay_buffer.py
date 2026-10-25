@@ -212,20 +212,32 @@ def _fresh_arrays(records: list[GameRecord]) -> dict:
 def run_replay_process(game_name: str, window: int, augment: bool, seed: int, ingest_queue,
                        conns: list[Connection], staged: bool = False, poll: float = 0.001,
                        controller: ControllerConfig | None = None, report_queue=None,
-                       report_every: float = 1.0, stop_event=None):
+                       report_every: float = 1.0, stop_event=None, resume: dict | None = None):
     """Process entry point. ``ingest_queue``: finished ``GameRecord``s from the actors.
     ``conns``: one pipe end per learner. ``staged``: hold arriving games until a learner's
     ``commit(n)`` inserts them in index order (sync mode); otherwise insert on arrival.
     ``controller``: grant minibatches on the training budget (see the module docstring);
     without it every sample request is answered at once. ``report_queue``: periodic
     ``Snapshot``s of the buffer and controller counters. ``stop_event``: run until it is set
-    (learners come and go); without it, run until the last learner has left."""
+    (learners come and go); without it, run until the last learner has left. ``resume``:
+    ``{"buffer": path of buffer.pt, "controller": counters, "version": v}`` from a checkpoint:
+    the window, the sampling RNG (saved with it), the budget counters and the lag reference
+    continue from there."""
     from games import make_game
     buf = GameReplayBuffer(make_game(game_name), window, augment)
     rng = np.random.default_rng(seed)
     staging: list[GameRecord] = []
     ctl = Controller(controller) if controller is not None else None
     current_version = 0
+    if resume is not None:
+        import torch
+        st = torch.load(resume["buffer"], weights_only=False)
+        buf.load_state(st)
+        if "rng" in st:
+            rng.bit_generator.state = st["rng"]
+        if ctl is not None and resume.get("controller"):
+            ctl.load_counters(resume["controller"])
+        current_version = int(resume.get("version", 0))
     # sample: drawing minibatches; ingest: taking games off the actors' queue; braked: generation
     # paused by the owed cap (a state: it holds across iterations); rounds: minibatch rounds granted
     stats = Stats(sections=("sample", "ingest"), counters=("rounds",), states=("braked",))
@@ -314,7 +326,7 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
                         buf.add_game(r)
                     c.send(_fresh_arrays(batch))
                 elif cmd == "state":
-                    c.send(buf.state())
+                    c.send({**buf.state(), "rng": rng.bit_generator.state})
                 elif cmd == "stop":
                     live.remove(c)
                     pending.pop(c, None)

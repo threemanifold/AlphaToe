@@ -28,7 +28,7 @@ from dataclasses import dataclass
 
 @dataclass
 class ControllerConfig:
-    replay_ratio: float                 # samples consumed per position generated
+    replay_ratio: float                 # samples consumed per position generated -- not elastic, should be constant across runs
     batch_size: int
     max_version_lag: int | None = None  # actors may be at most this many versions behind the trainer
     min_positions: int = 0              # the trainer waits until the buffer holds this many positions

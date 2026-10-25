@@ -520,3 +520,19 @@ block-buffered; `metrics.json` is the live record. (3) The watcher's subprocess 
 cores for ~4.5 min per hour and is otherwise invisible to the run. Decided next: async resume,
 the arena as part of the run (with a reference checkpoint for head-to-head) plus pruning and
 flushed logs, then one cheap Modal stop-and-resume dry run; speed work and multi-node after.
+
+## Graceful stop and resume (2026-10-25, commits 37e5337 and 0ba8bca)
+
+SIGTERM / SIGINT to the driver now end a run like `max_time` does: the learners finish the
+cycle, publish, write the checkpoint, the driver closes its children and dumps the snapshots
+(a repeat within a second is a duplicate, `uv run` forwards signals; a later repeat is the
+hard stop; the children ignore SIGINT so a terminal Ctrl-C reaches only the driver).
+`--resume` continues a run from `checkpoint/`: the store is truncated to just below the
+checkpoint version and the learner republishes it, every rank loads model and optimizer, the
+replay process loads the window, its sampling RNG and the controller counters, the driver keeps
+the metrics rows up to the checkpoint and continues the elapsed time. A used directory without
+`--resume` / `--fresh` is refused. Dry run on a copy of `async_uttt_2` (checkpoint v4500 with
+the 1.25 M-position window, store at v4503): versions 4501-4503 were dropped and replaced,
+the first cycle came 58 s after launch (loading the 832 MB window plus process start), losses,
+sampled age (~190), buffer size and the sample counters continued without a step, SIGTERM
+after two cycles left a checkpoint at v4503 with `resumes` = 1, no process left behind.

@@ -14,17 +14,20 @@ from viz import draw_history, draw_state, geometry_for
 from viz.pygame_ui import GameWindow
 
 
-@pytest.mark.parametrize("name", ["connect2", "tictactoe", "ultimate"])
+@pytest.mark.parametrize("name", ["connect2", "tictactoe", "ultimate", "othello"])
 def test_geometry_round_trip(name):
     g = make_game(name)
     geo = geometry_for(g)
     for a in range(g.action_size):
+        if a == geo.pass_action:
+            assert geo.rc_of(a) is None
+            continue
         r, c = geo.rc_of(a)
         assert 0 <= r < geo.rows and 0 <= c < geo.cols
         assert geo.action_at(r, c) == a
 
 
-@pytest.mark.parametrize("name", ["connect2", "tictactoe", "ultimate"])
+@pytest.mark.parametrize("name", ["connect2", "tictactoe", "ultimate", "othello"])
 def test_matplotlib_renders(name, tmp_path):
     g = make_game(name)
     outcome, hist = play_game(g, {1: RandomAgent(0), -1: RandomAgent(1)})
@@ -36,7 +39,7 @@ def test_matplotlib_renders(name, tmp_path):
     assert (tmp_path / "strip.png").stat().st_size > 0
 
 
-@pytest.mark.parametrize("name", ["connect2", "tictactoe", "ultimate"])
+@pytest.mark.parametrize("name", ["connect2", "tictactoe", "ultimate", "othello"])
 def test_pygame_window_plays_and_undoes(name, tmp_path):
     g = make_game(name)
     win = GameWindow(g, {1: HumanAgent(), -1: RandomAgent(0)})

@@ -20,8 +20,12 @@ X_COLOR, O_COLOR = "#d1495b", "#1f6fb2"
 HEAT = plt.get_cmap("YlOrRd")
 
 
-def _mark(ax, x, y, v, size, lw, alpha=1.0, zorder=3):
-    """Draw X or O centred at (x, y) with the given size (in data units)."""
+def _mark(ax, x, y, v, size, lw, alpha=1.0, zorder=3, disc=False):
+    """Draw X or O (or a filled disc of X's / O's colour) centred at (x, y) with the given size (in data units)."""
+    if disc and v in (1, -1):
+        ax.add_patch(plt.Circle((x, y), size * 0.4, color=X_COLOR if v == 1 else O_COLOR, ec="k", lw=0.8,
+                                alpha=alpha, zorder=zorder))
+        return
     h = size * 0.32
     if v == 1:
         ax.plot([x - h, x + h], [y - h, y + h], color=X_COLOR, lw=lw, alpha=alpha, solid_capstyle="round", zorder=zorder)
@@ -50,6 +54,8 @@ def draw_state(game: Game, state: State, ax=None, policy=None, value=None,
         policy = np.asarray(policy, dtype=float)
         pmax = policy.max() if policy.max() > 0 else 1.0
         for a in np.flatnonzero(policy > 1e-4):
+            if geo.rc_of(int(a)) is None:   # pass has no cell
+                continue
             r, c = geo.rc_of(int(a))
             # colour scales with absolute probability but is boosted for the best
             # move(s) so peaked and flat policies both read well; capped so the
@@ -71,13 +77,13 @@ def draw_state(game: Game, state: State, ax=None, policy=None, value=None,
         for c in range(C):
             v = geo.cell_value(state, r, c)
             if v:
-                _mark(ax, c + 0.5, r + 0.5, v, 1.0, lw)
+                _mark(ax, c + 0.5, r + 0.5, v, 1.0, lw, disc=geo.stone == "disc")
             elif show_action_labels and not state.is_terminal:
                 ax.text(c + 0.5, r + 0.5, game.action_to_str(geo.action_at(r, c)),
                         ha="center", va="center", fontsize=6, color="#999", zorder=3)
 
     # last move marker
-    if last_action is not None:
+    if last_action is not None and geo.rc_of(last_action) is not None:
         r, c = geo.rc_of(last_action)
         ax.add_patch(Rectangle((c + 0.05, r + 0.05), 0.9, 0.9, fill=False, color="#2a9d8f", lw=2, zorder=4))
 

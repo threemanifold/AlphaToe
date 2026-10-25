@@ -4,6 +4,8 @@ Play or watch a game.
     uv run play connect2                        # human (X) vs random (O), pygame window
     uv run play tictactoe --x minimax --o human
     uv run play ultimate --x random --o random --delay 0.2
+    uv run play othello --x human --o human     # two people at one window (othello6: the 6x6 board)
+    uv run play othello --x human --o mcts --sims 400
     uv run play tictactoe --x minimax --o minimax --ui text
     uv run play tictactoe --x random --o random --ui mpl --out game.png
     uv run play ultimate --x mcts --o human --sims 500 --rollouts 2

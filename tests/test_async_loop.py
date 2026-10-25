@@ -219,3 +219,44 @@ def test_single_strategy_refuses_two_learners():
     import pytest
     with pytest.raises(ValueError):
         train_async(AsyncConfig(total_steps=1, learners=2, strategy="single"), verbose=False)
+
+
+def test_sigterm_finishes_the_cycle_and_checkpoints(tmp_path):
+    """A graceful stop: SIGTERM to the driver completes the cycle, publishes, writes the checkpoint
+    (which a plain kill would not) and exits 0 with the snapshot log on disk."""
+    import os
+    import signal
+    import subprocess
+    from pathlib import Path
+    import sys
+    import time
+    run = tmp_path / "run"
+    code = (
+        "from async_az.async_loop import AsyncConfig, train_async\n"
+        f"cfg = AsyncConfig(game='tictactoe', n_simulations=10, hidden=16, n_layers=1, batch_size=16, window_games=60,\n"
+        f"                  replay_ratio=2.0, min_positions=50, publish_every=10, max_time=600, actors=2, servers=1,\n"
+        f"                  games=4, groups=2, report_every=0.2, out_dir={str(run)!r}, ckpt_every=10_000)\n"
+        "train_async(cfg, verbose=False)\n")
+    proc = subprocess.Popen([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1])
+    try:
+        t0 = time.time()
+        while time.time() - t0 < 90:                      # wait for a few cycles, no checkpoint yet
+            if (run / "metrics.json").exists() and len(json.loads((run / "metrics.json").read_text())) >= 3:
+                break
+            assert proc.poll() is None, "the run died before producing cycles"
+            time.sleep(0.2)
+        else:
+            pytest.fail("no cycles within 90 s")
+        assert not (run / "checkpoint").exists()
+        os.kill(proc.pid, signal.SIGTERM)
+        assert proc.wait(timeout=90) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    m = json.loads((run / "metrics.json").read_text())
+    ck = json.loads((run / "checkpoint" / "run.json").read_text())
+    assert ck["version"] == m[-1]["version"] and ck["step"] == m[-1]["step"] == 10 * ck["version"]
+    assert (run / "checkpoint" / "buffer.pt").exists() and (run / "checkpoint" / "model" / "optimizer.pt").exists()
+    assert (run / "params" / f"v{ck['version']:06d}.pt").exists()
+    assert int((run / "params" / "latest").read_text()) == ck["version"]
+    assert (run / "snapshots.jsonl").exists()

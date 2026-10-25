@@ -26,9 +26,11 @@ import json
 import multiprocessing as mp
 import os
 import queue
+import signal
 import socket
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -125,6 +127,17 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def _child_main(target, args, kwargs):
+    """Process target wrapper: the terminal sends Ctrl-C to the whole process group, but only
+    the driver should act on it (it asks the run to finish); the children ignore SIGINT."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    return target(*args, **kwargs)
+
+
+def _process(ctx, target, args=(), kwargs=None, name=None) -> mp.Process:
+    return ctx.Process(target=_child_main, args=(target, tuple(args), dict(kwargs or {})), name=name)
+
+
 def _spawn(ctx, device: str, **kw) -> mp.Process:
     """Start a child pinned to ``device``. A ``cuda:N`` entry masks the child to that one GPU
     (it sees it as ``cuda``), so no process can touch a GPU it was not given."""
@@ -134,7 +147,7 @@ def _spawn(ctx, device: str, **kw) -> mp.Process:
         device = "cuda"
     try:
         kwargs = {**kw.pop("kwargs", {}), "device": device}
-        p = ctx.Process(**kw, kwargs=kwargs)
+        p = _process(ctx, **kw, kwargs=kwargs)
         p.start()
     finally:
         if saved is None:
@@ -161,6 +174,7 @@ class _Runtime:
         self.stop = ctx.Event()              # servers
         self.stop_actors = ctx.Event()       # actors stop first (see close())
         self.stop_learners = ctx.Event()
+        self.finish = ctx.Event()            # graceful: the learners end at the next cycle boundary (with a checkpoint)
         self.stop_replay = ctx.Event()
         self.log = StatsLog()
         self._closing = False
@@ -174,9 +188,10 @@ class _Runtime:
             conns.append(service_end)
             self.learners.append(_spawn(ctx, learner_devs[r], target=run_learner_process,
                                         args=(r, cfg.learners, cfg, store, learner_end, self.reports, self.stop_learners),
-                                        kwargs=dict(init=init, t_start=t_start), name=f"learner{r}"))
+                                        kwargs=dict(init=init, t_start=t_start, finish_event=self.finish),
+                                        name=f"learner{r}"))
             learner_end.close()              # the child holds the only copy: its exit is EOF for the replay process
-        self.replay = ctx.Process(target=run_replay_process,
+        self.replay = _process(ctx, target=run_replay_process,
                                   args=(game.name, cfg.window_games, cfg.augment, cfg.seed, self.ingest, conns, False),
                                   kwargs=dict(controller=cfg.controller_config(), report_queue=self.reports,
                                               report_every=cfg.report_every, stop_event=self.stop_replay), name="replay")
@@ -190,7 +205,7 @@ class _Runtime:
                                            report_queue=self.reports, report_every=cfg.report_every,
                                            server_id=j), name=f"server{j}")
                         for j in range(cfg.servers)]
-        self.actors = [ctx.Process(target=run_actor_process,
+        self.actors = [_process(ctx, target=run_actor_process,
                                    args=(game.name, ep, cfg.actor_config(), cfg.seed * 1000 + i, None, self.ingest),
                                    kwargs=dict(stop_event=self.stop_actors, report_queue=self.reports,
                                                report_every=cfg.report_every), name=f"actor{i}")
@@ -260,10 +275,45 @@ class _Runtime:
         self.transport.close()
 
 
+@contextmanager
+def _signals_finish(rt: _Runtime, verbose: bool, repeat_after: float = 1.0):
+    """While a run is live (through its close), SIGTERM / SIGINT ask it to finish: the learners
+    complete the cycle, publish, write the checkpoint and report the final cycle, and the
+    driver closes as after ``max_time``. The same signal again, more than ``repeat_after``
+    seconds later, is the hard stop (the learners leave at once, no checkpoint); sooner it is
+    taken as a duplicate (``uv run`` forwards a signal to its child, and a ``pkill -f`` that
+    matches both delivers two). Handlers can only live in the main thread; elsewhere (tests
+    driving runs from a thread) nothing is installed and the signals keep their default effect."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    first: list[float] = []
+
+    def on_signal(signum, _frame):
+        now = time.monotonic()
+        if not first:
+            first.append(now)
+            rt.finish.set()
+            if verbose:
+                print(f"{signal.Signals(signum).name}: finishing the cycle and writing the checkpoint "
+                      "(the same signal again after a second stops at once)", flush=True)
+        elif now - first[0] > repeat_after and not rt.stop_learners.is_set():
+            rt.stop_learners.set()
+            if verbose:
+                print(f"{signal.Signals(signum).name} again: stopping now", flush=True)
+
+    saved = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        yield
+    finally:
+        for s, h in saved.items():
+            signal.signal(s, h)
+
+
 def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict], None] | None = None):
     """Returns ``(net, metrics, log)``: the final published weights, one metrics row per published
     version (losses, controller and lag gauges, and the probe over that cycle, see ``probe.py``),
-    and the snapshot log."""
+    and the snapshot log. SIGTERM / SIGINT end the run gracefully (``_signals_finish``)."""
     if cfg.total_steps is None and cfg.max_time is None:
         raise ValueError("set total_steps and/or max_time")
     if cfg.learners > 1 and cfg.strategy == "single":
@@ -282,40 +332,41 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
         print(f"{cfg.game}: {rt.ready['describe']}, {rt.ready['n_params']} params, async: {cfg.actors} actors x "
               f"G{cfg.games} K{cfg.groups}, {cfg.servers} server(s), {cfg.learners} learner(s), ratio {cfg.replay_ratio}, "
               f"window {cfg.window_games} games, publish every {cfg.publish_every} steps")
-    try:
-        while True:
-            try:
-                kind, _rank, c = rt.events.get(timeout=1.0)
-            except queue.Empty:
-                rt.check_alive()
-                if rt.learners_done() and rt.events.empty():
-                    raise RuntimeError("the learners exited without a final cycle")
-                continue
-            if kind != "cycle":
-                continue
-            t0, t1, info = c["t0"], c["t1"], c["info"]
-            m = {"version": c["version"], "step": c["step"], "elapsed": t1 - t_start, "t0": t0, "t1": t1,
-                 **{k: c["losses"][k] for k in ("loss_policy", "loss_value", "loss")},
-                 **{k: v for k, v in info.items() if isinstance(v, (int, float))},
-                 **flatten(probe(rt.log, t0, t1))}
-            metrics.append(m)
+    with _signals_finish(rt, verbose):
+        try:
+            while True:
+                try:
+                    kind, _rank, c = rt.events.get(timeout=1.0)
+                except queue.Empty:
+                    rt.check_alive()
+                    if rt.learners_done() and rt.events.empty():
+                        raise RuntimeError("the learners exited without a final cycle")
+                    continue
+                if kind != "cycle":
+                    continue
+                t0, t1, info = c["t0"], c["t1"], c["info"]
+                m = {"version": c["version"], "step": c["step"], "elapsed": t1 - t_start, "t0": t0, "t1": t1,
+                     **{k: c["losses"][k] for k in ("loss_policy", "loss_value", "loss")},
+                     **{k: v for k, v in info.items() if isinstance(v, (int, float))},
+                     **flatten(probe(rt.log, t0, t1))}
+                metrics.append(m)
+                if out_dir:
+                    (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
+                if verbose:
+                    print(f"v{m['version']:4d} step {m['step']:6d} {m['elapsed']:6.0f}s  loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}  "
+                          f"buf {m.get('positions', 0):6d}  owed {m.get('samples_owed', 0):8.0f}  "
+                          f"age {m.get('sampled_age_mean', 0):4.1f}  trainer idle {m.get('trainer_idle', 0):.0%}  "
+                          f"{m.get('states_per_s', 0):6.0f} states/s {m.get('games_per_s', 0):5.2f} games/s  "
+                          f"actor idle {m.get('actor_idle', 0):.0%}  server idle {m.get('server_idle', 0):.0%}  "
+                          f"bottleneck {m.get('bottleneck')}", flush=True)
+                if on_cycle:
+                    on_cycle(m)
+                if c["final"]:
+                    break
+        finally:
+            rt.close()
             if out_dir:
-                (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
-            if verbose:
-                print(f"v{m['version']:4d} step {m['step']:6d} {m['elapsed']:6.0f}s  loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}  "
-                      f"buf {m.get('positions', 0):6d}  owed {m.get('samples_owed', 0):8.0f}  "
-                      f"age {m.get('sampled_age_mean', 0):4.1f}  trainer idle {m.get('trainer_idle', 0):.0%}  "
-                      f"{m.get('states_per_s', 0):6.0f} states/s {m.get('games_per_s', 0):5.2f} games/s  "
-                      f"actor idle {m.get('actor_idle', 0):.0%}  server idle {m.get('server_idle', 0):.0%}  "
-                      f"bottleneck {m.get('bottleneck')}")
-            if on_cycle:
-                on_cycle(m)
-            if c["final"]:
-                break
-    finally:
-        rt.close()
-        if out_dir:
-            rt.log.dump(out_dir / "snapshots.jsonl")
+                rt.log.dump(out_dir / "snapshots.jsonl")
     net, _ = store.load()
     return net, metrics, rt.log
 

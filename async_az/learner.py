@@ -60,12 +60,17 @@ def write_checkpoint(out_dir: Path, strategy, trainer, run: dict, buffer_state: 
 
 
 def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_event, device: str = "cpu",
-                        init: str | None = None, t_start: float | None = None):
+                        init: str | None = None, t_start: float | None = None, finish_event=None):
     """Process entry point. ``cfg`` is the run's ``AsyncConfig``; ``conn`` this rank's replay pipe
     (``None`` for a rank that holds none); ``reports`` the driver's queue; ``init`` the process
     group's rendezvous (``world > 1``); ``t_start`` the run's wall-clock start (``max_time``
     counts from it). Each rank trains on its share of the global batch (``local_batch``) and
-    the reported losses are averaged over the ranks."""
+    the reported losses are averaged over the ranks.
+
+    Two ways to end: ``stop_event`` is the hard stop (checked while waiting for a batch too; the
+    learner leaves at once, no checkpoint), ``finish_event`` the graceful one (checked at the
+    cycle boundary only: the current cycle completes, then publish, checkpoint and the final
+    cycle message, exactly as when ``total_steps`` / ``max_time`` run out)."""
     if cfg.learner_threads is not None:
         torch.set_num_threads(cfg.learner_threads)
     torch.manual_seed(cfg.seed)                   # the same initial weights on every rank
@@ -118,7 +123,8 @@ def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_e
                     info = client.published(version)
                 t1 = time.time()
                 reports.put(Snapshot("trainer", rank, t1, snap()))     # exact values at the cycle's edge
-                done = stop_event.is_set() or (cfg.total_steps is not None and step >= cfg.total_steps) or \
+                done = stop_event.is_set() or (finish_event is not None and finish_event.is_set()) or \
+                    (cfg.total_steps is not None and step >= cfg.total_steps) or \
                     (cfg.max_time is not None and t1 - t_start >= cfg.max_time)
                 done = strategy.agree(done)
                 if strategy.is_publisher:

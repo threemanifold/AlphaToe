@@ -11,7 +11,11 @@ published version, loadable by ``PolicyValueNet.load`` and the arena scripts), `
 
     caffeinate -i nohup uv run python -m scripts.train_async --run async_uttt_1 > checkpoints/async_uttt_1.log 2>&1 &
 
-Stop: ``pkill -f scripts.train_async`` and then ``pkill -f multiprocessing`` for its children.
+Stop: ``pkill -TERM -f scripts.train_async`` (once). The run finishes its current cycle (~10 s at
+these settings), publishes, writes ``checkpoint/`` and exits cleanly with its children; the
+spawned workers do not match that pattern and must not be killed separately. A second SIGTERM
+stops at once without the checkpoint. The per-cycle log line is flushed, so the ``.log`` file
+is current.
 """
 from __future__ import annotations
 

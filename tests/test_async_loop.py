@@ -309,3 +309,19 @@ def test_resume_continues_the_run(tmp_path):
     net3, m3, _ = train_async(_tiny(tmp_path, total_steps=20, fresh=True), verbose=False)
     assert [r["version"] for r in m3] == [1, 2] and net3.meta["version"] == 2
     assert sorted(int(f.stem[1:]) for f in (run / "params").glob("v*.pt")) == [0, 1, 2]
+
+
+def test_resume_is_elastic_in_process_counts(tmp_path):
+    """The checkpoint holds nothing about how many actors, servers or learners made it: a run
+    saved by one learner continues under two DDP learners (same global batch, each rank loads
+    the same model and optimizer state), more actors and servers."""
+    run = tmp_path / "run"
+    _, m1, _ = train_async(_tiny(tmp_path, total_steps=40, ckpt_every=4, actors=2, servers=1), verbose=False)
+    _, m2, log = train_async(_tiny(tmp_path, total_steps=80, ckpt_every=100, resume=True,
+                                   actors=3, servers=2, learners=2), verbose=False)
+    assert [r["version"] for r in m2] == list(range(1, 9)) and m2[:4] == m1
+    assert m2[-1]["samples_consumed"] == 80 * 16 and m2[-1]["step"] == 80         # the global batch, counted once
+    assert sorted(log.ids("actor")) == [0, 1, 2] and sorted(log.ids("server")) == [0, 1]
+    assert sorted(log.ids("trainer")) == [0, 1]
+    ck = json.loads((run / "checkpoint" / "run.json").read_text())
+    assert ck["version"] == 8 and ck["resumes"] == 1 and ck["config"]["learners"] == 2

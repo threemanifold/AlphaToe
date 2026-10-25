@@ -484,3 +484,39 @@ server reloads at a time, the actors' fewest-in-flight routing keeps them busy o
 and, as the real fix, a background reload into a second device copy swapped between rounds.
 The next wall is the actors: 32 of them on 40 cores at 95 %, ~6.5k states/s each on a
 container vCPU, i.e. the compiled game core or more cores.
+
+## Long local run `async_uttt_2` (2026-10-24 22:50 → 2026-10-25 09:49): beats the champion
+
+`scripts/train_async.py --run async_uttt_2` on the laptop, champion hyperparameters (3×512,
+400 sims, batch 512, lr 1e-3, ratio 15, window 24 000 games, temperature 6 moves), 10 actors
+G48 K2, 2 CPU servers, 1 learner, publish every 100 steps, checkpoint every 180 versions, no
+resume. Stopped by hand after 12.0 h at version 4503; the result files are in
+`analysis/async_az/results/async_uttt_2/` (arena rows, head-to-head, config, every 10th
+metrics row), the weights in the gitignored `checkpoints/async_uttt_2/`.
+
+| | this run | champion uttt_10 (sync) |
+|---|---|---|
+| wall time | 12.0 h | 14.3 h |
+| positions generated | 15.4 M (293k games) | 6.6 M |
+| learner samples | 231 M (ratio 15.1 realized) | ratio 15 |
+| pos/s | 380 → 350 (longer games) | 158 |
+| states/s | 125k → 116k | – |
+| idle: actor / server / trainer | 16 / 9 / 80 % (server-bound) | – |
+| sampled age (versions) | 187 once the window filled | window 30 iterations |
+| losses at the end | policy 1.33 (still falling), value 0.34 (flat since hour 6) | – |
+
+Hourly arena (`analysis/async_az/arena_watch.py`, 50 games, 400 sims vs rollout MCTS, seed =
+version): −0.86 (v0), 0.06 (v406), 0.54 (v819), 0.78 (v1230), 0.88 (v1638), 0.82, 0.80,
+0.92 (v2856), 0.98 (v3257, 7.5 h) → budget doubled to 3200 sims: 0.76 (v3655), 0.80 (v4072).
+The champion's it200 scores 0.96 vs 1600 sims. Head-to-head v4464 vs uttt_10 it200, 100
+games, 400 sims each, 6 temperature moves: **W 46 D 33 L 21, score 0.62 (SE 0.05)**, i.e. a
+clear win after 83 % of the champion's wall time on the same laptop.
+
+Operational findings: (1) every published version is kept in `params/` (3 MB each, 1.2 GB/h)
+and the 0.8 GB buffer checkpoint on top; with the downloaded GPU-probe weights (~87 GB) the
+disk reached 3.3 GiB free and the run would have died within two hours: pruning (keep the
+measured versions and the last few) belongs to the run itself. (2) stdout under nohup is
+block-buffered; `metrics.json` is the live record. (3) The watcher's subprocess costs two
+cores for ~4.5 min per hour and is otherwise invisible to the run. Decided next: async resume,
+the arena as part of the run (with a reference checkpoint for head-to-head) plus pruning and
+flushed logs, then one cheap Modal stop-and-resume dry run; speed work and multi-node after.

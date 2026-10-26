@@ -17,6 +17,9 @@ infra = [
     "runpod>=1.6.1",
     "skypilot[runpod]>=0.10",
 ]
+ray = [
+    "ray>=2.59.0",
+]
 
 [project.scripts]
 play = "scripts.play:main"

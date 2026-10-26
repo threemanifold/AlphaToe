@@ -615,3 +615,27 @@ to the rule (31 files, all measured versions kept). Throughput on this box: ~40k
 ~145 pos/s from 4 actors, server-bound with batches of ~18 (one server sharing the L4 with the
 learner, 4 actors x 2 groups x 8 states: round overhead dominates at this size); actors ~23 %
 wait. A test box, not a throughput box. Pod torn down, API lists no pods.
+
+## Ray step 1: install and primitive baseline (2026-10-26, branch `ray-runtime`)
+
+Plan in `ray_plan.md`. Ray 2.59.0 as the optional extra `ray` (`uv sync --extra ray`); no
+module outside `analysis/async_az/ray_bench.py` imports it. First surprise: a driver started
+by `uv run` makes Ray 2.59 start its workers through `uv run` as well (the
+`RAY_ENABLE_UV_RUN_RUNTIME_ENV` hook, on by default); on this laptop those workers die with
+`No module named 'ray'` (also with `--directory`), and the first actor call hangs forever.
+With the hook off (the env var set to 0 before `import ray`) the workers run the venv's own
+interpreter: `ray.init` 7.6 s, first actor call 0.08 s, shutdown 1.5 s. Every Ray entry point
+of ours sets that variable.
+
+The bench (14-core M4 Pro, 24-state uint8 request of 11.9 KB; `transport_bench.py` numbers in
+brackets): actor call 170 us sequential and 44 us pipelined (22.7k calls/s);
+`ray.wait(timeout=0)` 2 us; the request as a direct actor call with a response-sized answer
+306 us round trip, 5.9k requests/s with 2 in flight and 9.1k with 8; object store put + get
+219 us for the request, 918 us for 4 MB; `ray.util.queue.Queue` on one shared queue 2.2k
+msgs/s with one producer [mp queue 84k], flat at 1.9k with 4 or 8 producers [8k], 2.7k with
+8 producers and 2 consumers [pipes 140-160k]. The queue is one actor on one thread, so adding
+producers only stretches their puts (0.5 ms alone, 3.3 ms at 8). Consequences: the Ray queue
+transport (step 3) will cap the whole system near 1k requests/s, about 25k states/s, i.e.
+below one laptop actor's demand; the flag and board reads at 170 us justify the cached events
+(poll at most every 0.1 s); liveness checks are free; and direct actor calls are the measured
+5-8x better link for the optimisation discussion after step 7.

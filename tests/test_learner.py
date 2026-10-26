@@ -54,7 +54,7 @@ class _FakeClient:
     """Answers every request at once with a fixed minibatch (numpy, as the replay process sends)."""
 
     def __init__(self, batch):
-        self.batch, self.pending, self.conn = batch, 0, self
+        self.batch, self.pending, self.channel = batch, 0, self
 
     def request(self, bs):
         self.pending += 1

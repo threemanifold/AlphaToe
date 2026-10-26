@@ -39,6 +39,7 @@ from typing import Callable
 from games import make_game
 from .actor import ActorConfig, run_actor_process
 from .arena import ArenaConfig, run_arena_process
+from .channel import channel_pair
 from .controller import ControllerConfig
 from .inference import run_server_process
 from .learner import run_learner_process
@@ -245,14 +246,14 @@ class _Runtime:
         init = f"tcp://127.0.0.1:{_free_port()}" if cfg.learners > 1 else None   # the process group's rendezvous
         conns, self.learners = [], []
         for r in range(cfg.learners):
-            learner_end, service_end = ctx.Pipe()
+            learner_end, service_end = channel_pair(ctx)
             conns.append(service_end)
             self.learners.append(_spawn(ctx, learner_devs[r], target=run_learner_process,
                                         args=(r, cfg.learners, cfg, store, learner_end, self.reports, self.stop_learners),
                                         kwargs=dict(init=init, t_start=t_start, finish_event=self.finish,
                                                     resume=resume),
                                         name=f"learner{r}"))
-            learner_end.close()              # the child holds the only copy: its exit is EOF for the replay process
+            learner_end.release()            # the child holds the only copy: if it dies, the replay process sees EOF
         self.replay = _process(ctx, target=run_replay_process,
                                   args=(game.name, cfg.window_games, cfg.augment, cfg.seed, self.ingest, conns, False),
                                   kwargs=dict(controller=cfg.controller_config(), report_queue=self.reports,

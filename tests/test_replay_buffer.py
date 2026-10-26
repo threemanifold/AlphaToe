@@ -5,6 +5,7 @@ import numpy as np
 import torch
 
 from agents.network import make_net
+from async_az.channel import channel_pair
 from async_az.replay_buffer import GameReplayBuffer, PrefetchSampler, ReplayClient, run_replay_process
 from async_az.selfplay import GameRecord, selfplay_game
 from async_az.transport import wait_until
@@ -71,7 +72,7 @@ def test_state_round_trip_keeps_versions():
 
 def _service(ctx, staged, window=20):
     ingest = ctx.Queue()
-    a, b = ctx.Pipe()
+    a, b = channel_pair(ctx)
     proc = ctx.Process(target=run_replay_process, args=("tictactoe", window, True, 0, ingest, [b], staged))
     proc.start()
     return ingest, ReplayClient(a), proc

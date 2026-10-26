@@ -41,6 +41,7 @@ from .actor import Actor, ActorConfig, run_actor_process
 from .controller import Controller
 from .inference import InferenceServer, run_server_process
 from .params import ParameterStore
+from .channel import channel_pair
 from .replay_buffer import GameReplayBuffer, PrefetchSampler, ReplayClient, _fresh_arrays, run_replay_process
 from .payload import Payload
 from .transport import LocalTransport, make_transport
@@ -227,8 +228,7 @@ class _MP:
         self.cmd_queues = [ctx.Queue() for _ in range(cfg.actors)]
         self.stats_queue, self.ingest, self.stop = ctx.Queue(), ctx.Queue(), ctx.Event()
         self.eps = eps = [t.actor_endpoint(i, capacity=cfg.groups) for i in range(cfg.actors)]
-        learner_end, self.service_end = ctx.Pipe()
-        service_end = self.service_end
+        learner_end, service_end = channel_pair(ctx)
         self.client = ReplayClient(learner_end)
         self.replay = ctx.Process(target=run_replay_process,
                                   args=(game.name, cfg.window * cfg.games_per_iter, cfg.augment, cfg.seed,

@@ -26,12 +26,12 @@ from __future__ import annotations
 import queue
 import time
 from collections import deque
-from multiprocessing.connection import Connection, wait
 
 import numpy as np
 
 from games.base import Game
 from training.buffer import ReplayBuffer
+from .channel import Channel, Closed, wait_any
 from .controller import Controller, ControllerConfig
 from .selfplay import GameRecord
 from .stats import Reporter, Stats
@@ -107,18 +107,19 @@ class GameReplayBuffer(ReplayBuffer):
 
 # ====================================================================== service
 class ReplayClient:
-    """Learner-side handle on the replay process: one duplex pipe, requests answered in order."""
+    """Learner-side handle on the replay process: one duplex channel (``channel.py``), requests
+    answered in order."""
 
-    def __init__(self, conn: Connection):
-        self.conn = conn
+    def __init__(self, channel: Channel):
+        self.channel = channel
         self.pending = 0        # sample requests posted but not yet received
 
     def request(self, batch_size: int) -> None:
-        self.conn.send(("sample", batch_size))
+        self.channel.send(("sample", batch_size))
         self.pending += 1
 
     def receive(self):
-        out = self.conn.recv()
+        out = self.channel.recv()
         self.pending -= 1
         return out
 
@@ -130,8 +131,8 @@ class ReplayClient:
     def _call(self, cmd: str, arg=None):
         if self.pending:
             raise RuntimeError(f"{self.pending} sample request(s) still in flight; receive them first")
-        self.conn.send((cmd, arg))
-        return self.conn.recv()
+        self.channel.send((cmd, arg))
+        return self.channel.recv()
 
     def info(self, current_version: int | None = None) -> dict:
         return self._call("info", current_version)
@@ -150,8 +151,9 @@ class ReplayClient:
         return self._call("state")
 
     def stop(self) -> None:
-        self.conn.send(("stop", None))
-        self.conn.close()
+        """Leave: the service drops this learner (and its pending requests) on the channel's
+        close marker."""
+        self.channel.close()
 
 
 class PrefetchSampler:
@@ -189,7 +191,7 @@ class PrefetchSampler:
             if self.to_request is not None:
                 self.to_request -= 1
         with self.stats.time("wait"):
-            while not c.conn.poll(self.wait_timeout):
+            while not c.channel.poll(self.wait_timeout):
                 if self.on_wait is not None:
                     self.on_wait()
         self.stats.count("batches")
@@ -210,11 +212,11 @@ def _fresh_arrays(records: list[GameRecord]) -> dict:
 
 
 def run_replay_process(game_name: str, window: int, augment: bool, seed: int, ingest_queue,
-                       conns: list[Connection], staged: bool = False, poll: float = 0.001,
+                       conns: list[Channel], staged: bool = False, poll: float = 0.001,
                        controller: ControllerConfig | None = None, report_queue=None,
                        report_every: float = 1.0, stop_event=None, resume: dict | None = None):
     """Process entry point. ``ingest_queue``: finished ``GameRecord``s from the actors.
-    ``conns``: one pipe end per learner. ``staged``: hold arriving games until a learner's
+    ``conns``: one channel per learner (``channel.py``); a learner leaves by closing its end. ``staged``: hold arriving games until a learner's
     ``commit(n)`` inserts them in index order (sync mode); otherwise insert on arrival.
     ``controller``: grant minibatches on the training budget (see the module docstring);
     without it every sample request is answered at once. ``report_queue``: periodic
@@ -241,7 +243,7 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
     # sample: drawing minibatches; ingest: taking games off the actors' queue; braked: generation
     # paused by the owed cap (a state: it holds across iterations); rounds: minibatch rounds granted
     stats = Stats(sections=("sample", "ingest"), counters=("rounds",), states=("braked",))
-    pending: dict[Connection, deque[int]] = {}    # per learner: queued sample requests awaiting the budget
+    pending: dict[Channel, deque[int]] = {}       # per learner: queued sample requests awaiting the budget
     rep = Reporter(report_queue, "replay", 0, report_every)
 
     def ingest() -> None:
@@ -295,10 +297,10 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
             stats.state("braked", braked)
             if not braked:
                 ingest()
-            for c in wait(live, timeout=poll):
+            for c in wait_any(live, timeout=poll):
                 try:
                     cmd, arg = c.recv()
-                except EOFError:
+                except Closed:                  # the learner left (closed its end, or died)
                     live.remove(c)
                     pending.pop(c, None)
                     continue
@@ -327,9 +329,6 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
                     c.send(_fresh_arrays(batch))
                 elif cmd == "state":
                     c.send({**buf.state(), "rng": rng.bit_generator.state})
-                elif cmd == "stop":
-                    live.remove(c)
-                    pending.pop(c, None)
                 else:
                     raise ValueError(f"unknown replay command {cmd!r}")
             grant()

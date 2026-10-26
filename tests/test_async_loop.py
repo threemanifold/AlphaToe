@@ -9,6 +9,7 @@ import torch
 
 from agents.network import make_net
 from async_az.async_loop import AsyncConfig, train_async
+from async_az.channel import channel_pair
 from async_az.controller import ControllerConfig
 from async_az.inference import InferenceServer
 from async_az.params import ParameterStore
@@ -43,7 +44,7 @@ def _setup():
 
 def _service(ctx, n_learners, controller, reports=None):
     ingest = ctx.Queue()
-    pipes = [ctx.Pipe() for _ in range(n_learners)]
+    pipes = [channel_pair(ctx) for _ in range(n_learners)]
     proc = ctx.Process(target=run_replay_process,
                        args=("tictactoe", 50, True, 0, ingest, [b for _, b in pipes], False),
                        kwargs=dict(controller=controller, report_queue=reports, report_every=0.1))
@@ -58,11 +59,11 @@ def test_budget_holds_a_sample_request_until_games_arrive():
     ingest, (client,), proc = _service(ctx, 1, ctl)
     try:
         client.request(8)
-        assert not client.conn.poll(0.5)                 # nothing generated: nothing owed
+        assert not client.channel.poll(0.5)                 # nothing generated: nothing owed
         recs = _records(g, net, seeds=[1, 2])            # ~10-18 positions -> owed 2x that
         for r in recs:
             ingest.put(r)
-        assert client.conn.poll(5)
+        assert client.channel.poll(5)
         obs, *_ = client.receive()
         assert obs.shape[0] == 8
         n_pos = sum(len(r.samples) for r in recs)
@@ -75,9 +76,9 @@ def test_budget_holds_a_sample_request_until_games_arrive():
             client.request(8)
         for _ in range(k):
             client.receive()
-        assert not client.conn.poll(0.3) and client.pending == 1
+        assert not client.channel.poll(0.3) and client.pending == 1
         ingest.put(_records(g, net, seeds=[3])[0])
-        assert client.conn.poll(5)
+        assert client.channel.poll(5)
         client.receive()
     finally:
         client.stop()
@@ -95,9 +96,9 @@ def test_two_learners_are_granted_in_rounds():
             ingest.put(r)
         assert wait_until(lambda: a.info()["games"] == 2, timeout=10)
         a.request(4)
-        assert not a.conn.poll(0.5)                      # b has no request yet: no round
+        assert not a.channel.poll(0.5)                      # b has no request yet: no round
         b.request(4)
-        assert a.conn.poll(5) and b.conn.poll(5)
+        assert a.channel.poll(5) and b.channel.poll(5)
         a.receive(); b.receive()
         assert a.published(1)["samples_consumed"] == 8
     finally:

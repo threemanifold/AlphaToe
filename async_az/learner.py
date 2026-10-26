@@ -147,4 +147,6 @@ def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_e
         pass
     finally:
         rep.final(snap)
+        if client is not None:
+            client.stop()                 # the replay service drops this learner at once
         strategy.teardown()

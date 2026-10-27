@@ -89,7 +89,7 @@ def try_to_mutate(arr):
         arr[0] = 99
         return "mutated in place"
     except ValueError as e:
-        return f"ValueError: {e}"
+        return f"ValueError: {e} and {arr.flags.writeable}"
 
 
 def example_4_zero_copy_is_read_only():
@@ -124,7 +124,6 @@ def example_5_refs_to_refs():
 
 def ex_1_shared_weights():
     """Score 16 candidate vectors against one big shared matrix, storing the matrix once."""
-    raise NotImplementedError
 
     rng = np.random.default_rng(0)
     W = rng.standard_normal((2000, 2000))  # 32 MB, imagine these are network weights
@@ -134,8 +133,8 @@ def ex_1_shared_weights():
     def score(weights, v):
         return float(np.linalg.norm(weights @ v))
 
-    w_ref = ...  # put W in the object store once
-    scores = ...  # one task per candidate, every task uses w_ref
+    w_ref = ray.put(W)
+    scores = ray.get([score.remote(w_ref, v) for v in candidates])
 
     expected = [float(np.linalg.norm(W @ v)) for v in candidates]
     check(np.allclose(scores, expected), "scores differ from the local computation")
@@ -143,7 +142,6 @@ def ex_1_shared_weights():
 
 def ex_2_diamond_dag():
     """Build the diamond  a -> (b, c) -> d  using only refs; one ray.get at the end."""
-    raise NotImplementedError
 
     @ray.remote
     def source():
@@ -161,10 +159,10 @@ def ex_2_diamond_dag():
     def combine(x, y):
         return x * y
 
-    a = ...  # source
-    b = ...  # plus_one(a)
-    c = ...  # times_two(a)
-    d = ...  # combine(b, c)
+    a = source.remote()
+    b = plus_one.remote(a)
+    c = times_two.remote(a)
+    d = combine.remote(b, c)
 
     check(isinstance(b, ray.ObjectRef) and isinstance(d, ray.ObjectRef), "use refs only")
     check(ray.get(d) == 11 * 20, f"expected 220, got {ray.get(d)}")
@@ -172,14 +170,14 @@ def ex_2_diamond_dag():
 
 def ex_3_task_resolves_nested_refs():
     """A task that receives a list of refs and fetches them itself."""
-    raise NotImplementedError
 
     parts = [ray.put(np.full(3, i)) for i in range(5)]
 
     @ray.remote
     def concat(list_of_refs):
         # `list_of_refs` is a list of ObjectRefs here (nested, so not resolved for you).
-        ...
+        list_of_parts = ray.get(list_of_refs)
+        return np.concat(list_of_parts)
 
     out = ray.get(concat.remote(parts))
     check(out.tolist() == [i for i in range(5) for _ in range(3)], f"got {out}")
@@ -187,11 +185,10 @@ def ex_3_task_resolves_nested_refs():
 
 def ex_4_mutate_safely():
     """Normalize a shared array inside a task without hitting the read-only error."""
-    raise NotImplementedError
 
     @ray.remote
     def normalize(arr):
-        ...  # return arr scaled to sum 1; the input is read-only
+        return arr / arr.sum()  # allocates a new array; the read-only input is never written
 
     ref = ray.put(np.array([1.0, 1.0, 2.0]))
     out = ray.get(normalize.remote(ref))

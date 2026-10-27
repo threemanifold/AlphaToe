@@ -48,7 +48,7 @@ def example_2_poll_with_timeout_zero():
     ref = sleepy.remote(1.0, "done")
     for _ in range(4):
         ready, _ = ray.wait([ref], timeout=0)
-        print("  ready?", bool(ready))
+        print("  ready?", bool(ready), ready)
         time.sleep(0.4)
 
 
@@ -92,7 +92,6 @@ def example_5_streaming_generator():
 
 def ex_1_first_finisher_wins():
     """Run 6 randomized 'solvers'; keep the fastest answer and cancel the rest."""
-    raise NotImplementedError
 
     @ray.remote
     def solver(seed):
@@ -102,9 +101,10 @@ def ex_1_first_finisher_wins():
 
     refs = [solver.remote(s) for s in range(6)]
     with timer("first finisher"):
-        ready, others = ...  # wait for exactly one
-        winner = ...
-    ...  # cancel every other ref
+        ready, others = ray.wait(refs, num_returns=1)
+        winner = ray.get(ready[0])
+    for other in others:
+        ray.cancel(other)
 
     durations = {s: random.Random(s).uniform(0.2, 3.0) for s in range(6)}
     check(winner == min(durations, key=durations.get), f"{winner} was not the fastest")
@@ -112,7 +112,6 @@ def ex_1_first_finisher_wins():
 
 def ex_2_bounded_in_flight():
     """Run 30 tasks while never having more than 4 outstanding at once."""
-    raise NotImplementedError
 
     @ray.remote
     def work(i):
@@ -123,10 +122,11 @@ def ex_2_bounded_in_flight():
     in_flight, results, peak = [], [], 0
     for i in range(30):
         if len(in_flight) >= max_in_flight:
-            ...  # wait for one ref, move its value into `results`, shrink `in_flight`
+            [done], in_flight = ray.wait(in_flight, num_returns=1)
+            results.append(ray.get(done))
         in_flight.append(work.remote(i))
         peak = max(peak, len(in_flight))
-    results += ...  # drain whatever is left
+    results += ray.get(in_flight)
 
     check(sorted(results) == list(range(30)), "missing results")
     check(peak <= max_in_flight, f"peak in-flight was {peak}")
@@ -134,14 +134,13 @@ def ex_2_bounded_in_flight():
 
 def ex_3_deadline():
     """Collect whatever finished within 1 second, report the rest as unfinished."""
-    raise NotImplementedError
 
     durations = [0.2, 0.5, 2.0, 0.8, 3.0, 0.1]
     refs = [sleepy.remote(d, d) for d in durations]
 
     # Hint: ray.wait with num_returns=len(refs) and a timeout returns early only when
     # everything is ready; otherwise it returns at the timeout with whatever is ready.
-    ready, not_ready = ...
+    ready, not_ready = ray.wait(refs, num_returns=len(refs), timeout=1.0)
     finished = sorted(ray.get(ready))
 
     for r in not_ready:
@@ -151,11 +150,11 @@ def ex_3_deadline():
 
 def ex_4_streaming_running_mean():
     """Write a generator task that yields the running mean of a list, one value per element."""
-    raise NotImplementedError
 
     @ray.remote
     def running_mean(xs):
-        ...  # yield mean(xs[:1]), mean(xs[:2]), ...
+        for i in range(len(xs)):
+            yield sum(xs[:i+1])/(i+1)
 
     means = [ray.get(r) for r in running_mean.remote([2, 4, 6, 8])]
     check(means == [2, 3, 4, 5], f"got {means}")

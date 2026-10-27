@@ -86,6 +86,7 @@ class AsyncConfig:
     learner_threads: int | None = None    # torch threads per learner (None: torch's default)
     devices: dict | None = None      # {"learners": [...], "servers": [...]} device per process; default all "cpu"
     # system
+    runtime: str = "mp"              # what the roles run on: "mp" (processes, ``_Runtime``); "ray" is plan step 4
     actors: int = 2
     servers: int = 1
     games: int = 16                  # G per actor
@@ -393,6 +394,8 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
         raise ValueError("strategy 'single' is one learner; use 'ddp' (or leave strategy unset) for more")
     if cfg.arena is not None and not cfg.out_dir:
         raise ValueError("the arena needs out_dir (it reads params/ and writes arena.jsonl there)")
+    if cfg.runtime not in RUNTIMES:
+        raise ValueError(f"unknown runtime {cfg.runtime!r}; one of {RUNTIMES}")
     game = make_game(cfg.game)
     out_dir = Path(cfg.out_dir) if cfg.out_dir else None
     resume: Resume | None = None
@@ -411,14 +414,10 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
             for name in ("metrics.json", "snapshots.jsonl", "arena.jsonl"):
                 (out_dir / name).unlink(missing_ok=True)
         (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
-    ctx = mp.get_context("spawn")
-    store = ParameterStore(out_dir / "params" if out_dir else Path(_tmpdir()) / "params", ctx)
-    if resume is not None:
-        store.truncate(resume.version)   # the learner republishes the checkpoint as this version
     # wall-clock stamps (t_start, t0, t1) align with the children's snapshots; on resume the elapsed
     # time (and max_time) continue from the checkpoint
     t_start = time.time() - (resume.elapsed if resume is not None else 0.0)
-    rt = _Runtime(cfg, game, store, ctx, t_start, resume)
+    rt = make_runtime(cfg, game, out_dir / "params" if out_dir else Path(_tmpdir()) / "params", t_start, resume)
     metrics: list[dict] = load_metrics(out_dir, resume.version) if resume is not None else []
     if verbose:
         print(f"{cfg.game}: {rt.ready['describe']}, {rt.ready['n_params']} params, async: {cfg.actors} actors x "
@@ -460,8 +459,29 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
             rt.close()
             if out_dir:
                 rt.log.dump(out_dir / "snapshots.jsonl")
-    net, _ = store.load()
+    net, _ = rt.store.load()
     return net, metrics, rt.log
+
+
+RUNTIMES = ("mp",)                   # "ray" joins in plan step 4
+
+
+def make_runtime(cfg: AsyncConfig, game, params_dir: Path, t_start: float, resume: Resume | None):
+    """The runtime ``train_async`` drives, chosen by ``cfg.runtime`` (Ray plan step 2, seam C), with
+    its parameter store built and, on resume, truncated to the checkpoint's version (the learner
+    republishes the checkpoint as that version).
+
+    What the driver loop and ``_signals_finish`` use of a runtime, i.e. what a sibling runtime
+    mirrors: ``store``; ``ready`` (the publisher's ready record); ``events`` (a local queue of the
+    children's messages); ``log`` (the snapshot log); the ``finish`` and ``stop_learners`` flags
+    the signal handler sets; ``check_alive()``, ``learners_done()`` and ``close()``."""
+    if cfg.runtime == "mp":
+        ctx = mp.get_context("spawn")
+        store = ParameterStore(params_dir, ctx)
+        if resume is not None:
+            store.truncate(resume.version)
+        return _Runtime(cfg, game, store, ctx, t_start, resume)
+    raise ValueError(f"unknown runtime {cfg.runtime!r}; one of {RUNTIMES}")
 
 
 def _tmpdir() -> str:

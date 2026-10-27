@@ -222,6 +222,13 @@ def test_single_strategy_refuses_two_learners():
         train_async(AsyncConfig(total_steps=1, learners=2, strategy="single"), verbose=False)
 
 
+def test_unknown_runtime_fails_before_anything_starts():
+    import pytest
+    assert AsyncConfig().runtime == "mp"
+    with pytest.raises(ValueError, match="runtime"):
+        train_async(AsyncConfig(total_steps=1, runtime="nope"), verbose=False)
+
+
 def test_sigterm_finishes_the_cycle_and_checkpoints(tmp_path):
     """A graceful stop: SIGTERM to the driver completes the cycle, publishes, writes the checkpoint
     (which a plain kill would not) and exits 0 with the snapshot log on disk."""

@@ -53,3 +53,14 @@ def test_a_dead_peer_is_closed_too_once_the_parent_released_its_copy():
     with pytest.raises(Closed):
         b.recv()
     assert isinstance(a, PipeChannel)
+
+
+def test_send_to_a_peer_that_left_is_closed_not_an_error():
+    a, b = channel_pair()
+    a.send(("sample", 8))
+    a.close()                                             # the request is still ahead of the marker
+    assert b.recv() == ("sample", 8)
+    with pytest.raises(Closed):
+        b.send("the answer")                              # a broken pipe is a departure, not an error
+    with pytest.raises(Closed):
+        b.recv()

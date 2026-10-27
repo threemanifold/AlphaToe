@@ -282,11 +282,20 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
         need = sum(pending[c][0] for c in live)
         if ctl.samples_owed < need or len(buf) < max(ctl.cfg.min_positions, 1):
             return
-        for c in live:
+        for c in list(live):
             bs = pending[c].popleft()
-            c.send(sample(bs))
+            try:
+                c.send(sample(bs))
+            except Closed:
+                drop(c)
+                continue
             ctl.on_consumed(bs)
         stats.count("rounds")
+
+    def drop(c: Channel) -> None:
+        """A learner left: forget it and its queued requests."""
+        live.remove(c)
+        pending.pop(c, None)
 
     live = list(conns)
     running = (lambda: not stop_event.is_set()) if stop_event is not None else (lambda: bool(live))
@@ -300,36 +309,34 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
             for c in wait_any(live, timeout=poll):
                 try:
                     cmd, arg = c.recv()
-                except Closed:                  # the learner left (closed its end, or died)
-                    live.remove(c)
-                    pending.pop(c, None)
-                    continue
-                if cmd == "sample":
-                    if ctl is None:
-                        c.send(sample(arg))
-                    else:
-                        pending.setdefault(c, deque()).append(arg)
-                elif cmd == "info":
-                    if arg is not None:
+                    if cmd == "sample":
+                        if ctl is None:
+                            c.send(sample(arg))
+                        else:
+                            pending.setdefault(c, deque()).append(arg)
+                    elif cmd == "info":
+                        if arg is not None:
+                            current_version = arg
+                        c.send(info())
+                    elif cmd == "published":
                         current_version = arg
-                    c.send(info())
-                elif cmd == "published":
-                    current_version = arg
-                    if ctl is not None:
-                        ctl.on_published(arg)
-                    c.send(info())
-                elif cmd == "commit":
-                    while len(staging) < arg:
-                        time.sleep(poll)
-                        ingest()
-                    staging.sort(key=lambda r: r.index)
-                    batch, staging[:] = staging[:arg], staging[arg:]
-                    for r in batch:
-                        buf.add_game(r)
-                    c.send(_fresh_arrays(batch))
-                elif cmd == "state":
-                    c.send({**buf.state(), "rng": rng.bit_generator.state})
-                else:
-                    raise ValueError(f"unknown replay command {cmd!r}")
+                        if ctl is not None:
+                            ctl.on_published(arg)
+                        c.send(info())
+                    elif cmd == "commit":
+                        while len(staging) < arg:
+                            time.sleep(poll)
+                            ingest()
+                        staging.sort(key=lambda r: r.index)
+                        batch, staging[:] = staging[:arg], staging[arg:]
+                        for r in batch:
+                            buf.add_game(r)
+                        c.send(_fresh_arrays(batch))
+                    elif cmd == "state":
+                        c.send({**buf.state(), "rng": rng.bit_generator.state})
+                    else:
+                        raise ValueError(f"unknown replay command {cmd!r}")
+                except Closed:                  # the learner left (closed its end, or died): seen on
+                    drop(c)                     # its receive, or on an answer sent into its closed end
             grant()
     rep.final(snapshot)

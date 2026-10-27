@@ -117,3 +117,21 @@ def test_service_unstaged_inserts_on_arrival():
         client.stop()
         proc.join(10)
     assert proc.exitcode == 0
+
+
+def test_service_survives_a_learner_leaving_with_requests_in_flight():
+    """The hard stop: the learner's prefetched requests sit in the pipe ahead of its close
+    marker, so the service answers into a closed end. That is a departure, not a crash."""
+    g, net = _setup()
+    ctx = mp.get_context("spawn")
+    ingest, client, proc = _service(ctx, staged=False)
+    try:
+        for r in _records(g, net, seeds=[21, 22]):
+            ingest.put(r)
+        assert wait_until(lambda: client.info()["games"] == 2, timeout=10)
+        for _ in range(3):
+            client.request(4)                             # in flight, never received
+    finally:
+        client.stop()
+        proc.join(10)
+    assert proc.exitcode == 0

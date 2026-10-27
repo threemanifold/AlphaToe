@@ -20,7 +20,9 @@ link, and the reader's ``recv`` turns the marker into ``Closed``. For pipes an `
 (the other process died, or exited without closing) becomes the same ``Closed``, so a crashed
 learner is still noticed; that fallback needs every other holder of the learner's end to have
 released its copy (``release()``: drop this process's handle without saying goodbye), which
-the driver does after spawning the learner.
+the driver does after spawning the learner. A ``send`` to a peer that already left (messages
+it posted before the marker are still answered) raises ``Closed`` as well, never an error: on
+the pipe that is the broken-pipe case, on Ray queues it is silent.
 """
 from __future__ import annotations
 
@@ -61,7 +63,10 @@ class PipeChannel:
         self.conn = conn
 
     def send(self, obj: Any) -> None:
-        self.conn.send(obj)
+        try:
+            self.conn.send(obj)
+        except BrokenPipeError:       # every handle of the other end is closed: the peer left
+            raise Closed from None
 
     def recv(self) -> Any:
         try:

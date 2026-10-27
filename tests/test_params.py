@@ -1,11 +1,13 @@
-"""Step 4: parameter store and server pull."""
+"""Step 4: parameter store and server pull; the board behind it (Ray plan step 2, seam B)."""
+import multiprocessing as mp
+
 import numpy as np
 import pytest
 import torch
 
 from agents.network import make_net
 from async_az.inference import InferenceServer
-from async_az.params import ParameterStore, version_of
+from async_az.params import Board, MPBoard, ParameterStore, version_of
 from async_az.transport import LocalTransport
 from games import make_game
 
@@ -54,3 +56,47 @@ def test_server_pulls_newer_version_between_rounds(tmp_path):
     assert r.version == 1
     p1, _ = net1.predict(g.encode(s), g.legal_mask(s))
     assert np.allclose(r.priors[0], p1)
+
+
+class _DictBoard:
+    """An in-process board: what any implementation must provide, nothing more."""
+
+    def __init__(self):
+        self.v, self.loaded = -1, []
+
+    def version(self): return self.v
+    def set_version(self, version): self.v = version
+    def register_server(self): self.loaded.append(-1); return len(self.loaded) - 1
+    def report_loaded(self, slot, version): self.loaded[slot] = version
+    def servers_loaded(self): return list(self.loaded)
+
+
+def test_store_delegates_version_and_slots_to_the_board(tmp_path):
+    g = make_game("tictactoe")
+    torch.manual_seed(0); net = make_net(g, "mlp", 16, 1)
+    board = _DictBoard()
+    assert isinstance(board, Board) and isinstance(MPBoard(), Board)
+    store = ParameterStore(tmp_path / "p", board=board)
+    store.publish(net, 0)
+    store.publish(net, 1)
+    assert board.v == 1 and store.version == 1
+    slot = store.register_server()
+    store.report_loaded(slot, 1)
+    assert board.loaded == [1] and store.servers_at(1)
+    assert store.truncate(1) == [tmp_path / "p" / "v000001.pt"] and board.v == 0
+    resumed = ParameterStore(tmp_path / "p", board=_DictBoard())   # the directory seeds a fresh board
+    assert resumed.version == 0
+
+
+def _report(board, slot, version):
+    board.report_loaded(slot, version)
+
+
+def test_mp_board_is_shared_with_a_child_process():
+    ctx = mp.get_context("spawn")
+    board = MPBoard(ctx)
+    slot = board.register_server()
+    assert board.servers_loaded() == [-1] and board.version() == -1
+    p = ctx.Process(target=_report, args=(board, slot, 7))
+    p.start(); p.join(10)
+    assert p.exitcode == 0 and board.servers_loaded() == [7]

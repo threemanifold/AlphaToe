@@ -139,13 +139,12 @@ def ex_1_count_primes():
 
 def ex_2_remote_from_plain_function():
     """Make a remote version of an existing plain function without redefining it."""
-    raise NotImplementedError
 
     def add(a, b):
         return a + b
 
     # Hint: `ray.remote` is an ordinary function too; it does not have to be a decorator.
-    remote_add = ...
+    remote_add = ray.remote(add)
     result = ray.get(remote_add.remote(2, 3))
 
     check(result == 5, f"expected 5, got {result}")
@@ -153,11 +152,12 @@ def ex_2_remote_from_plain_function():
 
 def ex_3_multiple_returns():
     """A task that returns two separate ObjectRefs (min and max of a list)."""
-    raise NotImplementedError
 
     # Hint: @ray.remote(num_returns=2) makes `.remote()` return a tuple of refs,
     # one per element of the returned tuple.
-    ...  # define a remote function `min_max(xs)` here, returning (min, max)
+    # define a remote function `min_max(xs)` here, returning (min, max)
+    @ray.remote(num_returns=2)
+    def min_max(xs) : return min(xs), max(xs)
 
     lo_ref, hi_ref = min_max.remote([5, 3, 9, 1, 7])
     check(isinstance(lo_ref, ray.ObjectRef), "expected separate ObjectRefs")
@@ -166,7 +166,6 @@ def ex_3_multiple_returns():
 
 def ex_4_beat_the_clock():
     """Run 12 calls of a 2 s task on 4 CPUs in one round (~2 s), not three (~6 s)."""
-    raise NotImplementedError
 
     @ray.remote
     def two_seconds(i):
@@ -178,7 +177,7 @@ def ex_4_beat_the_clock():
     # so 12 tasks take 3 rounds. Sleeping does not need a CPU: ask for less with
     # two_seconds.options(num_cpus=...).remote(i). (Expect ~1 s extra: Ray has to start
     # 8 more worker processes the first time.)
-    results = ...
+    results = ray.get([two_seconds.options(num_cpus=0.25).remote(i) for i in range(12)])
     elapsed = time.perf_counter() - t0
 
     check(sorted(results) == list(range(12)), "missing results")

@@ -27,11 +27,15 @@ Key properties:
   `ray.kill(handle)`). `lifetime="detached"` keeps a named actor alive after the driver exits.
 """
 
+from collections import deque
 import os
+import random
 import time
 
 import ray
-from _common import check, run
+from _common import check, run, timer
+
+import numpy as np
 
 # --------------------------------------------------------------------------- examples
 
@@ -136,21 +140,56 @@ def example_5_kill():
 
 def ex_1_replay_buffer():
     """A ring-buffer actor: add(items), size(), sample(k, seed) with a fixed capacity."""
-    raise NotImplementedError
-
     @ray.remote
     class ReplayBuffer:
         def __init__(self, capacity):
-            ...
+            self.capacity = capacity
+            self.store = []
+            self.dequeue = deque(maxlen=capacity)
+            self.buffer = np.empty(capacity, dtype=np.int64)
+            self.buffer_count = 0
 
         def add(self, items):
-            ...  # append items, dropping the oldest beyond capacity
+            # append items, dropping the oldest beyond capacity
+            for item in items:
+                if len(self.store) < self.capacity:
+                    self.store.append(item)
+                else:
+                    self.store = self.store[1:] + [item]
+        
+        def add_dequeue(self, items):
+            self.dequeue.extend(items)
+
+        def add_buffer(self, items):
+            for item in items:
+                self.buffer[self.buffer_count % self.capacity] = item
+                self.buffer_count += 1
+
+        def add_buffer_optimal(self, items):
+            # With more items than capacity, only the last `capacity` survive; dropping the
+            # rest first also avoids repeated slots in the fancy assignment below.
+            skipped = max(0, len(items) - self.capacity)
+            items = items[skipped:]
+            self.buffer_count += skipped
+            slots = (self.buffer_count + np.arange(len(items))) % self.capacity
+            self.buffer[slots] = items
+            self.buffer_count += len(items)
+
+        def sample_buffer(self, k, seed):
+            # Only the first min(count, capacity) slots hold data; the rest is np.empty garbage.
+            filled = min(self.buffer_count, self.capacity)
+            idx = np.random.default_rng(seed).choice(filled, k, replace=False)
+            return self.buffer[idx].tolist()
 
         def size(self):
-            ...
+            return len(self.store)
 
         def sample(self, k, seed):
-            ...  # random.Random(seed).sample(<your storage as a list>, k)
+            # random.Random(seed).sample(<your storage as a list>, k)
+            return random.Random(seed).sample(self.store, k)
+        
+        def sample_dequeue(self, k, seed):
+            return random.Random(seed).sample(self.dequeue, k)
 
     buf = ReplayBuffer.remote(capacity=5)
     buf.add.remote([1, 2, 3])
@@ -158,12 +197,33 @@ def ex_1_replay_buffer():
     check(ray.get(buf.size.remote()) == 5, "capacity not respected")
     sample = ray.get(buf.sample.remote(3, seed=0))
     check(len(sample) == 3 and set(sample) <= {3, 4, 5, 6, 7}, f"bad sample {sample}")
+    for add in ("add_buffer", "add_buffer_optimal"):
+        nbuf = ReplayBuffer.remote(capacity=5)
+        getattr(nbuf, add).remote([1, 2, 3])
+        getattr(nbuf, add).remote([4, 5, 6, 7])
+        sample = ray.get(nbuf.sample_buffer.remote(5, seed=0))
+        check(sorted(sample) == [3, 4, 5, 6, 7], f"{add}: buffer holds {sorted(sample)}")
+
+    # Timing: overflow (capacity 20k, 40k items added) and sampling (1M items, 100 x 1024).
+    big = ReplayBuffer.remote(capacity=20_000)
+    for method in ("add", "add_dequeue", "add_buffer", "add_buffer_optimal"):
+        with timer(f"{method}: 40k items into capacity 20k"):
+            ray.get([getattr(big, method).remote(list(range(i, i + 1000))) for i in range(0, 40_000, 1000)])
+    huge = ReplayBuffer.remote(capacity=1_000_000)
+    # Lists of ints are pickled item by item, numpy arrays travel as one buffer. The gap
+    # only shows with big batches; at 1000 items per call the call overhead dominates.
+    for kind, make in (("list", lambda i: list(range(i, i + 100_000))), ("numpy array", lambda i: np.arange(i, i + 100_000))):
+        batches = [make(i) for i in range(0, 1_000_000, 100_000)]
+        with timer(f"add_buffer_optimal: 1M items as {kind}s of 100k"):
+            ray.get([huge.add_buffer_optimal.remote(b) for b in batches])
+    ray.get([m.remote(list(range(i, i + 10_000))) for i in range(0, 1_000_000, 10_000) for m in (huge.add, huge.add_dequeue, huge.add_buffer_optimal)])
+    for method in ("sample", "sample_dequeue", "sample_buffer"):
+        with timer(f"{method}: 100 x 1024 from 1M"):
+            ray.get([getattr(huge, method).remote(1024, s) for s in range(100)])
 
 
 def ex_2_actor_talks_to_actor():
     """A Producer actor, given a Sink's handle, pushes 10 items into it."""
-    raise NotImplementedError
-
     @ray.remote
     class Sink:
         def __init__(self):
@@ -178,10 +238,12 @@ def ex_2_actor_talks_to_actor():
     @ray.remote
     class Producer:
         def __init__(self, sink):
-            ...
+            self.sink = sink
 
         def produce(self, n):
-            ...  # put 0..n-1 into the sink; make sure all puts landed before returning
+            # put 0..n-1 into the sink; make sure all puts landed before returning
+            refs = [self.sink.put.remote(i) for i in range(n)]
+            ray.get(refs)
 
     sink = Sink.remote()
     producer = Producer.remote(sink)
@@ -191,8 +253,6 @@ def ex_2_actor_talks_to_actor():
 
 def ex_3_named_lookup_from_a_task():
     """A task finds a named actor by name (no handle passed) and records its result there."""
-    raise NotImplementedError
-
     @ray.remote
     class Results:
         def __init__(self):
@@ -204,11 +264,11 @@ def ex_3_named_lookup_from_a_task():
         def all(self):
             return self.d
 
-    results = ...  # create Results registered under the name "results"
+    results = Results.options(name="results").remote()  # create Results registered under the name "results"
 
     @ray.remote
     def worker(i):
-        handle = ...  # look up "results"
+        handle = ray.get_actor("results")  # look up "results"
         ray.get(handle.record.remote(i, i * i))
 
     ray.get([worker.remote(i) for i in range(5)])
@@ -218,19 +278,17 @@ def ex_3_named_lookup_from_a_task():
 
 def ex_4_pool_of_actors():
     """Spread 20 jobs round-robin over 4 Sleeper-like actors and finish in ~1 s, not ~4 s."""
-    raise NotImplementedError
-
     @ray.remote
     class Worker:
         def job(self, i):
             time.sleep(0.2)
             return i
 
-    workers = ...  # 4 actors
+    workers = [Worker.remote() for _ in range(4)]  # 4 actors
     ray.get([w.job.remote(-1) for w in workers])  # warm-up: actors started
 
     t0 = time.perf_counter()
-    refs = ...  # job i goes to workers[i % 4]
+    refs = [workers[i%4].job.remote(i) for i in range(20)]  # job i goes to workers[i % 4]
     out = ray.get(refs)
     elapsed = time.perf_counter() - t0
 

@@ -92,7 +92,7 @@ def example_3_named_actors():
 class Sleeper:
     def nap(self, s):
         time.sleep(s)
-        return s
+        return os.getpid()
 
 
 def example_4_one_method_at_a_time():
@@ -100,25 +100,35 @@ def example_4_one_method_at_a_time():
     a = Sleeper.remote()
     ray.get(a.nap.remote(0))  # wait for the actor to start, so we time only the naps
     t0 = time.perf_counter()
-    ray.get([a.nap.remote(0.3) for _ in range(4)])
+    pids = ray.get([a.nap.remote(0.3) for _ in range(4)])
+    print(pids)
     print(f"  one actor: {time.perf_counter() - t0:.2f} s")
 
     many = [Sleeper.remote() for _ in range(4)]
     ray.get([m.nap.remote(0) for m in many])
     t0 = time.perf_counter()
-    ray.get([m.nap.remote(0.3) for m in many])
+    pids = ray.get([m.nap.remote(0.3) for m in many])
+    print(pids)
     print(f"  four actors: {time.perf_counter() - t0:.2f} s")
 
 
 def example_5_kill():
-    """ray.kill ends an actor; later calls raise RayActorError."""
-    c = Counter.remote()
-    ray.get(c.get.remote())
-    ray.kill(c)
-    try:
-        ray.get(c.get.remote())
-    except ray.exceptions.RayActorError as e:
-        print("  calling a killed actor:", type(e).__name__)
+    """ray.kill ends an actor; its pending and later calls raise RayActorError."""
+    s = Sleeper.remote()
+    ray.get(s.nap.remote(0))
+    pending = s.nap.remote(10)  # still running when the kill lands
+    # ray.kill is asynchronous: it sends the kill and returns at once. A call made right
+    # after it can still reach the actor before it dies and return normally, so we only
+    # make the next call once we've seen the death through `pending`.
+    ray.kill(s)
+    for label, call in [
+        ("call in flight during the kill", lambda: pending),
+        ("call made after the death", lambda: s.nap.remote(0)),
+    ]:
+        try:
+            ray.get(call())
+        except ray.exceptions.RayActorError as e:
+            print(f"  {label}: {type(e).__name__}")
 
 
 # --------------------------------------------------------------------------- exercises

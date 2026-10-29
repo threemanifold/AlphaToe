@@ -148,7 +148,8 @@ class RayRuntime:
                                       num_gpus=pl["num_gpus"]))
         seed_base = cfg.seed * 1000 + (0 if resume is None else 1_000_003 * (resume.resumes + 1))
         if cfg.arena is not None:
-            self.arena = _Live("arena", run_arena_process, args=(cfg.out_dir, game.name, cfg.arena, self.stop))
+            self.arena = _Live("arena", run_arena_process, args=(cfg.out_dir, game.name, cfg.arena, self.stop),
+                               num_cpus=cfg.arena.workers)     # its match script runs that many worker processes
         self.actors = [_Live(f"actor{i}", run_actor_process,
                              args=(game.name, ep, cfg.actor_config(), seed_base + i, None, self.ingest),
                              kwargs=dict(stop_event=self.stop_actors, report_queue=self.reports,
@@ -224,6 +225,10 @@ class RayRuntime:
 def make_ray_runtime(cfg, game, params_dir: Path, t_start: float, resume) -> RayRuntime:
     """``make_runtime``'s Ray branch: connect to Ray if nobody has, the store on a Ray board,
     truncated on resume, and the runtime."""
+    from ray._private import ray_constants
+    if ray_constants.RAY_ENABLE_UV_RUN_RUNTIME_ENV:       # read once, when ray is imported
+        raise RuntimeError("Ray was imported with its uv-run worker hook on: set RAY_ENABLE_UV_RUN_RUNTIME_ENV=0 "
+                           "before the first `import ray` (the workers would otherwise fail to start)")
     owns = not ray.is_initialized()
     if owns:
         ray.init(include_dashboard=False, logging_level="ERROR")

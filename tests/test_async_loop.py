@@ -236,9 +236,19 @@ def test_unknown_runtime_fails_before_anything_starts():
         train_async(AsyncConfig(total_steps=1, runtime="nope"), verbose=False)
 
 
-def test_sigterm_finishes_the_cycle_and_checkpoints(tmp_path):
+@pytest.mark.parametrize("runtime", ["mp", "ray"])
+def test_sigterm_finishes_the_cycle_and_checkpoints(tmp_path, request, runtime):
     """A graceful stop: SIGTERM to the driver completes the cycle, publishes, writes the checkpoint
-    (which a plain kill would not) and exits 0 with the snapshot log on disk."""
+    (which a plain kill would not) and exits 0 with the snapshot log on disk. On Ray the driver
+    owns the session: it must come down with the run, leaving no Ray processes."""
+    import subprocess as sp
+
+    def ray_procs() -> set[str]:
+        return set(sp.run(["pgrep", "-f", "raylet|gcs_server"], capture_output=True, text=True).stdout.split())
+
+    if runtime == "ray":
+        pytest.importorskip("ray")                        # the subprocess starts its own session
+        before = ray_procs()                              # (this process may hold a session of its own)
     import os
     import signal
     import subprocess
@@ -250,7 +260,8 @@ def test_sigterm_finishes_the_cycle_and_checkpoints(tmp_path):
         "from async_az.async_loop import AsyncConfig, train_async\n"
         f"cfg = AsyncConfig(game='tictactoe', n_simulations=10, hidden=16, n_layers=1, batch_size=16, window_games=60,\n"
         f"                  replay_ratio=2.0, min_positions=50, publish_every=10, max_time=600, actors=2, servers=1,\n"
-        f"                  games=4, groups=2, report_every=0.2, out_dir={str(run)!r}, ckpt_every=10_000)\n"
+        f"                  games=4, groups=2, report_every=0.2, out_dir={str(run)!r}, ckpt_every=10_000,\n"
+        f"                  runtime={runtime!r})\n"
         "train_async(cfg, verbose=False)\n")
     proc = subprocess.Popen([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1])
     try:
@@ -268,6 +279,9 @@ def test_sigterm_finishes_the_cycle_and_checkpoints(tmp_path):
     finally:
         if proc.poll() is None:
             proc.kill()
+    if runtime == "ray":
+        left = ray_procs() - before
+        assert not left, f"Ray processes left behind: {left}"
     m = json.loads((run / "metrics.json").read_text())
     ck = json.loads((run / "checkpoint" / "run.json").read_text())
     assert ck["version"] == m[-1]["version"] and ck["step"] == m[-1]["step"] == 10 * ck["version"]

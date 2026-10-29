@@ -90,13 +90,17 @@ def test_measure_plays_every_opponent_and_prunes(tiny_run):
               stop=lambda: True)
 
 
-def test_driver_runs_the_arena_child(tmp_path):
+@pytest.mark.parametrize("runtime", ["mp", "ray"])
+def test_driver_runs_the_arena_child(tmp_path, request, runtime):
+    if runtime == "ray":
+        request.getfixturevalue("ray_session")
     out = tmp_path / "run"
     arena = ArenaConfig(every_seconds=0, every_versions=1, games=2, az_sims=4, mcts_sims=8, workers=1,
                         keep_every=2, keep_last=2, poll=0.2)
     cfg = AsyncConfig(game="tictactoe", n_simulations=10, hidden=16, n_layers=1, batch_size=16, window_games=60,
                       replay_ratio=2.0, min_positions=50, publish_every=10, max_time=12, actors=2, servers=1,
-                      games=4, groups=2, report_every=0.2, out_dir=str(out), ckpt_every=100, arena=arena)
+                      games=4, groups=2, report_every=0.2, out_dir=str(out), ckpt_every=100, arena=arena,
+                      runtime=runtime)
     _, m, _ = train_async(cfg, verbose=False)
     rows = read_rows(out / "arena.jsonl")
     assert rows and rows[0]["version"] == 0 and all(r["kind"] == "mcts" for r in rows)

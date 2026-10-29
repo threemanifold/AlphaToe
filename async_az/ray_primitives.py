@@ -12,6 +12,10 @@ imported by the multiprocessing path; the Ray runtime (step 4) builds these afte
                 clears, so a cached True is final; a stop lands up to ``poll`` late)
     RayBoard    ``params.Board`` on an actor; ``version()`` cached the same way (the version
                 only grows: a stale read is a slightly later reload), slot calls direct
+    RayChannel  ``channel.Channel`` as two Ray queues, one per direction (``ray_channel_pair``);
+                ``wait_any`` polls the learners' queues (no select over Ray queues); a send to a
+                peer that left lands in a queue nobody reads, which the contract allows
+    RayQueueTransport   the ``queue`` transport over ``RayQueue``: the existing endpoints verbatim
 
 Measured on the laptop (``analysis/async_az/ray_bench.py``): an actor call is about 170 us,
 so the caches keep the roles' per-batch checks off the wire.
@@ -24,12 +28,14 @@ os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")   # Ray's uv-run wor
 
 import queue
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import ray
 from ray.util import queue as rq
 
+from .channel import CLOSED, Closed
 from .params import MAX_SERVERS
+from .transport import _QueueTransport
 
 POLL = 0.1          # seconds between refreshes of a cached flag / version read
 
@@ -166,3 +172,68 @@ class RayBoard:
 
     def __setstate__(self, state):
         self.__init__(state["actor"], state["poll"])
+
+
+class RayChannel:
+    """One end of a channel: sends on ``out``, receives on ``inp`` (the other end holds them
+    swapped). ``poll`` and ``wait_any`` take a message off the queue and keep it for ``recv``."""
+
+    def __init__(self, out: RayQueue, inp: RayQueue):
+        self.out, self.inp = out, inp
+        self._held: list = []
+
+    def send(self, obj: Any) -> None:
+        self.out.put(obj)
+
+    def recv(self) -> Any:
+        obj = self._held.pop(0) if self._held else self.inp.get()
+        if isinstance(obj, str) and obj == CLOSED:
+            raise Closed
+        return obj
+
+    def poll(self, timeout: float | None = None) -> bool:
+        if self._held:
+            return True
+        try:
+            self._held.append(self.inp.get(block=timeout != 0, timeout=timeout))
+        except queue.Empty:
+            return False
+        return True
+
+    def close(self) -> None:
+        self.out.put(CLOSED)
+
+    def release(self) -> None:
+        pass                                        # no handle to drop: departure is the marker only
+
+    def __getstate__(self):
+        return {"out": self.out, "inp": self.inp}   # a copy elsewhere starts with nothing held
+
+    def __setstate__(self, state):
+        self.__init__(state["out"], state["inp"])
+
+    @staticmethod
+    def wait_any(channels: Sequence["RayChannel"], timeout: float, tick: float = 0.001) -> list["RayChannel"]:
+        deadline = time.monotonic() + timeout
+        while True:
+            ready = [c for c in channels if c.poll(0)]
+            if ready or time.monotonic() >= deadline:
+                return ready
+            time.sleep(tick)
+
+
+def ray_channel_pair() -> tuple[RayChannel, RayChannel]:
+    a, b = RayQueue(), RayQueue()
+    return RayChannel(a, b), RayChannel(b, a)
+
+
+class RayQueueTransport(_QueueTransport):
+    """One shared request queue and one inbox per actor, all ``RayQueue``s; the endpoints are
+    ``QueueActorEndpoint`` / ``QueueServerEndpoint`` unchanged. Build after ``ray.init``."""
+
+    def _make_queue(self) -> RayQueue:
+        return RayQueue()
+
+    def close(self) -> None:
+        for q in [self._requests, *self._inboxes.values()]:
+            q.shutdown()

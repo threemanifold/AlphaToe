@@ -174,12 +174,19 @@ def test_reporter_and_log_windows():
     assert Reporter(None, "x", 0).maybe(lambda: {}) is False      # disabled: no-op
 
 
-@pytest.mark.parametrize("transport", ["queue", "socket", "slots"])
-def test_async_driver_trains_and_reports(tmp_path, transport):
+def _runtime(request, runtime: str) -> str:
+    """The Ray path needs the session fixture (and the extra); the mp path nothing."""
+    if runtime == "ray":
+        request.getfixturevalue("ray_session")
+    return runtime
+
+
+@pytest.mark.parametrize("transport,runtime", [("queue", "mp"), ("socket", "mp"), ("slots", "mp"), ("queue", "ray")])
+def test_async_driver_trains_and_reports(tmp_path, request, transport, runtime):
     cfg = AsyncConfig(game="tictactoe", n_simulations=10, hidden=16, n_layers=1, batch_size=16, window_games=60,
                       replay_ratio=2.0, min_positions=50, publish_every=10, total_steps=60, actors=2, servers=2,
                       games=4, groups=2, report_every=0.2, out_dir=str(tmp_path / "run"), ckpt_every=3,
-                      transport=transport)
+                      transport=transport, runtime=_runtime(request, runtime))
     net, m, log = train_async(cfg, verbose=False)
     assert [r["version"] for r in m] == list(range(1, 7)) and m[-1]["step"] == 60
     assert m[-1]["samples_consumed"] == 60 * 16
@@ -277,14 +284,16 @@ def _tiny(tmp_path, **kw):
     return AsyncConfig(**{**base, **kw})
 
 
-def test_resume_continues_the_run(tmp_path):
+@pytest.mark.parametrize("runtime", ["mp", "ray"])
+def test_resume_continues_the_run(tmp_path, request, runtime):
     """Segment 1 ends at version 4 with a checkpoint; two versions published after it (a crash
     between checkpoints) are forgotten; segment 2 continues at version 5 with the same model,
     buffer, counters and elapsed time, and the metrics file is one contiguous run."""
     from agents.network import PolicyValueNet
     from async_az.params import ParameterStore
     run = tmp_path / "run"
-    net1, m1, _ = train_async(_tiny(tmp_path, total_steps=40, ckpt_every=4), verbose=False)
+    rt = _runtime(request, runtime)
+    net1, m1, _ = train_async(_tiny(tmp_path, total_steps=40, ckpt_every=4, runtime=rt), verbose=False)
     assert [r["version"] for r in m1] == [1, 2, 3, 4]
     ck = json.loads((run / "checkpoint" / "run.json").read_text())
     assert ck["version"] == 4 and ck["resumes"] == 0 and ck["elapsed"] > 0
@@ -294,11 +303,11 @@ def test_resume_continues_the_run(tmp_path):
     store.publish(net1, 5, step=50); store.publish(net1, 6, step=60)
     (run / "metrics.json").write_text(json.dumps(m1 + [{**m1[-1], "version": 5}, {**m1[-1], "version": 6}]))
     with pytest.raises(FileExistsError):
-        train_async(_tiny(tmp_path, total_steps=80), verbose=False)       # a used directory needs resume or fresh
+        train_async(_tiny(tmp_path, total_steps=80, runtime=rt), verbose=False)       # a used directory needs resume or fresh
     with pytest.raises(ValueError):
-        train_async(_tiny(tmp_path, total_steps=80, hidden=32, resume=True), verbose=False)   # architecture differs
+        train_async(_tiny(tmp_path, total_steps=80, hidden=32, resume=True, runtime=rt), verbose=False)   # architecture differs
 
-    net2, m2, log = train_async(_tiny(tmp_path, total_steps=80, ckpt_every=100, resume=True), verbose=False)
+    net2, m2, log = train_async(_tiny(tmp_path, total_steps=80, ckpt_every=100, resume=True, runtime=rt), verbose=False)
     assert [r["version"] for r in m2] == list(range(1, 9)) and m2[4]["step"] == 50 and m2[-1]["step"] == 80
     assert m2[:4] == m1                                                 # the old rows kept, the crash rows dropped
     assert m2[4]["elapsed"] > m1[-1]["elapsed"]                        # elapsed time continues
@@ -314,7 +323,7 @@ def test_resume_continues_the_run(tmp_path):
     assert {s.kind for s in log.snapshots} == {"actor", "server", "replay", "trainer"}
 
     # fresh: start over in the same directory
-    net3, m3, _ = train_async(_tiny(tmp_path, total_steps=20, fresh=True), verbose=False)
+    net3, m3, _ = train_async(_tiny(tmp_path, total_steps=20, fresh=True, runtime=rt), verbose=False)
     assert [r["version"] for r in m3] == [1, 2] and net3.meta["version"] == 2
     assert sorted(int(f.stem[1:]) for f in (run / "params").glob("v*.pt")) == [0, 1, 2]
 

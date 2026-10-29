@@ -639,3 +639,33 @@ transport (step 3) will cap the whole system near 1k requests/s, about 25k state
 below one laptop actor's demand; the flag and board reads at 170 us justify the cached events
 (poll at most every 0.1 s); liveness checks are free; and direct actor calls are the measured
 5-8x better link for the optimisation discussion after step 7.
+
+## Ray steps 2-4: seams, primitives, the Ray runtime (2026-10-26 to 2026-10-29)
+
+Step 2 put three seams into the multiprocessing path with no behaviour change (the sync
+bit-for-bit test is the acceptance): the learner <-> replay pipe behind `channel.py` (a
+learner leaves by a close marker, EOF stays the crash fallback, and a send to a learner that
+left is `Closed`, never an error: the hard stop used to end with a `BrokenPipeError` in the
+replay process, a hole as old as the pipe), the store's shared memory behind a `Board`, and
+`make_runtime` choosing the runtime from `AsyncConfig.runtime`. Step 3 added the Ray flavour of
+each primitive (`ray_primitives.py`): queue, flags actor with cached events, board actor with a
+cached version read (refresh every 0.1 s), two-queue channel with a polled `wait_any` (1 ms
+tick), the `queue` transport over Ray queues with the endpoints unchanged. Step 4 is the Ray
+runtime (`ray_runtime.py`): the roles' entry functions run verbatim inside `Role` actors, one
+CPU each, GPU shares from the device map; the driver loop did not change. Driver tests
+(training, resume) run on both runtimes; a run owns the Ray session unless one existed.
+
+First comparison, a preview of step 7 (laptop, tictactoe, mlp 64x2, 25 sims, 4 actors G16 K2,
+1 server, 1 learner, ratio 2.0, 25 s each, means over the published versions):
+
+| runtime | versions | states/s | games/s | actor idle | server idle | trainer idle | bottleneck |
+|---|---|---|---|---|---|---|---|
+| mp (queue) | 104 | 19000 | 186 | 10 % | 6 % | 83 % | trainer |
+| ray (queue) | 3 | 5454 | 50 | 79 % | 7 % | 97 % | server |
+
+3.5x slower, and exactly the shared-queue ceiling of step 1: 8 states per request puts 5.4k
+states/s at ~680 requests/s, each a put and a get of ~0.5 ms on the one queue actor, booked
+as server time (the server is "busy" waiting on `take`). The actors sit at 79 % idle waiting
+for answers; the learner, throttled by the replay ratio, publishes 3 versions instead of 104.
+Expected and accepted for "make it work"; the optimisation candidates stay those of step 1
+(direct actor calls, or the existing `socket` transport, which is address-based already).

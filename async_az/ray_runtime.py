@@ -1,0 +1,233 @@
+"""
+The Ray runtime (Ray plan step 4): ``_Runtime`` of ``async_loop.py`` with every process a Ray
+actor and every primitive its Ray flavour (``ray_primitives.py``). The roles' entry functions
+run verbatim inside ``Role`` actors; the driver loop in ``train_async`` does not know which
+runtime it drives (``make_runtime``, seam C).
+
+Same start order as ``_Runtime``: learners (the publisher writes version 0 and reports
+``ready``), the replay service, the servers, the arena, the actors. Liveness is the ``run``
+reference of each role (pending while it runs; a learner that returned is expected at the end
+of the run); ``close`` sets the flags in the same order, waits on the references with the same
+bounds, and kills what is left.
+
+Placement: every role asks for one CPU; a ``cuda:N`` device entry becomes a share of one GPU
+(the roles listed on the same device split it, so a learner and a server colocate on one GPU
+as on RunPod) and the role sees its device as ``cuda``, Ray setting the mask. The rendezvous
+of several learners is on the loopback address: one node until step 6.
+
+Ray itself: ``make_ray_runtime`` connects if nobody has (``ray.init()``: local, or the cluster
+named by ``RAY_ADDRESS``) and then shuts Ray down in ``close``; a session started before
+``train_async`` (the tests, a cluster driver) is left alone.
+"""
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")   # Ray's uv-run worker hook hangs here
+
+import queue
+import threading
+import time
+from pathlib import Path
+
+import ray
+
+from .actor import run_actor_process
+from .arena import run_arena_process
+from .inference import run_server_process
+from .learner import run_learner_process
+from .params import ParameterStore
+from .ray_primitives import RayBoard, RayFlags, RayQueue, RayQueueTransport, ray_channel_pair
+from .replay_buffer import run_replay_process
+from .stats import Snapshot, StatsLog
+
+
+@ray.remote
+class Role:
+    """A worker process running one role's entry function; ``run`` returns when the role does."""
+
+    def run(self, fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+
+class _Live:
+    """One started role: its actor handle, its run reference, and the process-like view
+    (``exitcode``, ``join``, ``kill``) the runtime uses."""
+
+    def __init__(self, name: str, fn, args=(), kwargs=None, num_cpus: float = 1, num_gpus: float = 0):
+        self.name = name
+        self.handle = Role.options(num_cpus=num_cpus, num_gpus=num_gpus).remote()
+        self.ref = self.handle.run.remote(fn, *args, **(kwargs or {}))
+
+    @property
+    def exitcode(self) -> int | None:
+        done, _ = ray.wait([self.ref], timeout=0)
+        if not done:
+            return None
+        try:
+            ray.get(self.ref)
+            return 0
+        except Exception:                 # the role raised (RayTaskError) or was killed (RayActorError)
+            return 1
+
+    def error(self) -> str:
+        try:
+            ray.get(self.ref)
+            return ""
+        except Exception as e:
+            return str(e).strip().splitlines()[-1]
+
+    def join(self, timeout: float) -> None:
+        ray.wait([self.ref], timeout=timeout)
+
+    def kill(self) -> None:
+        ray.kill(self.handle, no_restart=True)
+
+
+def _gpu_shares(devices: list[str]) -> dict[str, float]:
+    """The GPU fraction each ``cuda:N`` entry gets: one GPU split among the roles listed on it."""
+    counts: dict[str, int] = {}
+    for d in devices:
+        if d.startswith("cuda"):
+            counts[d] = counts.get(d, 0) + 1
+    return {d: 1.0 / n for d, n in counts.items()}
+
+
+class RayRuntime:
+    def __init__(self, cfg, game, store: ParameterStore, t_start: float, resume=None, owns_ray: bool = False):
+        self.cfg, self.store, self._owns_ray = cfg, store, owns_ray
+        self.transport = t = RayQueueTransport()
+        self.eps = eps = [t.actor_endpoint(i, capacity=cfg.groups) for i in range(cfg.actors)]
+        self.ingest = RayQueue(maxsize=4 * cfg.actors * cfg.games)
+        self.reports = RayQueue()
+        self.events: queue.Queue = queue.Queue()
+        flags = RayFlags()
+        self.stop, self.stop_actors, self.stop_learners, self.finish, self.stop_replay = (
+            flags.event(n) for n in ("stop", "stop_actors", "stop_learners", "finish", "stop_replay"))
+        self.log = StatsLog()
+        self._closing = False
+        self._collector = threading.Thread(target=self._collect, daemon=True)
+        self._collector.start()
+        learner_devs, server_devs = cfg.device_map()
+        shares = _gpu_shares(learner_devs + server_devs)
+
+        def placement(device: str) -> dict:
+            return dict(num_gpus=shares.get(device, 0.0), kwargs_device="cuda" if device.startswith("cuda") else device)
+
+        from .async_loop import _free_port
+        init = f"tcp://127.0.0.1:{_free_port()}" if cfg.learners > 1 else None
+        conns, self.learners = [], []
+        for r in range(cfg.learners):
+            learner_end, service_end = ray_channel_pair()
+            conns.append(service_end)
+            pl = placement(learner_devs[r])
+            self.learners.append(_Live(f"learner{r}", run_learner_process,
+                                       args=(r, cfg.learners, cfg, store, learner_end, self.reports, self.stop_learners),
+                                       kwargs=dict(device=pl["kwargs_device"], init=init, t_start=t_start,
+                                                   finish_event=self.finish, resume=resume),
+                                       num_gpus=pl["num_gpus"]))
+            learner_end.release()
+        self.servers, self.actors, self.arena = [], [], None
+        self.replay = None
+        self.procs = list(self.learners)
+        self.ready = self._wait_ready()
+        self.replay = _Live("replay", run_replay_process,
+                            args=(game.name, cfg.window_games, cfg.augment, cfg.seed, self.ingest, conns, False),
+                            kwargs=dict(controller=cfg.controller_config(), report_queue=self.reports,
+                                        report_every=cfg.report_every, stop_event=self.stop_replay,
+                                        resume=None if resume is None else
+                                        {"buffer": str(resume.dir / "buffer.pt"), "controller": resume.controller,
+                                         "version": resume.version}))
+        for j in range(cfg.servers):
+            pl = placement(server_devs[j])
+            self.servers.append(_Live(f"server{j}", run_server_process, args=(t.server_endpoint(j), None, self.stop),
+                                      kwargs=dict(device=pl["kwargs_device"], max_wait=cfg.max_wait, per_row=cfg.per_row,
+                                                  store=store, slot=store.register_server(),
+                                                  max_version_lag=cfg.max_version_lag, report_queue=self.reports,
+                                                  report_every=cfg.report_every, server_id=j),
+                                      num_gpus=pl["num_gpus"]))
+        seed_base = cfg.seed * 1000 + (0 if resume is None else 1_000_003 * (resume.resumes + 1))
+        if cfg.arena is not None:
+            self.arena = _Live("arena", run_arena_process, args=(cfg.out_dir, game.name, cfg.arena, self.stop))
+        self.actors = [_Live(f"actor{i}", run_actor_process,
+                             args=(game.name, ep, cfg.actor_config(), seed_base + i, None, self.ingest),
+                             kwargs=dict(stop_event=self.stop_actors, report_queue=self.reports,
+                                         report_every=cfg.report_every))
+                       for i, ep in enumerate(eps)]
+        self.procs = [*self.learners, self.replay, *self.servers, *self.actors] + ([self.arena] if self.arena else [])
+
+    # ------------------------------------------------------------------ the driver's view
+    def _collect(self) -> None:
+        while not self._closing:
+            self._route(timeout=0.2)
+        while self._route(timeout=0.0):
+            pass
+
+    def _route(self, timeout: float) -> bool:
+        try:
+            item = self.reports.get(block=timeout > 0, timeout=timeout or None)
+        except queue.Empty:
+            return False
+        except Exception:                 # the reports queue was shut down under us (close)
+            return False
+        if isinstance(item, Snapshot):
+            self.log.add(item)
+        else:
+            self.events.put(item)
+        return True
+
+    def _wait_ready(self) -> dict:
+        while True:
+            try:
+                kind, _rank, data = self.events.get(timeout=1.0)
+            except queue.Empty:
+                self.check_alive()
+                continue
+            if kind == "ready":
+                return data
+
+    def check_alive(self) -> None:
+        """Raise if a role died. A learner that returned cleanly is expected at the end of the run."""
+        dead = [p for p in self.procs if p.exitcode is not None and not (p in self.learners and p.exitcode == 0)]
+        if dead:
+            raise RuntimeError("role(s) exited: " + "; ".join(f"{p.name}: {p.error() or 'returned'}" for p in dead))
+
+    def learners_done(self) -> bool:
+        return all(p.exitcode is not None for p in self.learners)
+
+    def close(self) -> None:
+        # Same order as _Runtime.close: actors first, then the learners, then the replay service,
+        # the servers and the arena; whatever is still running after the bounded waits is killed.
+        self.stop_actors.set()
+        for p in self.actors:
+            p.join(30)
+        self.stop_learners.set()
+        for p in self.learners:
+            p.join(30)
+        self.stop_replay.set()
+        self.stop.set()
+        for p in [self.replay, *self.servers] + ([self.arena] if self.arena else []):
+            p.join(30)
+        for p in self.procs:
+            if p.exitcode is None:
+                p.kill()
+        time.sleep(0.2)                   # let the last snapshots land
+        self._closing = True
+        self._collector.join(5)
+        self.transport.close()
+        self.ingest.shutdown()
+        self.reports.shutdown()
+        if self._owns_ray:
+            ray.shutdown()
+
+
+def make_ray_runtime(cfg, game, params_dir: Path, t_start: float, resume) -> RayRuntime:
+    """``make_runtime``'s Ray branch: connect to Ray if nobody has, the store on a Ray board,
+    truncated on resume, and the runtime."""
+    owns = not ray.is_initialized()
+    if owns:
+        ray.init(include_dashboard=False, logging_level="ERROR")
+    store = ParameterStore(params_dir, board=RayBoard())
+    if resume is not None:
+        store.truncate(resume.version)
+    return RayRuntime(cfg, game, store, t_start, resume, owns_ray=owns)

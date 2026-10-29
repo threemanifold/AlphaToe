@@ -86,7 +86,7 @@ class AsyncConfig:
     learner_threads: int | None = None    # torch threads per learner (None: torch's default)
     devices: dict | None = None      # {"learners": [...], "servers": [...]} device per process; default all "cpu"
     # system
-    runtime: str = "mp"              # what the roles run on: "mp" (processes, ``_Runtime``); "ray" is plan step 4
+    runtime: str = "mp"              # what the roles run on: "mp" (processes, ``_Runtime``) or "ray" (``ray_runtime.py``)
     actors: int = 2
     servers: int = 1
     games: int = 16                  # G per actor
@@ -455,15 +455,15 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
                     on_cycle(m)
                 if c["final"]:
                     break
+            net, _ = rt.store.load()         # before close(): the Ray runtime takes its board down with it
         finally:
             rt.close()
             if out_dir:
                 rt.log.dump(out_dir / "snapshots.jsonl")
-    net, _ = rt.store.load()
     return net, metrics, rt.log
 
 
-RUNTIMES = ("mp",)                   # "ray" joins in plan step 4
+RUNTIMES = ("mp", "ray")             # processes on this machine; Ray actors (``ray_runtime.py``)
 
 
 def make_runtime(cfg: AsyncConfig, game, params_dir: Path, t_start: float, resume: Resume | None):
@@ -481,6 +481,9 @@ def make_runtime(cfg: AsyncConfig, game, params_dir: Path, t_start: float, resum
         if resume is not None:
             store.truncate(resume.version)
         return _Runtime(cfg, game, store, ctx, t_start, resume)
+    if cfg.runtime == "ray":
+        from .ray_runtime import make_ray_runtime          # the multiprocessing path never imports Ray
+        return make_ray_runtime(cfg, game, params_dir, t_start, resume)
     raise ValueError(f"unknown runtime {cfg.runtime!r}; one of {RUNTIMES}")
 
 

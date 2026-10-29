@@ -22,11 +22,7 @@ from async_az.transport import serve_once                            # noqa: E40
 from games import make_game                                          # noqa: E402
 
 
-@pytest.fixture(scope="session", autouse=True)
-def ray_session():
-    ray.init(num_cpus=4, include_dashboard=False, logging_level="ERROR")
-    yield
-    ray.shutdown()
+pytestmark = pytest.mark.usefixtures("ray_session")       # one Ray session per run (conftest.py)
 
 
 @ray.remote

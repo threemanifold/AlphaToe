@@ -53,6 +53,7 @@ def main(argv=None):
                     help="normalization (default: none for mlp, rms for resnet)")
     ap.add_argument("--sims", type=int, default=400)
     ap.add_argument("--temperature-moves", type=int, default=6)
+    ap.add_argument("--alpha", type=float, default=None, help="Dirichlet alpha of the root noise (default 10/action_size)")
     ap.add_argument("--batch", type=int, default=512)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--ratio", type=float, default=15.0, help="samples consumed per position generated")
@@ -92,6 +93,7 @@ def main(argv=None):
                         reference=args.arena_reference, self_gap=args.arena_self_gap, temp_moves=args.temperature_moves,
                         workers=args.arena_workers, keep_every=args.keep_every, keep_last=args.keep_last)
     cfg = AsyncConfig(game=args.game, n_simulations=args.sims, temperature_moves=args.temperature_moves,
+                      dirichlet_alpha=args.alpha,
                       window_games=args.window_games, replay_ratio=args.ratio, min_positions=args.min_positions,
                       batch_size=args.batch, lr=args.lr, arch=args.arch, hidden=args.hidden, n_layers=args.layers,
                       channels=args.channels, norm=args.norm,

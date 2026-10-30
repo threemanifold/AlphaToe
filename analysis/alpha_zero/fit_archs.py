@@ -20,8 +20,8 @@ trained with early stopping on the held-out total loss, and is reported at its b
 
 Presets: current = mlp:512x3, wider = mlp:1024x3, deeper = mlp:512x6, conv64 = conv:64x4,
 conv128 = conv:128x4, resln = mlp:512x3+res+ln (pre-norm residual trunk), resln_h2 = the same
-with 2-layer heads.  Custom: ``mlp:<hidden>x<layers>[+res][+ln|+rms][+h<k>]`` or
-``conv:<channels>x<layers>``.  Early stopping waits until *neither* head has improved on the
+with 2-layer heads.  Custom: ``mlp:<hidden>x<layers>[+res][+ln|+rms][+h<k>]``,
+``conv:<channels>x<layers>`` or ``resnet:<channels>x<blocks>[+rms|+ln|+bn|+nonorm]``.  Early stopping waits until *neither* head has improved on the
 held-out set for ``--patience`` epochs; each head is reported at its own best epoch.
 Candidates are the product of ``--archs`` x ``--lrs`` x ``--schedules``; schedules: ``constant``,
 ``cosine`` (linear warm-up over ``--warmup`` of the steps, then cosine to 0 over the full
@@ -63,8 +63,8 @@ def parse_arch(spec: str) -> dict:
     for o in opts:
         if o == "res":
             kw["residual"] = True
-        elif o in ("ln", "rms"):
-            kw["norm"] = "layer" if o == "ln" else "rms"
+        elif o in ("ln", "rms", "bn", "nonorm"):
+            kw["norm"] = {"ln": "layer", "rms": "rms", "bn": "batch", "nonorm": "none"}[o]
         elif o.startswith("h") and o[1:].isdigit():
             kw["head_layers"] = int(o[1:])
         else:

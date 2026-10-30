@@ -34,6 +34,7 @@ import numpy as np
 import torch
 
 from agents import make_net
+from agents.network import default_norm
 from games import make_game
 from training.loop import TrainConfig
 from training.trainer import Trainer
@@ -71,6 +72,7 @@ class SyncConfig:
     hidden: int = 128
     n_layers: int = 2
     channels: int = 64
+    norm: str | None = None
     seed: int = 0
     # async system knobs
     games: int = 8                   # G: concurrent games per actor
@@ -83,6 +85,9 @@ class SyncConfig:
     max_wait: float = 0.002
     out_dir: str | None = None
     extra: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.norm = default_norm(self.arch, self.norm)   # saved runs compare the resolved value on resume
 
     @classmethod
     def from_train_config(cls, tc: TrainConfig, **over) -> "SyncConfig":
@@ -119,7 +124,7 @@ def train_sync(cfg: SyncConfig, mode: str = "local", verbose: bool = True,
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)                 # game seeds, drawn exactly as training.loop does
     game = make_game(cfg.game)
-    net = make_net(game, arch=cfg.arch, hidden=cfg.hidden, n_layers=cfg.n_layers, channels=cfg.channels)
+    net = make_net(game, arch=cfg.arch, hidden=cfg.hidden, n_layers=cfg.n_layers, channels=cfg.channels, norm=cfg.norm)
     trainer = Trainer(net, lr=cfg.lr, weight_decay=cfg.weight_decay, batch_size=cfg.batch_size,
                       value_weight=cfg.value_weight, seed=cfg.seed)
     out_dir = Path(cfg.out_dir) if cfg.out_dir else None

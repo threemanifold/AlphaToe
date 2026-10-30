@@ -36,6 +36,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from agents.network import default_norm
 from games import make_game
 from .actor import ActorConfig, run_actor_process
 from .arena import ArenaConfig, run_arena_process
@@ -75,6 +76,7 @@ class AsyncConfig:
     hidden: int = 128
     n_layers: int = 2
     channels: int = 64
+    norm: str | None = None          # "rms", "layer", "batch", "none"; None: the architecture's default
     publish_every: int = 50          # gradient steps per published version
     total_steps: int | None = None   # stop after this many steps ...
     max_time: float | None = None    # ... or this many seconds, whichever comes first
@@ -105,6 +107,9 @@ class AsyncConfig:
     arena: ArenaConfig | None = None # the arena / pruning child (``arena.py``); needs ``out_dir``
     extra: dict = field(default_factory=dict)
 
+    def __post_init__(self):
+        self.norm = default_norm(self.arch, self.norm)   # saved runs compare the resolved value on resume
+
     def actor_config(self) -> ActorConfig:
         return ActorConfig(self.n_simulations, self.c, self.dirichlet_alpha, self.dirichlet_eps,
                            self.temperature_moves, self.games, self.groups)
@@ -128,7 +133,7 @@ class AsyncConfig:
         return learners, servers
 
 
-ARCH_KEYS = ("game", "arch", "hidden", "n_layers", "channels")   # must match the saved run to resume
+ARCH_KEYS = ("game", "arch", "hidden", "n_layers", "channels", "norm")   # must match the saved run to resume
 
 
 @dataclass

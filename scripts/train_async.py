@@ -45,7 +45,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", required=True, help="run name (directory under checkpoints/)")
     ap.add_argument("--game", default="ultimate")
-    ap.add_argument("--hidden", type=int, default=512); ap.add_argument("--layers", type=int, default=3)
+    ap.add_argument("--arch", default="mlp", choices=["mlp", "conv", "resnet"])
+    ap.add_argument("--hidden", type=int, default=512, help="mlp width")
+    ap.add_argument("--layers", type=int, default=3, help="mlp / conv depth, resnet blocks")
+    ap.add_argument("--channels", type=int, default=64, help="conv / resnet width")
+    ap.add_argument("--norm", default=None, choices=["rms", "layer", "batch", "none"],
+                    help="normalization (default: none for mlp, rms for resnet)")
     ap.add_argument("--sims", type=int, default=400)
     ap.add_argument("--temperature-moves", type=int, default=6)
     ap.add_argument("--batch", type=int, default=512)
@@ -88,7 +93,8 @@ def main(argv=None):
                         workers=args.arena_workers, keep_every=args.keep_every, keep_last=args.keep_last)
     cfg = AsyncConfig(game=args.game, n_simulations=args.sims, temperature_moves=args.temperature_moves,
                       window_games=args.window_games, replay_ratio=args.ratio, min_positions=args.min_positions,
-                      batch_size=args.batch, lr=args.lr, hidden=args.hidden, n_layers=args.layers,
+                      batch_size=args.batch, lr=args.lr, arch=args.arch, hidden=args.hidden, n_layers=args.layers,
+                      channels=args.channels, norm=args.norm,
                       publish_every=args.publish_every, max_time=args.max_time, ckpt_every=args.ckpt_every,
                       learner_threads=args.learner_threads, learners=args.learners, devices=devices,
                       actors=args.actors, servers=args.servers,

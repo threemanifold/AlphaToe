@@ -80,7 +80,7 @@ def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_e
         torch.set_num_threads(cfg.learner_threads)
     torch.manual_seed(cfg.seed)                   # the same initial weights on every rank
     game = make_game(cfg.game)
-    net = make_net(game, arch=cfg.arch, hidden=cfg.hidden, n_layers=cfg.n_layers, channels=cfg.channels)
+    net = make_net(game, arch=cfg.arch, hidden=cfg.hidden, n_layers=cfg.n_layers, channels=cfg.channels, norm=cfg.norm)
     strategy = make_strategy(cfg.strategy or ("single" if world == 1 else "ddp"), backend=cfg.backend)
     strategy.setup(rank, world, device, init)
     trainer = Trainer(strategy.wrap(net), lr=cfg.lr, weight_decay=cfg.weight_decay,

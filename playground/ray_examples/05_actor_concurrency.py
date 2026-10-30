@@ -80,11 +80,19 @@ class Gatherer:
         refs = [slow_double.remote(x) for x in xs]
         return await asyncio.gather(*refs)
 
+    async def gather_blocking(self, xs):
+        # Same result, but ray.get freezes the event loop: other calls to this actor wait.
+        refs = [slow_double.remote(x) for x in xs]
+        return ray.get(refs)
+
 
 def example_3_await_refs():
-    """Inside an async method, `await ref` instead of ray.get."""
+    """Inside an async method, `await ref` instead of ray.get; two calls overlap only with await."""
     g = Gatherer.remote()
     print("  ", ray.get(g.gather.remote([1, 2, 3, 4])))
+    for method in ("gather", "gather_blocking"):
+        with timer(f"two concurrent {method} calls, 0.3 s of tasks each"):
+            print("  ", ray.get([getattr(g, method).remote([1, 2]), getattr(g, method).remote([3, 4])]))
 
 
 @ray.remote
@@ -132,12 +140,12 @@ def example_5_actor_pool():
 
 def ex_1_async_fetcher():
     """An async actor 'fetches' 20 URLs (simulated 0.5 s each) in about 0.5 s total."""
-    raise NotImplementedError
-
     @ray.remote
     class Fetcher:
         async def fetch(self, url):
-            ...  # simulate network latency with 0.5 s (non-blocking!), return len(url)
+            #time.sleep(0.5)
+            await asyncio.sleep(0.5)  # simulate network latency with 0.5 s (non-blocking!), return len(url)
+            return len(url)
 
     f = Fetcher.remote()
     urls = [f"https://example.com/{i}" for i in range(20)]
@@ -151,27 +159,26 @@ def ex_1_async_fetcher():
 
 def ex_2_threaded_counter_needs_a_lock():
     """A threaded actor whose counter stays exact under 8 concurrent threads."""
-    raise NotImplementedError
-
     @ray.remote
     class SafeCounter:
         def __init__(self):
             self.n = 0
-            ...  # a lock
+            self.lock = threading.Lock()  # a lock
 
         def add_many(self, k):
             for _ in range(k):
                 # Read-modify-write with a pause in between: without a lock, threads
                 # overwrite each other's updates.
-                ...  # protect the next three lines
-                v = self.n
-                time.sleep(0)
-                self.n = v + 1
+                # protect the next three lines
+                with self.lock:
+                    v = self.n
+                    time.sleep(0) # for the exercise, GIL is released with sleep
+                    self.n = v + 1
 
         def get(self):
             return self.n
 
-    c = ...  # SafeCounter with 8 concurrent threads
+    c = SafeCounter.options(max_concurrency=8).remote()  # SafeCounter with 8 concurrent threads
     ray.get([c.add_many.remote(2000) for _ in range(8)])
     check(ray.get(c.get.remote()) == 16000, f"lost updates: {ray.get(c.get.remote())}")
 

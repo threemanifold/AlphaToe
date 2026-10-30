@@ -10,6 +10,12 @@ reference of each role (pending while it runs; a learner that returned is expect
 of the run); ``close`` sets the flags in the same order, waits on the references with the same
 bounds, and kills what is left.
 
+The request path (actors <-> servers) follows ``cfg.transport`` as in the mp runtime: ``socket``
+and ``slots`` are the existing per-pair connections at ``host:port`` addresses picked on the
+servers' nodes (``Role.address``; the endpoints are plain data until first use, the actors
+connect when the servers listen), so Ray is off the hot path; ``queue`` is the Ray-queue
+transport (one queue actor, a remote call per operation: the link measured in steps 7-8).
+
 Placement: every role asks for one CPU; a ``cuda:N`` device entry becomes a share of one GPU
 (the roles listed on the same device split it, so a learner and a server colocate on one GPU
 as on RunPod) and the role sees its device as ``cuda``, Ray setting the mask. Several learners
@@ -40,23 +46,28 @@ from .params import ParameterStore
 from .ray_primitives import RayBoard, RayFlags, RayQueue, RayQueueTransport, ray_channel_pair
 from .replay_buffer import run_replay_process
 from .stats import Snapshot, StatsLog
+from .transport import make_transport
 
 
 @ray.remote
 class Role:
     """A worker process running one role's entry function; ``run`` returns when the role does.
-    ``rendezvous()`` (asked of the rank-0 learner before its ``run``) is a ``tcp://ip:port``
-    on this actor's node for the learners' process group: the port is picked where it is used."""
+    ``address()`` is a free ``ip:port`` on this actor's node, picked where it is used (a server's
+    listening address, asked before its ``run``); ``rendezvous()`` is the same as a ``tcp://`` URL
+    for the learners' process group (asked of the rank-0 learner)."""
 
     def run(self, fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
-    def rendezvous(self) -> str:
+    def address(self) -> str:
         import socket
         with socket.socket() as s:
             s.bind(("", 0))
             port = s.getsockname()[1]
-        return f"tcp://{ray.util.get_node_ip_address()}:{port}"
+        return f"{ray.util.get_node_ip_address()}:{port}"
+
+    def rendezvous(self) -> str:
+        return "tcp://" + self.address()
 
 
 class _Live:
@@ -110,7 +121,15 @@ def _gpu_shares(devices: list[str]) -> dict[str, float]:
 class RayRuntime:
     def __init__(self, cfg, game, store: ParameterStore, t_start: float, resume=None, owns_ray: bool = False):
         self.cfg, self.store, self._owns_ray = cfg, store, owns_ray
-        self.transport = t = RayQueueTransport()
+        learner_devs, server_devs = cfg.device_map()
+        shares = _gpu_shares(learner_devs + server_devs)
+
+        def placement(device: str) -> dict:
+            return dict(num_gpus=shares.get(device, 0.0), kwargs_device="cuda" if device.startswith("cuda") else device)
+
+        # the servers' actors exist first: a per-pair transport listens at addresses on their nodes
+        self.servers = [_Live(f"server{j}", num_gpus=placement(server_devs[j])["num_gpus"]) for j in range(cfg.servers)]
+        self.transport = t = self._make_transport(game)
         self.eps = eps = [t.actor_endpoint(i, capacity=cfg.groups) for i in range(cfg.actors)]
         self.ingest = RayQueue(maxsize=4 * cfg.actors * cfg.games)
         self.reports = RayQueue()
@@ -122,12 +141,6 @@ class RayRuntime:
         self._closing = False
         self._collector = threading.Thread(target=self._collect, daemon=True)
         self._collector.start()
-        learner_devs, server_devs = cfg.device_map()
-        shares = _gpu_shares(learner_devs + server_devs)
-
-        def placement(device: str) -> dict:
-            return dict(num_gpus=shares.get(device, 0.0), kwargs_device="cuda" if device.startswith("cuda") else device)
-
         self.learners = [_Live(f"learner{r}", num_gpus=placement(learner_devs[r])["num_gpus"])
                          for r in range(cfg.learners)]
         init = ray.get(self.learners[0].handle.rendezvous.remote()) if cfg.learners > 1 else None
@@ -140,7 +153,7 @@ class RayRuntime:
                        kwargs=dict(device=placement(learner_devs[r])["kwargs_device"], init=init, t_start=t_start,
                                    finish_event=self.finish, resume=resume))
             learner_end.release()
-        self.servers, self.actors, self.arena = [], [], None
+        self.actors, self.arena = [], None
         self.replay = None
         self.procs = list(self.learners)
         self.ready = self._wait_ready()
@@ -151,14 +164,12 @@ class RayRuntime:
                                         resume=None if resume is None else
                                         {"buffer": str(resume.dir / "buffer.pt"), "controller": resume.controller,
                                          "version": resume.version}))
-        for j in range(cfg.servers):
-            pl = placement(server_devs[j])
-            self.servers.append(_Live(f"server{j}", run_server_process, args=(t.server_endpoint(j), None, self.stop),
-                                      kwargs=dict(device=pl["kwargs_device"], max_wait=cfg.max_wait, per_row=cfg.per_row,
-                                                  store=store, slot=store.register_server(),
-                                                  max_version_lag=cfg.max_version_lag, report_queue=self.reports,
-                                                  report_every=cfg.report_every, server_id=j),
-                                      num_gpus=pl["num_gpus"]))
+        for j, live in enumerate(self.servers):
+            live.start(run_server_process, args=(t.server_endpoint(j), None, self.stop),
+                       kwargs=dict(device=placement(server_devs[j])["kwargs_device"], max_wait=cfg.max_wait,
+                                   per_row=cfg.per_row, store=store, slot=store.register_server(),
+                                   max_version_lag=cfg.max_version_lag, report_queue=self.reports,
+                                   report_every=cfg.report_every, server_id=j))
         seed_base = cfg.seed * 1000 + (0 if resume is None else 1_000_003 * (resume.resumes + 1))
         if cfg.arena is not None:
             self.arena = _Live("arena", run_arena_process, args=(cfg.out_dir, game.name, cfg.arena, self.stop),
@@ -169,6 +180,15 @@ class RayRuntime:
                                          report_every=cfg.report_every))
                        for i, ep in enumerate(eps)]
         self.procs = [*self.learners, self.replay, *self.servers, *self.actors] + ([self.arena] if self.arena else [])
+
+    def _make_transport(self, game):
+        """``cfg.transport`` as in the mp runtime: the per-pair transports at ``host:port`` addresses
+        picked on the servers' nodes; ``queue`` is the Ray-queue transport."""
+        cfg = self.cfg
+        if cfg.transport == "queue":
+            return RayQueueTransport()
+        addresses = ray.get([live.handle.address.remote() for live in self.servers])
+        return make_transport(cfg.transport, None, cfg.servers, payload=cfg.payload(game), addresses=addresses)
 
     # ------------------------------------------------------------------ the driver's view
     def _collect(self) -> None:

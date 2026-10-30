@@ -819,3 +819,37 @@ Ray queue per server (scales the ceiling, not the per-call cost). Side note from
 PyTorch warns once per process that Ray's deserialised arrays are read-only
 (`replay_buffer.py:202`, `inference.py:69`); nothing writes into those tensors, so it is
 noise, to be copied or silenced when the request path changes anyway.
+
+### Link decision implemented: slots under Ray (laptop, 2026-10-30)
+
+The Ray runtime now honours `transport` like the mp runtime: `socket` / `slots` are the
+existing per-pair connections at `host:port` addresses picked on the servers' nodes
+(`Role.address`, asked of each server's actor before it starts; the endpoints are plain data
+until first use, so they pickle into the actors and the actors connect once the servers
+listen); `queue` stays as the Ray-queue transport. No transport code changed: the factory
+takes the addresses. `analysis/async_az/runtime_compare.py --transports slots`, 45 s per run,
+4 actors, 1 server, 1 learner, same configurations as step 7:
+
+| config | runtime | transport | versions | states/s | requests/s | actor idle | server idle | server io | trainer idle | ms/step | bottleneck |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| small | mp | slots | 292 | 111 961 | 13 995 | 26 % | 8 % | 46 % | 79 % | 0.6 | trainer |
+| small | ray | slots | 117 | 76 043 | 9 505 | 23 % | 14 % | 44 % | 77 % | 1.6 | replay |
+| small | ray | queue (step 7) | 9 | 5 437 | 680 | 88 % | 0 % | 90 % | 97 % | – | server |
+| large | mp | slots | 3 | 5 278 | 660 | 96 % | 0 % | 2 % | 84 % | 60.4 | server |
+| large | ray | slots | 3 | 5 326 | 666 | 94 % | 1 % | 3 % | 88 % | 42.1 | server |
+| large | ray | queue (step 7) | 4 | 2 736 | 342 | 89 % | 4 % | 49 % | 94 % | – | server |
+
+Reading. On the large net the two runtimes are now the same system: 5.3k states/s both, the
+server 2-3 % in io on both, i.e. the request path costs nothing measurable under Ray once it
+is a socket; the step 7 gap (1.8x) is gone. On the small net Ray reaches 68 % of mp (76k
+against 112k, from 5.4k with the Ray queue, 14x better) and the remaining gap is a different
+link: the learner's step is 1.6 ms against 0.6 ms and the bottleneck reads "replay", i.e. the
+learner <-> replay channel, which is still a Ray channel (a queue-actor put and get per
+batch, ~1 ms) and shows against a 0.6 ms step on a 2x64 MLP. On any real net (60 ms steps on
+the large config here, tens of ms on a GPU) that millisecond per batch is invisible, so it
+stays as it is; if it ever matters, the same socket treatment applies to that channel. The
+full suite passes with the Ray rows of the driver test extended to `socket` and `slots`
+(213 passed), and the Ray primitives test runs the socket transport with the actors as Ray
+tasks at a `host:port` address. Next: the same T4:2 launch as step 8 part 2 with
+`--transport slots`, to put the figure next to the 1.8k states/s of the Ray queue and the
+22.7k of the October 24 socket run (on approval).

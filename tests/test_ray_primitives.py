@@ -15,6 +15,7 @@ import numpy as np                                                   # noqa: E40
 from agents.network import make_net                                  # noqa: E402
 from async_az.channel import Channel, Closed, wait_any               # noqa: E402
 from async_az.params import Board, ParameterStore                    # noqa: E402
+from async_az.transport import make_transport                       # noqa: E402
 from async_az.ray_primitives import (RayBoard, RayChannel, RayFlags, RayQueue, RayQueueTransport,   # noqa: E402
                                      ray_channel_pair)
 from async_az.replay_buffer import ReplayClient, run_replay_process  # noqa: E402
@@ -167,8 +168,18 @@ def _actor_task(endpoint, n_requests):
     return endpoint.actor_id, ok
 
 
-def test_queue_transport_round_trip_with_actor_tasks():
-    t = RayQueueTransport()
+def _free_address() -> str:
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return "127.0.0.1:%d" % s.getsockname()[1]
+
+
+@pytest.mark.parametrize("kind", ["queue", "socket"])
+def test_transport_round_trip_with_actor_tasks(kind):
+    """The Ray queue transport, and the existing socket transport at a host:port address with the
+    actors in Ray tasks (how the Ray runtime wires socket/slots: Ray off the request path)."""
+    t = RayQueueTransport() if kind == "queue" else make_transport("socket", None, 1, addresses=[_free_address()])
     n_actors, n_requests = 3, 5
     eps = [t.actor_endpoint(i, capacity=4) for i in range(n_actors)]
     server = t.server_endpoint()

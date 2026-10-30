@@ -181,7 +181,8 @@ def _runtime(request, runtime: str) -> str:
     return runtime
 
 
-@pytest.mark.parametrize("transport,runtime", [("queue", "mp"), ("socket", "mp"), ("slots", "mp"), ("queue", "ray")])
+@pytest.mark.parametrize("transport,runtime", [("queue", "mp"), ("socket", "mp"), ("slots", "mp"),
+                                               ("queue", "ray"), ("socket", "ray"), ("slots", "ray")])
 def test_async_driver_trains_and_reports(tmp_path, request, transport, runtime):
     cfg = AsyncConfig(game="tictactoe", n_simulations=10, hidden=16, n_layers=1, batch_size=16, window_games=60,
                       replay_ratio=2.0, min_positions=50, publish_every=10, total_steps=60, actors=2, servers=2,

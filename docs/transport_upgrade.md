@@ -885,3 +885,39 @@ time in empty non-blocking gets on the Ray ingest queue (not binding: 4 s of sam
 second GPU server or the server-side work (CUDA graphs, bf16) that is in progress on the mp
 side; both are orthogonal to the runtime. Step 9 (multi-node) can proceed on this link: the
 addresses are node IPs already.
+
+### Ray step 9, part 1: two nodes on GCP (2026-10-30)
+
+The user's GCP project (`gradient-483819`, europe-west4) instead of Nebius for the first
+multi-node run, as a debugging ground. Quota there: T4 and L4 one each on demand, two each
+preemptible, A100 one preemptible; `SSD_TOTAL_GB` 500 (SkyPilot's default 256 GB disk x 2
+nodes exceeded it: `disk_size: 100`). SkyPilot's nodes are identical, so the cluster is two
+spot n1-highmem-8 + T4 (`infra/sky/gcp_two_t4.yaml`), about $0.5/h: node 0 is the stateful
+node (Ray head with 5 CPU slots and a `stateful` resource; driver, learner + server sharing
+its T4, replay, arena), node 1 offers its 8 vCPUs and gets the 8 actors. Nothing on node 1
+touches files, so the run directory stays on node 0's disk and no shared storage is needed
+for this layout (it becomes necessary when servers or the arena spread across nodes).
+
+Three lessons from the first launches, all in the task file now: SkyPilot's job runner sets
+`OMP_NUM_THREADS=1`, which `nproc` honours (the worker offered 1 CPU slot; the runtime's slot
+check refused to start with 13 roles on 6 slots instead of hanging: `getconf _NPROCESSORS_ONLN`);
+`ray stop` on the head also stops SkyPilot's own Ray on that node and leaves the cluster in
+INIT (`sky start` recovers it; ours now runs under its own `--temp-dir` and is stopped by
+killing those processes only); the launcher's exit code must be carried out of the run section.
+
+Run `gcp_1`: othello6 resnet 4x64, 60 sims, 8 actors G16 K2, 1 server, 1 learner, batch 256,
+ratio 2, slots transport across the two nodes, 240 s:
+
+| | GCP two nodes, ray + slots | Modal T4:2 one box, ray + slots |
+|---|---|---|
+| states/s, total / per actor | 15 000-17 500 / ~2 000 | 22 300 / 2 716 |
+| versions in 240 s | 12 | 16 |
+| actor time waiting | 68 % | 67 % |
+| server eval / io / idle | 80 / 14 / 3 % | 73 / 21 / 3 % |
+| server eval per round (T4) | 3.2 ms (shared with the learner) | 2.0 ms |
+| server io per request | 70 µs (TCP across nodes) | 76 µs (loopback) |
+
+The multi-node link costs nothing visible: 70 µs of server io per request over the network
+against 76 µs on one box; the box is server-bound as before, with the T4 slower per round
+because the learner shares it, and the n1 vCPUs slower per actor than Modal's. The cluster
+came down with no instances left.

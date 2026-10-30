@@ -7,14 +7,16 @@
 # Node 0 (rank 0) is the stateful node: Ray head, the driver, learner + server (sharing its T4), replay,
 # arena; it declares exactly the CPU slots those roles hold (HEAD_SLOTS) plus the "stateful" resource,
 # so the actors cannot fit there and land on node 1, which declares its vCPUs. The run directory lives
-# on node 0's disk; nothing on node 1 touches files. SkyPilot's own Ray uses port 6380 on these nodes;
-# ours is on 6379.
+# on node 0's disk; nothing on node 1 touches files. SkyPilot's own Ray runs on these nodes too (port
+# 6380): ours is on 6379 under its own temp dir, and is stopped by killing that temp dir's processes,
+# never with `ray stop` (which stops every Ray on the node and leaves the SkyPilot cluster in INIT).
 name: az-gcp
 num_nodes: 2
 resources:
   infra: gcp/europe-west4
   accelerators: T4:1
   cpus: 8+
+  disk_size: 100           # the region's SSD_TOTAL_GB quota is 500 GB; SkyPilot's default 256 GB x 2 nodes exceeded it
   use_spot: true           # the project's T4 quota in europe-west4: 1 on demand, 2 preemptible
 workdir: .
 envs:
@@ -32,7 +34,7 @@ run: |
   HEAD_IP=$(echo "$SKYPILOT_NODE_IPS" | head -n1)
   if [ "$SKYPILOT_NODE_RANK" = "0" ]; then
     uv run ray start --head --port=6379 --num-cpus=$HEAD_SLOTS --resources='{"stateful": 100}' \
-        --disable-usage-stats --include-dashboard=false 2>&1 | grep -i "started\|error" | head -3
+        --temp-dir=/tmp/ray_az --disable-usage-stats --include-dashboard=false 2>&1 | grep -i "started\|error" | head -3
     uv run python - <<PY
   import os, time, ray
   ray.init(address="auto", logging_level="ERROR")
@@ -46,8 +48,12 @@ run: |
     RAY_ADDRESS=$HEAD_IP:6379 uv run python -m scripts.train_async --run "$RUN" --runtime ray --transport slots \
         --stateful-node stateful --actors $ACTORS --servers 1 --learners 1 \
         --learner-devices cuda:0 --server-devices cuda:0 $ARGS
-    uv run ray stop --force >/dev/null 2>&1
+    rc=$?
+    pkill -f /tmp/ray_az; sleep 2; pkill -9 -f /tmp/ray_az    # our Ray only (the worker's --block ends when the GCS is gone)
+    exit $rc
   else
     sleep 15
-    uv run ray start --address=$HEAD_IP:6379 --num-cpus=$(nproc) --disable-usage-stats --block 2>&1 | grep -i "started\|error" | head -3
+    # not nproc: SkyPilot's job runner sets OMP_NUM_THREADS=1, which nproc honours (the worker then offered 1 slot)
+    uv run ray start --address=$HEAD_IP:6379 --num-cpus=$(getconf _NPROCESSORS_ONLN) --temp-dir=/tmp/ray_az \
+        --disable-usage-stats --block 2>&1 | grep -i "started\|error" | head -3
   fi

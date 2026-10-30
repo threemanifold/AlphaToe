@@ -37,6 +37,8 @@ from .selfplay import GameRecord
 from .stats import Reporter, Stats
 
 
+INGEST_BATCH = 256     # games taken from the ingest queue per drain before the learners are served again
+
 class GameReplayBuffer(ReplayBuffer):
     def __init__(self, game: Game, window: int, augment: bool = True):
         super().__init__(game, window=window, augment=augment)
@@ -247,8 +249,10 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
     rep = Reporter(report_queue, "replay", 0, report_every)
 
     def ingest() -> None:
+        # bounded: with many actors on a slow (remote) queue the drain can be refilled as fast as it empties,
+        # and the loop would never return to serve the learners (the four-node run livelocked exactly so)
         with stats.time("ingest"):
-            while True:
+            for _ in range(INGEST_BATCH):
                 try:
                     rec = ingest_queue.get(block=False)
                 except queue.Empty:

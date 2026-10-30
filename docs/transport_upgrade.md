@@ -938,3 +938,56 @@ convs, value output starting at zero). With it, on the laptop GPU: the 60-sim GC
 configuration 0.94 -> 0.62 by step 750, the 200-sim configuration 1.00 -> 0.56 by step 1500.
 The multi-node figures above (throughput, link cost) are unaffected; a re-run with the fix is
 not needed for step 9's question.
+
+### Ray step 9, part 2: four CPU nodes, the run directory on a bucket (GCP, 2026-10-30/31)
+
+`infra/sky/gcp_cpu_cluster.yaml`: four on-demand n2-standard-8 (preemptible CPU quota is 0),
+the bucket `gs://gradient-483819-az-runs` mounted on every node at the run directory
+(SkyPilot `MOUNT_CACHED`: local write cache, background upload). Node 0: Ray head with 4 CPU
+slots + `stateful` (driver, learner, replay, arena); nodes 1-3: 8 slots each + `worker`; the
+two servers pinned to `worker` with the new `--server-node` (so they reload weights across
+nodes through the bucket), 20 actors in the remaining slots. Small config (tictactoe MLP 2x64,
+25 sims, G16 K2, batch 64, ratio 2, publish every 20), 240 s. Three launches, two problems:
+
+1. **Livelock on the ingest queue** (`cpu_1`, no version in 15 min). Stack dumps: the actors
+   blocked in `ingest_queue.put` (queue full), the replay in `ingest_queue.get(block=False)`,
+   the learner waiting for its first batch. The replay's drain loop ran until the queue was
+   empty, and with 20 actors refilling a remote Ray queue whose every `get` is a ~1-2 ms round
+   trip, it never was: the learners were never served. Fix 294a450: the drain is bounded
+   (`INGEST_BATCH` 256 games per pass), production beyond the ingest rate throttles the actors
+   on `put`, which is the right back-pressure. Side findings: the driver does not enforce
+   `max_time` while no cycle completes (a stalled run lives until cancelled), and a file the
+   cached mount is still writing is not on the bucket (snapshots appeared only at the end).
+2. **Servers crashed on a published file not yet visible on their node** (`cpu_2`: v1 was
+   published, both servers died with `FileNotFoundError` on `v000001.pt`, the driver aborted
+   with the exit code propagated). The board (a Ray actor) announces a version the instant the
+   learner writes it on node 0; the cached mount delivers the file to node 3 seconds later.
+   Fix 99036a5: `maybe_reload` treats a missing file as "not here yet" (counted as
+   `not_visible`) and keeps serving the current version; the file is loaded on a later round.
+
+`cpu_3` with both fixes, 240 s: 20 versions, exit 0, every artefact on the bucket (params,
+checkpoint directory, metrics, snapshots, arena):
+
+| | value |
+|---|---|
+| states/s, total / per actor | ~47 000-53 000 / ~2 400 |
+| actor time waiting for the servers | 13-18 % |
+| servers (2, CPU, node 3) eval / io / idle | 45 / 29 / 12 % each, ~1 000 rounds/s |
+| reloads per server / rounds served a version behind the board | 19 / 103 000 of 242 000 (43 % of the time) |
+| bucket delay per version, from the above | ~5 s |
+| learner steps in 238 s / time waiting for batches | 400 / 94 % |
+| replay time in ingest / positions ingested / samples served | 98 % / 742 000 / 25 600 |
+| samples owed to the learner at the end | 1.46 M |
+
+Reading. The network and the storage both work: actors on three nodes drive servers on a
+fourth at 50k states/s with little waiting, and the weights, checkpoint and logs flow through
+the bucket. The costs are now visible and both sit on Ray queues: the servers served stale
+weights 43 % of the time because the bucket takes ~5 s to deliver a 28 kB file (a version
+every 12 s here; harmless with slower publishing, and the figure to beat for any push-based
+weight distribution), and the learner was starved: 400 steps in four minutes against a budget
+of 1.46 M samples, because the replay spent 98 % of its time ingesting 742k positions one
+record per cross-node round trip and served a batch between drains. The ingest link, invisible
+on one box, is the bottleneck of the scattered layout. Next lever, not done: fetch batches from
+the Ray ingest queue in one round trip (`get_nowait_batch`), or carry the ingest over the same
+socket transport as the requests. Cost of the three launches: about $1.60 for an hour of four
+nodes.

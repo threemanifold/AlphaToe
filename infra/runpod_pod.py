@@ -97,12 +97,14 @@ def cmd_sync(a) -> None:
     tar.wait()
     ssh(f"cd {REMOTE} && (command -v uv >/dev/null || pip install -q uv) && uv sync {a.sync_args} 2>&1 | tail -1 && "
         "uv run python -c \"import torch; print('torch', torch.__version__, 'cuda', torch.cuda.device_count(), 'GPUs')\" && "
-        "echo cpu quota: $(awk '{print $1/100000}' /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null || cat /sys/fs/cgroup/cpu.max)")
+        "echo cpu quota: $(awk '{print $1/100000}' /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null || "
+        "awk '{print $1/$2}' /sys/fs/cgroup/cpu.max)")
 
 
 def cmd_run(a) -> None:
-    # setsid: a new session, so sshd does not wait for the job to close the channel
-    ssh(f"cd {REMOTE} && setsid nohup bash -c {json.dumps(a.command)} > run.log 2>&1 < /dev/null & echo started")
+    # only the job goes to the background (not a `cd && job` list, whose subshell would keep the
+    # SSH channel open), in its own session with every stream redirected
+    ssh(f"cd {REMOTE} || exit 1; setsid nohup bash -c {json.dumps(a.command)} > run.log 2>&1 < /dev/null & echo started")
 
 
 def cmd_logs(a) -> None:

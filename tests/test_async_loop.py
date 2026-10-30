@@ -207,10 +207,12 @@ def test_async_driver_trains_and_reports(tmp_path, request, transport, runtime):
     assert len(reloaded.snapshots) == len(log.snapshots)
 
 
-def test_two_ddp_learners_step_in_lockstep_on_the_global_batch(tmp_path):
+@pytest.mark.parametrize("runtime", ["mp", "ray"])
+def test_two_ddp_learners_step_in_lockstep_on_the_global_batch(tmp_path, request, runtime):
     cfg = AsyncConfig(game="tictactoe", n_simulations=10, hidden=16, n_layers=1, batch_size=16, window_games=60,
                       replay_ratio=2.0, min_positions=50, publish_every=10, total_steps=40, actors=2, servers=1,
-                      games=4, groups=2, report_every=0.2, out_dir=str(tmp_path / "run"), ckpt_every=2, learners=2)
+                      games=4, groups=2, report_every=0.2, out_dir=str(tmp_path / "run"), ckpt_every=2, learners=2,
+                      runtime=_runtime(request, runtime))
     net, m, log = train_async(cfg, verbose=False)
     assert [r["version"] for r in m] == [1, 2, 3, 4] and m[-1]["step"] == 40
     assert m[-1]["samples_consumed"] == 40 * 16                 # the global batch, 8 per rank, counted once
@@ -342,14 +344,16 @@ def test_resume_continues_the_run(tmp_path, request, runtime):
     assert sorted(int(f.stem[1:]) for f in (run / "params").glob("v*.pt")) == [0, 1, 2]
 
 
-def test_resume_is_elastic_in_process_counts(tmp_path):
+@pytest.mark.parametrize("runtime", ["mp", "ray"])
+def test_resume_is_elastic_in_process_counts(tmp_path, request, runtime):
     """The checkpoint holds nothing about how many actors, servers or learners made it: a run
     saved by one learner continues under two DDP learners (same global batch, each rank loads
     the same model and optimizer state), more actors and servers."""
     run = tmp_path / "run"
-    _, m1, _ = train_async(_tiny(tmp_path, total_steps=40, ckpt_every=4, actors=2, servers=1), verbose=False)
+    rt = _runtime(request, runtime)
+    _, m1, _ = train_async(_tiny(tmp_path, total_steps=40, ckpt_every=4, actors=2, servers=1, runtime=rt), verbose=False)
     _, m2, log = train_async(_tiny(tmp_path, total_steps=80, ckpt_every=100, resume=True,
-                                   actors=3, servers=2, learners=2), verbose=False)
+                                   actors=3, servers=2, learners=2, runtime=rt), verbose=False)
     assert [r["version"] for r in m2] == list(range(1, 9)) and m2[:4] == m1
     assert m2[-1]["samples_consumed"] == 80 * 16 and m2[-1]["step"] == 80         # the global batch, counted once
     assert sorted(log.ids("actor")) == [0, 1, 2] and sorted(log.ids("server")) == [0, 1]

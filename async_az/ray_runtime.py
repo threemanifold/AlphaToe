@@ -12,8 +12,8 @@ bounds, and kills what is left.
 
 Placement: every role asks for one CPU; a ``cuda:N`` device entry becomes a share of one GPU
 (the roles listed on the same device split it, so a learner and a server colocate on one GPU
-as on RunPod) and the role sees its device as ``cuda``, Ray setting the mask. The rendezvous
-of several learners is on the loopback address: one node until step 6.
+as on RunPod) and the role sees its device as ``cuda``, Ray setting the mask. Several learners
+rendezvous on the rank-0 learner's node (``Role.rendezvous``), so they may sit on any nodes.
 
 Ray itself: ``make_ray_runtime`` connects if nobody has (``ray.init()``: local, or the cluster
 named by ``RAY_ADDRESS``) and then shuts Ray down in ``close``; a session started before
@@ -44,19 +44,33 @@ from .stats import Snapshot, StatsLog
 
 @ray.remote
 class Role:
-    """A worker process running one role's entry function; ``run`` returns when the role does."""
+    """A worker process running one role's entry function; ``run`` returns when the role does.
+    ``rendezvous()`` (asked of the rank-0 learner before its ``run``) is a ``tcp://ip:port``
+    on this actor's node for the learners' process group: the port is picked where it is used."""
 
     def run(self, fn, *args, **kwargs):
         return fn(*args, **kwargs)
+
+    def rendezvous(self) -> str:
+        import socket
+        with socket.socket() as s:
+            s.bind(("", 0))
+            port = s.getsockname()[1]
+        return f"tcp://{ray.util.get_node_ip_address()}:{port}"
 
 
 class _Live:
     """One started role: its actor handle, its run reference, and the process-like view
     (``exitcode``, ``join``, ``kill``) the runtime uses."""
 
-    def __init__(self, name: str, fn, args=(), kwargs=None, num_cpus: float = 1, num_gpus: float = 0):
+    def __init__(self, name: str, fn=None, args=(), kwargs=None, num_cpus: float = 1, num_gpus: float = 0):
         self.name = name
         self.handle = Role.options(num_cpus=num_cpus, num_gpus=num_gpus).remote()
+        self.ref = None
+        if fn is not None:
+            self.start(fn, args, kwargs)
+
+    def start(self, fn, args=(), kwargs=None) -> None:
         self.ref = self.handle.run.remote(fn, *args, **(kwargs or {}))
 
     @property
@@ -114,18 +128,17 @@ class RayRuntime:
         def placement(device: str) -> dict:
             return dict(num_gpus=shares.get(device, 0.0), kwargs_device="cuda" if device.startswith("cuda") else device)
 
-        from .async_loop import _free_port
-        init = f"tcp://127.0.0.1:{_free_port()}" if cfg.learners > 1 else None
-        conns, self.learners = [], []
-        for r in range(cfg.learners):
+        self.learners = [_Live(f"learner{r}", num_gpus=placement(learner_devs[r])["num_gpus"])
+                         for r in range(cfg.learners)]
+        init = ray.get(self.learners[0].handle.rendezvous.remote()) if cfg.learners > 1 else None
+        conns = []
+        for r, live in enumerate(self.learners):
             learner_end, service_end = ray_channel_pair()
             conns.append(service_end)
-            pl = placement(learner_devs[r])
-            self.learners.append(_Live(f"learner{r}", run_learner_process,
-                                       args=(r, cfg.learners, cfg, store, learner_end, self.reports, self.stop_learners),
-                                       kwargs=dict(device=pl["kwargs_device"], init=init, t_start=t_start,
-                                                   finish_event=self.finish, resume=resume),
-                                       num_gpus=pl["num_gpus"]))
+            live.start(run_learner_process,
+                       args=(r, cfg.learners, cfg, store, learner_end, self.reports, self.stop_learners),
+                       kwargs=dict(device=placement(learner_devs[r])["kwargs_device"], init=init, t_start=t_start,
+                                   finish_event=self.finish, resume=resume))
             learner_end.release()
         self.servers, self.actors, self.arena = [], [], None
         self.replay = None

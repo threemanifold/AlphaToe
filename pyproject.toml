@@ -15,7 +15,7 @@ dev = ["pytest>=8"]
 infra = [
     "modal>=1.6.2",
     "runpod>=1.6.1",
-    "skypilot[runpod]>=0.10",
+    "skypilot[runpod,gcp]>=0.10",
 ]
 ray = [
     "ray>=2.59.0",

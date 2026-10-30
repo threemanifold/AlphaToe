@@ -20,6 +20,10 @@ Placement: every role asks for one CPU; a ``cuda:N`` device entry becomes a shar
 (the roles listed on the same device split it, so a learner and a server colocate on one GPU
 as on RunPod) and the role sees its device as ``cuda``, Ray setting the mask. Several learners
 rendezvous on the rank-0 learner's node (``Role.rendezvous``), so they may sit on any nodes.
+Across nodes, ``cfg.stateful_node`` names a custom resource declared on the node that holds the
+run directory (``ray start --resources='{"stateful": 100}'``): learners, replay, servers and
+arena ask for one unit each and land there; the actors, which touch no files, ask for none and
+fill whatever CPU slots the other nodes offer.
 
 Ray itself: ``make_ray_runtime`` connects if nobody has (``ray.init()``: local, or the cluster
 named by ``RAY_ADDRESS``) and then shuts Ray down in ``close``; a session started before
@@ -74,9 +78,10 @@ class _Live:
     """One started role: its actor handle, its run reference, and the process-like view
     (``exitcode``, ``join``, ``kill``) the runtime uses."""
 
-    def __init__(self, name: str, fn=None, args=(), kwargs=None, num_cpus: float = 1, num_gpus: float = 0):
+    def __init__(self, name: str, fn=None, args=(), kwargs=None, num_cpus: float = 1, num_gpus: float = 0,
+                 resources: dict | None = None):
         self.name = name
-        self.handle = Role.options(num_cpus=num_cpus, num_gpus=num_gpus).remote()
+        self.handle = Role.options(num_cpus=num_cpus, num_gpus=num_gpus, resources=resources or {}).remote()
         self.ref = None
         if fn is not None:
             self.start(fn, args, kwargs)
@@ -127,8 +132,10 @@ class RayRuntime:
         def placement(device: str) -> dict:
             return dict(num_gpus=shares.get(device, 0.0), kwargs_device="cuda" if device.startswith("cuda") else device)
 
+        pin = {cfg.stateful_node: 1} if cfg.stateful_node else None    # the roles that touch the run directory
         # the servers' actors exist first: a per-pair transport listens at addresses on their nodes
-        self.servers = [_Live(f"server{j}", num_gpus=placement(server_devs[j])["num_gpus"]) for j in range(cfg.servers)]
+        self.servers = [_Live(f"server{j}", num_gpus=placement(server_devs[j])["num_gpus"], resources=pin)
+                        for j in range(cfg.servers)]
         self.transport = t = self._make_transport(game)
         self.eps = eps = [t.actor_endpoint(i, capacity=cfg.groups) for i in range(cfg.actors)]
         self.ingest = RayQueue(maxsize=4 * cfg.actors * cfg.games)
@@ -141,7 +148,7 @@ class RayRuntime:
         self._closing = False
         self._collector = threading.Thread(target=self._collect, daemon=True)
         self._collector.start()
-        self.learners = [_Live(f"learner{r}", num_gpus=placement(learner_devs[r])["num_gpus"])
+        self.learners = [_Live(f"learner{r}", num_gpus=placement(learner_devs[r])["num_gpus"], resources=pin)
                          for r in range(cfg.learners)]
         init = ray.get(self.learners[0].handle.rendezvous.remote()) if cfg.learners > 1 else None
         conns = []
@@ -157,7 +164,7 @@ class RayRuntime:
         self.replay = None
         self.procs = list(self.learners)
         self.ready = self._wait_ready()
-        self.replay = _Live("replay", run_replay_process,
+        self.replay = _Live("replay", run_replay_process, resources=pin,
                             args=(game.name, cfg.window_games, cfg.augment, cfg.seed, self.ingest, conns, False),
                             kwargs=dict(controller=cfg.controller_config(), report_queue=self.reports,
                                         report_every=cfg.report_every, stop_event=self.stop_replay,
@@ -173,7 +180,7 @@ class RayRuntime:
         seed_base = cfg.seed * 1000 + (0 if resume is None else 1_000_003 * (resume.resumes + 1))
         if cfg.arena is not None:
             self.arena = _Live("arena", run_arena_process, args=(cfg.out_dir, game.name, cfg.arena, self.stop),
-                               num_cpus=cfg.arena.workers)     # its match script runs that many worker processes
+                               num_cpus=cfg.arena.workers, resources=pin)   # its match script runs that many workers
         self.actors = [_Live(f"actor{i}", run_actor_process,
                              args=(game.name, ep, cfg.actor_config(), seed_base + i, None, self.ingest),
                              kwargs=dict(stop_event=self.stop_actors, report_queue=self.reports,
@@ -278,12 +285,21 @@ def make_ray_runtime(cfg, game, params_dir: Path, t_start: float, resume) -> Ray
                            "before the first `import ray` (the workers would otherwise fail to start)")
     owns = not ray.is_initialized()
     if owns:
-        ray.init(include_dashboard=False, logging_level="ERROR", **_local_resources())
+        if os.environ.get("RAY_ADDRESS"):       # a running cluster (its nodes declared their resources at `ray start`)
+            ray.init(address=os.environ["RAY_ADDRESS"], logging_level="ERROR")
+        else:
+            ray.init(include_dashboard=False, logging_level="ERROR", **_local_resources())
+    resources = ray.cluster_resources()
     needed = cfg.learners + 1 + cfg.servers + cfg.actors + (cfg.arena.workers if cfg.arena is not None else 0)
-    have = ray.cluster_resources().get("CPU", 0)
+    have = resources.get("CPU", 0)
     if have < needed:          # every role holds one CPU slot for its lifetime: short of slots, Ray waits forever
         raise RuntimeError(f"the roles need {needed} CPU slots (learners + replay + servers + actors + arena workers), "
                            f"Ray offers {have:g}: fewer actors, or a bigger box / AZ_WORKERS")
+    if cfg.stateful_node:
+        pinned = cfg.learners + 1 + cfg.servers + (1 if cfg.arena is not None else 0)
+        if resources.get(cfg.stateful_node, 0) < pinned:
+            raise RuntimeError(f"stateful_node={cfg.stateful_node!r}: the pinned roles need {pinned} units of that resource, "
+                               f"the cluster offers {resources.get(cfg.stateful_node, 0):g} (declare it at `ray start`)")
     store = ParameterStore(params_dir, board=RayBoard())
     if resume is not None:
         store.truncate(resume.version)

@@ -232,6 +232,15 @@ def test_single_strategy_refuses_two_learners():
         train_async(AsyncConfig(total_steps=1, learners=2, strategy="single"), verbose=False)
 
 
+def test_missing_stateful_resource_fails_before_anything_starts(tmp_path, request):
+    """Pinning to a resource no node declared would leave the pinned roles pending forever."""
+    _runtime(request, "ray")
+    cfg = AsyncConfig(game="tictactoe", actors=1, total_steps=10, out_dir=str(tmp_path / "run"), runtime="ray",
+                      stateful_node="no_such_node")
+    with pytest.raises(RuntimeError, match="stateful_node"):
+        train_async(cfg, verbose=False)
+
+
 def test_unknown_runtime_fails_before_anything_starts():
     import pytest
     assert AsyncConfig().runtime == "mp"

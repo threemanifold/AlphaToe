@@ -89,6 +89,8 @@ class AsyncConfig:
     devices: dict | None = None      # {"learners": [...], "servers": [...]} device per process; default all "cpu"
     # system
     runtime: str = "mp"              # what the roles run on: "mp" (processes, ``_Runtime``) or "ray" (``ray_runtime.py``)
+    stateful_node: str | None = None # Ray: custom resource of the node that holds the run directory; learners, replay,
+                                     # servers and arena are pinned there (one unit each), actors go anywhere else
     actors: int = 2
     servers: int = 1
     games: int = 16                  # G per actor

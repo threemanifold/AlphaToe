@@ -669,3 +669,38 @@ as server time (the server is "busy" waiting on `take`). The actors sit at 79 % 
 for answers; the learner, throttled by the replay ratio, publishes 3 versions instead of 104.
 Expected and accepted for "make it work"; the optimisation candidates stay those of step 1
 (direct actor calls, or the existing `socket` transport, which is address-based already).
+
+## Othello speed check (2026-10-30, laptop M4 Pro, commit 15c0495 + probe/actor_profile arch flags)
+
+Actors (actor_profile, tiny MLP answered inline, 100 sims): Ultimate 30.7k, othello6 38.8k, othello
+31.8k states/s per core: Othello's Python rules cost what Ultimate's do. Profile (8x8): move
+generation + flips ~25%, encode ~13%, the rest is the tree (select / expand / nodes); no hot spot.
+
+Forward pass per position (one thread on CPU vs MPS), batch 1 / 128:
+
+| net | CPU | MPS |
+|---|---|---|
+| Ultimate MLP 3x512 | 60 / 2.5 us | 227 / 3.1 us |
+| othello6 resnet 4x64 rms | 438 / 135 us | 530 / 5.7 us |
+| othello6 resnet 6x64 rms | 965 / 198 us | 665 / 8.1 us |
+| othello resnet 6x64 rms | 1167 / 692 us | 668 / 13.2 us |
+| othello resnet 10x128 rms | 3579 / 3629 us | 943 / 55 us |
+
+The CPU runs 3x3 convs at ~50 GMAC/s per core (28M MACs in 561 us for the 12 tower convs of
+6x64 on 8x8) where the MLP's matrix multiplies reach ~335 GMAC/s: per operation the conv is ~7x
+less efficient here, so a CPU server cannot feed even one actor. The norm adds ~13% on CPU
+(rms 680, layer 672, batch 615, none 601 us/pos); channels_last changes nothing.
+
+Full system (probe, slots transport, 100 sims, 40 s window; rows in results/probe.jsonl):
+
+| config | states/s | pos/s | bottleneck | server batch, eval/state |
+|---|---|---|---|---|
+| othello6 4x64, A4 G48, CPU server + CPU learner | 6.4k | 156 | server (actors wait 95%) | 96, 154 us |
+| othello6 4x64, A4 G48, MPS server + MPS learner | 39.5k | 475 | server | 91, 23 us |
+| othello6 4x64, A6 G96, 1 MPS server | 82.4k | 1099 | server | 264, 11 us |
+| othello6 4x64, A6 G96, 2 MPS servers (one GPU) | 87.4k | 1240 | server | 114, 21 us |
+| othello 6x64, A6 G96, 1 MPS server | 52.3k | 871 | server | 263, 18 us |
+
+MPS works as a server and learner device as is (generic predict path; the CUDA staging is
+skipped). Server-bound everywhere; a second server process on the same GPU adds 6%. Open: the
+8x8 run trained at a realized ratio of 1.2 (target 4) while its learner reported 76% wait.

@@ -50,14 +50,16 @@ def main(argv=None):
     ap.add_argument("--game", default="ultimate")
     ap.add_argument("--sims", type=int, default=100)
     ap.add_argument("--games", type=int, default=48); ap.add_argument("--groups", type=int, default=2)
+    ap.add_argument("--arch", default="mlp", choices=["mlp", "conv", "resnet"])
     ap.add_argument("--hidden", type=int, default=256); ap.add_argument("--layers", type=int, default=2)
+    ap.add_argument("--channels", type=int, default=64); ap.add_argument("--norm", default=None)
     ap.add_argument("--seconds", type=float, default=30)
     ap.add_argument("--no-profile", action="store_true")
     ap.add_argument("--top", type=int, default=30)
     args = ap.parse_args(argv)
     torch.set_num_threads(1)
     game = make_game(args.game)
-    torch.manual_seed(0); net = make_net(game, "mlp", args.hidden, args.layers)
+    torch.manual_seed(0); net = make_net(game, args.arch, args.hidden, args.layers, args.channels, norm=args.norm)
     cfg = ActorConfig(n_simulations=args.sims, games=args.games, groups=args.groups)
     actor = Actor(game, InlineEndpoint(net, cfg.groups), cfg, seed=1000, sink=lambda rec: None)
     t_end = time.perf_counter() + args.seconds
@@ -77,7 +79,7 @@ def main(argv=None):
     if prof:
         ps = pstats.Stats(prof)
         ps.sort_stats("tottime").print_stats(args.top)
-        ps.sort_stats("cumulative").print_stats(r"(predict_batch|_simulate|_expand|_select_action|next_state|encode|legal_mask|legal_actions|winner_3x3|is_terminal|post|_absorb|selfplay_game|search|root_info|choose|board_grid)")
+        ps.sort_stats("cumulative").print_stats(r"(predict_batch|_simulate|_expand|_select_action|next_state|encode|legal_mask|legal_actions|winner_3x3|is_terminal|post|_absorb|selfplay_game|search|root_info|choose|board_grid|_moves|_flips|_make)")
 
 
 if __name__ == "__main__":

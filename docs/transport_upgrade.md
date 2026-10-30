@@ -921,3 +921,20 @@ The multi-node link costs nothing visible: 70 µs of server io per request over 
 against 76 µs on one box; the box is server-bound as before, with the T4 slower per round
 because the learner shares it, and the n1 vCPUs slower per actor than Modal's. The cluster
 came down with no instances left.
+
+Follow-up the same evening: the two-node run's learner did not learn (value loss flat at
+0.95 for 12 versions), and neither did the same configuration single-node on the GCP head
+with the mp runtime, nor on the laptop, while the Modal run of the afternoon and the user's
+`oth6_1` had learned. Bisecting by commit on the laptop GPU with `oth6_1`'s configuration
+(200 sims, alpha 1, 8 temperature moves, ratio 4): 8d16351 learned 3 of 3 times (value loss
+0.76 -> 0.56 in 240 s), every later commit stayed flat 7 of 7 times, and reverting every
+functional line of the GPU-server commit did not restore it. The published nets told the
+story: identical at v0, but by v35 the flat runs' value head had its first ReLU 100 % dead
+(constant value output) and the policy head's ReLU 83 % dead, against no dead units in the
+learning runs: a dead-ReLU collapse after the un-normalised 1x1 head convolutions, on a
+knife edge that the runtime, the node layout and the transport had nothing to do with. The
+user found the same in an independent run; the fix is 780ffff (no ReLU after the head's 1x1
+convs, value output starting at zero). With it, on the laptop GPU: the 60-sim GCP
+configuration 0.94 -> 0.62 by step 750, the 200-sim configuration 1.00 -> 0.56 by step 1500.
+The multi-node figures above (throughput, link cost) are unaffected; a re-run with the fix is
+not needed for step 9's question.

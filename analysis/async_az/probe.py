@@ -48,10 +48,12 @@ def run_one(cfg: AsyncConfig, warmup: float, window: float) -> dict:
     if not p.kinds:
         raise RuntimeError("no snapshots in the window; lengthen --warmup/--window")
     net = f"mlp {cfg.n_layers}x{cfg.hidden}" if cfg.arch == "mlp" else f"{cfg.arch} {cfg.n_layers}x{cfg.channels}ch {cfg.norm}"
-    print(f"{cfg.game} G={cfg.games} K={cfg.groups} A={cfg.actors} S={cfg.servers} {net}")
+    flags = "".join(f" {k}" for k, on in (("graphs", cfg.server_graphs), ("bf16", cfg.bf16)) if on)
+    print(f"{cfg.game} G={cfg.games} K={cfg.groups} A={cfg.actors} S={cfg.servers} {net}{flags}")
     print(format_probe(p), flush=True)
     return dict(commit=commit_hash(), host=platform.node(), t=time.time(), warmup=warmup, window=window,
                 learner_threads=cfg.learner_threads, backend=cfg.backend, devices=cfg.devices, transport=cfg.transport,
+                server_graphs=cfg.server_graphs, bf16=cfg.bf16,
                 versions=len(metrics),
                 **{k: getattr(cfg, k) for k in ("game", "arch", "channels", "norm", "n_simulations", "hidden", "n_layers", "batch_size", "replay_ratio",
                                                  "window_games", "publish_every", "actors", "servers", "games", "groups",
@@ -76,7 +78,7 @@ def cmd_run(args) -> None:
         devices = {k: v.split(",") for k, v in (("learners", args.learner_devices), ("servers", args.server_devices)) if v}
         cfg = AsyncConfig(**{**base, "games": G, "groups": K}, max_time=args.warmup + args.window + 2.0, out_dir=out_dir, fresh=True,
                           learner_threads=args.learner_threads, backend=args.backend, devices=devices or None,
-                          transport=args.transport)
+                          transport=args.transport, server_graphs=args.graphs, bf16=args.bf16)
         row = run_one(cfg, args.warmup, args.window)
         row.update(preset=args.preset, snapshots=str(Path(out_dir) / "snapshots.jsonl"))
         with open(out, "a") as f:
@@ -108,6 +110,8 @@ def main(argv=None):
     r.add_argument("--learner-devices", help="comma list, one per learner (default: cpu)")
     r.add_argument("--server-devices", help="comma list, one per server (default: cpu)")
     r.add_argument("--learner-threads", type=int, default=2)
+    r.add_argument("--graphs", action="store_true", help="CUDA servers replay their forward pass as CUDA graphs")
+    r.add_argument("--bf16", action="store_true", help="bf16 servers, bf16-autocast learners")
     r.add_argument("--warmup", type=float, default=120.0)
     r.add_argument("--window", type=float, default=60.0)
     r.add_argument("--out", default=str(OUT))

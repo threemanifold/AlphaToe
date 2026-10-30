@@ -79,3 +79,66 @@ def test_staging_on_cuda_matches_predict_batch():
     rp, rv = net.predict_batch(ref_obs, ref_mask)
     assert np.allclose(priors, rp, atol=1e-6) and np.allclose(values, rv, atol=1e-6)
     assert st._obs.is_pinned() and st._priors.is_pinned()
+
+
+def test_bf16_server_predicts_close_to_float32():
+    """A bf16 net (``InferenceServer(bf16=True)`` on CPU goes through predict_batch) stays close to float32."""
+    g = make_game("othello"); net = make_net(g, "resnet", channels=32, n_layers=2)
+    obs, mask = _batches(g, np.random.default_rng(4), 16)
+    p32, v32 = net.predict_batch(obs, mask)
+    net16 = make_net(g, "resnet", channels=32, n_layers=2); net16.load_state_dict(net.state_dict()); net16.to(torch.bfloat16)
+    p16, v16 = net16.predict_batch(obs, mask)
+    assert p16.dtype == np.float32 and np.allclose(p16.sum(1), 1, atol=1e-2)
+    assert np.abs(p16 - p32).max() < 0.02 and np.abs(v16 - v32).max() < 0.05
+
+
+def test_bf16_trainer_learns_with_float32_weights():
+    from training.trainer import Trainer
+    g = make_game("othello"); torch.manual_seed(0)
+    net = make_net(g, "resnet", channels=16, n_layers=1)
+    obs, mask = _batches(g, np.random.default_rng(5), 64)
+    pol = mask / np.maximum(mask.sum(1, keepdims=True), 1)      # a terminal state has no legal move
+    z = np.random.default_rng(6).choice([-1.0, 1.0], 64).astype(np.float32)
+    tr = Trainer(net, lr=3e-3, batch_size=32, seed=0, bf16=True)
+    first = tr.train((obs.astype(np.float32), pol, mask, z), steps=5)
+    last = tr.train((obs.astype(np.float32), pol, mask, z), steps=60)
+    assert all(p.dtype == torch.float32 for p in net.parameters())
+    assert np.isfinite(last["loss"]) and last["loss"] < first["loss"]
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("bf16", [False, True])
+def test_graph_staging_matches_eager_and_follows_in_place_reloads(bf16, tmp_path):
+    """CUDA graphs: every round size (bucket edges, a regrowth) gives the eager result, and a reload
+    through ``InferenceServer.load`` changes what the captured graphs compute."""
+    from async_az.params import ParameterStore
+    g = make_game("othello")
+    dtype = torch.bfloat16 if bf16 else torch.float32
+    tol = 2e-2 if bf16 else 1e-4      # padded batches pick other cuDNN kernels (TF32 on Ampere)
+    net = make_net(g, "resnet", channels=32, n_layers=2).to("cuda", dtype).eval()
+    rng = np.random.default_rng(7)
+    eager, graphed = Staging("cuda", dtype=dtype), Staging("cuda", graphs=True, dtype=dtype)
+    for n in (1, 63, 64, 65, 200, 7, 700, 64):
+        reqs = [Request(0, 0, *_batches(g, rng, n))]
+        eager.gather(reqs); graphed.gather(reqs)
+        pe, ve = (a.copy() for a in eager.evaluate(net, n))
+        pg, vg = (a.copy() for a in graphed.evaluate(net, n))
+        assert pg.shape == pe.shape == (n, 65)
+        # a terminal state (no legal move) gives a NaN row on both paths; actors never send one
+        assert np.array_equal(np.isnan(pg), np.isnan(pe)), n
+        assert np.nanmax(np.abs(pg - pe)) < tol and np.abs(vg - ve).max() < tol, n
+    assert set(graphed._graphs) <= {64, 128, 192, 256, 704}
+
+    t = LocalTransport()
+    srv = InferenceServer(t.server_endpoint(), net, version=0, device="cuda", graphs=True, bf16=bf16)
+    reqs = [Request(0, 0, *_batches(g, rng, 30))]
+    srv.staging.gather(reqs); before = srv.staging.evaluate(srv.net, 30)[0].copy()
+    other = make_net(g, "resnet", channels=32, n_layers=2)
+    store = ParameterStore(tmp_path / "params"); store.publish(other, 1)
+    net_id = id(srv.net)
+    assert srv.load(str(store.path(1))) == 1 and id(srv.net) == net_id      # same module, new weights
+    srv.staging.gather(reqs); after = srv.staging.evaluate(srv.net, 30)[0].copy()
+    obs, mask = gather(reqs)
+    ref, _ = other.to("cuda", dtype).predict_batch(obs, mask)
+    assert not np.allclose(before, after, equal_nan=True) and np.nanmax(np.abs(after - ref)) < tol

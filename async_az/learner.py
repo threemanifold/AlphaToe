@@ -84,7 +84,8 @@ def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_e
     strategy = make_strategy(cfg.strategy or ("single" if world == 1 else "ddp"), backend=cfg.backend)
     strategy.setup(rank, world, device, init)
     trainer = Trainer(strategy.wrap(net), lr=cfg.lr, weight_decay=cfg.weight_decay,
-                      batch_size=strategy.local_batch(cfg.batch_size), value_weight=cfg.value_weight, seed=cfg.seed)
+                      batch_size=strategy.local_batch(cfg.batch_size), value_weight=cfg.value_weight, seed=cfg.seed,
+                      bf16=cfg.bf16)
     out_dir = Path(cfg.out_dir) if cfg.out_dir else None
     version, step, resumes = 0, 0, 0
     if resume is not None:

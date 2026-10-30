@@ -35,8 +35,9 @@ class _ArraySampler:
 
 class Trainer:
     def __init__(self, net: PolicyValueNet, lr: float = 1e-3, weight_decay: float = 1e-4,
-                 batch_size: int = 256, value_weight: float = 1.0, seed: int | None = None):
+                 batch_size: int = 256, value_weight: float = 1.0, seed: int | None = None, bf16: bool = False):
         self.net = net
+        self.bf16 = bf16          # forward under bf16 autocast; weights, optimizer and losses stay float32
         self.value_weight = value_weight
         self.opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=weight_decay)
         self.batch_size = batch_size
@@ -53,8 +54,10 @@ class Trainer:
         for _ in range(steps):
             obs, pol, mask, z = sampler.sample(self.batch_size, self.rng)
             X, P, M, Z = (torch.as_tensor(a) for a in (obs, pol, mask, z))
-            logits, v = self.net(X)
-            logp = masked_log_softmax(logits, M)
+            with torch.autocast(X.device.type, dtype=torch.bfloat16, enabled=self.bf16):
+                logits, v = self.net(X)
+            logp = masked_log_softmax(logits.float(), M)
+            v = v.float()
             loss_p = -(P * logp.masked_fill(~M, 0.0)).sum(-1).mean()
             loss_v = ((v - Z) ** 2).mean()
             loss = loss_p + self.value_weight * loss_v

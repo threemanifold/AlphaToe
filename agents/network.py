@@ -59,10 +59,10 @@ class _PolicyValueBase(nn.Module):
 
     def predict_batch(self, obs: np.ndarray, masks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """``obs`` (B, *obs_shape), ``masks`` (B, A) bool -> (priors (B, A), values (B,)) as numpy."""
-        dev = next(self.parameters()).device          # wherever the net lives (a CPU-only caller never notices)
-        probs, values = self.forward_masked(torch.as_tensor(obs, dtype=torch.float32, device=dev),
-                                            torch.as_tensor(masks, dtype=torch.bool, device=dev))
-        return probs.cpu().numpy(), values.cpu().numpy()
+        p = next(self.parameters())                   # wherever the net lives (a CPU-only caller never notices)
+        probs, values = self.forward_masked(torch.as_tensor(obs, dtype=p.dtype, device=p.device),
+                                            torch.as_tensor(masks, dtype=torch.bool, device=p.device))
+        return probs.float().cpu().numpy(), values.float().cpu().numpy()
 
     def predict(self, obs: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, float]:
         priors, values = self.predict_batch(obs[None], mask[None])

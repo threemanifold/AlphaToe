@@ -98,6 +98,8 @@ class AsyncConfig:
     per_row: bool = False
     prefetch: int = 2
     max_wait: float = 0.002
+    server_graphs: bool = False      # CUDA servers replay their forward pass as CUDA graphs (``inference.Staging``)
+    bf16: bool = False               # servers hold the net in bf16; learners train under bf16 autocast
     max_version_lag: int | None = None
     report_every: float = 1.0
     seed: int = 0
@@ -275,7 +277,7 @@ class _Runtime:
                                kwargs=dict(max_wait=cfg.max_wait, per_row=cfg.per_row, store=store,
                                            slot=store.register_server(), max_version_lag=cfg.max_version_lag,
                                            report_queue=self.reports, report_every=cfg.report_every,
-                                           server_id=j), name=f"server{j}")
+                                           server_id=j, graphs=cfg.server_graphs, bf16=cfg.bf16), name=f"server{j}")
                         for j in range(cfg.servers)]
         # actor seeds: a resumed segment must not replay the first games' noise and sampling draws
         seed_base = cfg.seed * 1000 + (0 if resume is None else 1_000_003 * (resume.resumes + 1))

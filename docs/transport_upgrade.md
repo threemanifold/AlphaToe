@@ -853,3 +853,35 @@ full suite passes with the Ray rows of the driver test extended to `socket` and 
 tasks at a `host:port` address. Next: the same T4:2 launch as step 8 part 2 with
 `--transport slots`, to put the figure next to the 1.8k states/s of the Ray queue and the
 22.7k of the October 24 socket run (on approval).
+
+### Link decision confirmed on the GPU box (Modal T4:2, 2026-10-30)
+
+Same launch as step 8 part 2 (`ray_gpu_1`) with `--transport slots`: othello6 resnet 4x64,
+60 sims, 8 actors G16 K2, 1 server on cuda:1, 1 learner on cuda:0, 16 vCPUs, 240 s, ~$0.15.
+Run `ray_gpu_2` on the volume. Cumulative gauges over the 228 s of the run; the Ray-queue
+run and the October 24 socket run (different game and preset, two T4 servers) beside it:
+
+| | ray + slots | ray + queue (`ray_gpu_1`) | mp + socket, Oct 24 |
+|---|---|---|---|
+| states/s, total / per actor | 22 300 / 2 716 | 1 820 / 228 | 22 687 / 2 836 |
+| versions in 240 s (batch 256 x ratio 2) | 16 | 1 | – |
+| actor time waiting for the server | 67 % | 90 % | 3 % |
+| server eval / io / idle | 73 / 21 / 3 % | 6 / 89 / 3 % | 48 / 31 / 19 % |
+| rounds/s, states per round | 357, 61 | 14, 127 | – , 28 |
+| eval per round / per state (T4) | 2.0 ms / 33 µs | 4.4 ms / 34 µs | 1.2 ms / 43 µs |
+| server io per request | 76 µs | 3.9 ms | – |
+| arena | v0 -1.00, v5 +1.00, v12 +1.00 (saturated, budget doubled) | v0 only | – |
+
+Reading. The request path is fixed: 76 µs of server io per request against 3.9 ms, 50x, and
+the box runs 12x more states with the same roles, images and launcher, the only difference
+being that the actors talk to the server over TCP connections Ray knows nothing about. The
+system is now where the mp runtime was on this box class: per actor the same 2.7-2.8k
+states/s, and the one T4 server is the limit (73 % evaluating, 3 % idle, the actors waiting
+67 % of their time for it; the October run had two servers and its actors did not wait). The
+remaining Ray links behave as on the laptop: the learner is data-bound by the ratio (800
+steps = exactly 2 x the 102 853 positions generated), the replay service still spends half its
+time in empty non-blocking gets on the Ray ingest queue (not binding: 4 s of sampling in
+228 s), reports and flags are invisible. Next for throughput on a box like this would be a
+second GPU server or the server-side work (CUDA graphs, bf16) that is in progress on the mp
+side; both are orthogonal to the runtime. Step 9 (multi-node) can proceed on this link: the
+addresses are node IPs already.

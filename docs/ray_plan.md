@@ -79,7 +79,7 @@ approval of box and duration.
 
 ## Link decision (2026-10-30, after step 8)
 
-Implemented 2026-10-30 (`Role.address`, `make_transport(..., addresses)`, the Ray runtime builds the transport from `cfg.transport`): on the laptop Ray with `slots` equals mp on the large net (5.3k states/s both, server io 3 %) and reaches 68 % of mp on the small net (76k vs 112k; the rest is the learner <-> replay Ray channel against a 0.6 ms step), see `transport_upgrade.md`. GPU confirmation on T4:2 pending approval.
+Implemented 2026-10-30 (`Role.address`, `make_transport(..., addresses)`, the Ray runtime builds the transport from `cfg.transport`): on the laptop Ray with `slots` equals mp on the large net (5.3k states/s both, server io 3 %) and reaches 68 % of mp on the small net (76k vs 112k; the rest is the learner <-> replay Ray channel against a 0.6 ms step), see `transport_upgrade.md`. Confirmed on Modal T4:2 the same day (`ray_gpu_2`): 22.3k states/s against 1.8k with the Ray queue, server io per request 76 µs against 3.9 ms, the T4 server now the bottleneck (73 % eval); on par with the October 24 mp socket run per actor.
 
 Decided: the request path (actors <-> servers) leaves Ray. The Ray runtime honours
 `transport` like the mp runtime: `socket` / `slots` become per-pair TCP connections at

@@ -91,6 +91,8 @@ class AsyncConfig:
     runtime: str = "mp"              # what the roles run on: "mp" (processes, ``_Runtime``) or "ray" (``ray_runtime.py``)
     stateful_node: str | None = None # Ray: custom resource of the node that holds the run directory; learners, replay,
                                      # servers and arena are pinned there (one unit each), actors go anywhere else
+    server_node: str | None = None   # Ray: custom resource the servers are pinned to instead (they then need the run
+                                     # directory on shared storage to reload weights); default: with the stateful roles
     actors: int = 2
     servers: int = 1
     games: int = 16                  # G per actor

@@ -76,6 +76,9 @@ def main(argv=None):
     ap.add_argument("--stateful-node", default=None,
                     help="ray, several nodes: custom resource of the node holding the run directory; learners, replay, "
                          "servers and arena are pinned there, actors go elsewhere")
+    ap.add_argument("--server-node", default=None,
+                    help="ray, several nodes: custom resource the servers are pinned to instead of the stateful node "
+                         "(the run directory must then be on shared storage)")
     ap.add_argument("--max-time", type=float, default=7 * 24 * 3600, help="seconds (default: a week, i.e. until stopped)")
     ap.add_argument("--seed", type=int, default=0)
     g = ap.add_argument_group("arena and pruning (one child process; --arena-every-* both 0: no measurements)")
@@ -108,7 +111,7 @@ def main(argv=None):
                       publish_every=args.publish_every, max_time=args.max_time, ckpt_every=args.ckpt_every,
                       learner_threads=args.learner_threads, learners=args.learners, devices=devices,
                       actors=args.actors, servers=args.servers, server_graphs=args.graphs, bf16=args.bf16,
-                      games=args.games, groups=args.groups, transport=args.transport, runtime=args.runtime, stateful_node=args.stateful_node, report_every=5.0,
+                      games=args.games, groups=args.groups, transport=args.transport, runtime=args.runtime, stateful_node=args.stateful_node, server_node=args.server_node, report_every=5.0,
                       seed=args.seed, out_dir=str(out_dir), resume=args.resume, fresh=args.fresh, arena=arena)
     print(f"run {args.run} -> {out_dir}")
     train_async(cfg)

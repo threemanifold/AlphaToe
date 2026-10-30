@@ -23,7 +23,8 @@ rendezvous on the rank-0 learner's node (``Role.rendezvous``), so they may sit o
 Across nodes, ``cfg.stateful_node`` names a custom resource declared on the node that holds the
 run directory (``ray start --resources='{"stateful": 100}'``): learners, replay, servers and
 arena ask for one unit each and land there; the actors, which touch no files, ask for none and
-fill whatever CPU slots the other nodes offer.
+fill whatever CPU slots the other nodes offer. ``cfg.server_node`` pins the servers to another
+resource instead; they then reload weights through the run directory on shared storage.
 
 Ray itself: ``make_ray_runtime`` connects if nobody has (``ray.init()``: local, or the cluster
 named by ``RAY_ADDRESS``) and then shuts Ray down in ``close``; a session started before
@@ -133,8 +134,9 @@ class RayRuntime:
             return dict(num_gpus=shares.get(device, 0.0), kwargs_device="cuda" if device.startswith("cuda") else device)
 
         pin = {cfg.stateful_node: 1} if cfg.stateful_node else None    # the roles that touch the run directory
+        server_pin = {cfg.server_node: 1} if cfg.server_node else pin   # servers elsewhere: weights via shared storage
         # the servers' actors exist first: a per-pair transport listens at addresses on their nodes
-        self.servers = [_Live(f"server{j}", num_gpus=placement(server_devs[j])["num_gpus"], resources=pin)
+        self.servers = [_Live(f"server{j}", num_gpus=placement(server_devs[j])["num_gpus"], resources=server_pin)
                         for j in range(cfg.servers)]
         self.transport = t = self._make_transport(game)
         self.eps = eps = [t.actor_endpoint(i, capacity=cfg.groups) for i in range(cfg.actors)]
@@ -295,11 +297,12 @@ def make_ray_runtime(cfg, game, params_dir: Path, t_start: float, resume) -> Ray
     if have < needed:          # every role holds one CPU slot for its lifetime: short of slots, Ray waits forever
         raise RuntimeError(f"the roles need {needed} CPU slots (learners + replay + servers + actors + arena workers), "
                            f"Ray offers {have:g}: fewer actors, or a bigger box / AZ_WORKERS")
-    if cfg.stateful_node:
-        pinned = cfg.learners + 1 + cfg.servers + (1 if cfg.arena is not None else 0)
-        if resources.get(cfg.stateful_node, 0) < pinned:
-            raise RuntimeError(f"stateful_node={cfg.stateful_node!r}: the pinned roles need {pinned} units of that resource, "
-                               f"the cluster offers {resources.get(cfg.stateful_node, 0):g} (declare it at `ray start`)")
+    for name, need in ((cfg.stateful_node, cfg.learners + 1 + (1 if cfg.arena is not None else 0) +
+                        (0 if cfg.server_node else cfg.servers)),
+                       (cfg.server_node, cfg.servers)):
+        if name and resources.get(name, 0) < need:      # pinned to a resource no node offers: Ray would wait forever
+            raise RuntimeError(f"node resource {name!r}: the pinned roles need {need} units, the cluster offers "
+                               f"{resources.get(name, 0):g} (declare it at `ray start --resources`)")
     store = ParameterStore(params_dir, board=RayBoard())
     if resume is not None:
         store.truncate(resume.version)

@@ -235,6 +235,20 @@ class RayRuntime:
             ray.shutdown()
 
 
+OBJECT_STORE_BYTES = 256 * 1024 ** 2    # our payloads are kilobytes; small enough to stay in a container's /dev/shm
+
+
+def _local_resources() -> dict:
+    """What a local ``ray.init`` is told about the machine. In a container the CPU quota is what the
+    launcher was sized by (``AZ_WORKERS``), not the host's core count Ray may detect; the object
+    store is kept small (Ray's default, 30 % of RAM, exceeds a container's ``/dev/shm`` and falls
+    back to ``/tmp``)."""
+    res = dict(object_store_memory=OBJECT_STORE_BYTES)
+    if os.environ.get("AZ_WORKERS"):
+        res["num_cpus"] = int(os.environ["AZ_WORKERS"])
+    return res
+
+
 def make_ray_runtime(cfg, game, params_dir: Path, t_start: float, resume) -> RayRuntime:
     """``make_runtime``'s Ray branch: connect to Ray if nobody has, the store on a Ray board,
     truncated on resume, and the runtime."""
@@ -244,7 +258,12 @@ def make_ray_runtime(cfg, game, params_dir: Path, t_start: float, resume) -> Ray
                            "before the first `import ray` (the workers would otherwise fail to start)")
     owns = not ray.is_initialized()
     if owns:
-        ray.init(include_dashboard=False, logging_level="ERROR")
+        ray.init(include_dashboard=False, logging_level="ERROR", **_local_resources())
+    needed = cfg.learners + 1 + cfg.servers + cfg.actors + (cfg.arena.workers if cfg.arena is not None else 0)
+    have = ray.cluster_resources().get("CPU", 0)
+    if have < needed:          # every role holds one CPU slot for its lifetime: short of slots, Ray waits forever
+        raise RuntimeError(f"the roles need {needed} CPU slots (learners + replay + servers + actors + arena workers), "
+                           f"Ray offers {have:g}: fewer actors, or a bigger box / AZ_WORKERS")
     store = ParameterStore(params_dir, board=RayBoard())
     if resume is not None:
         store.truncate(resume.version)

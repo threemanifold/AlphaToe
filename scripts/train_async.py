@@ -67,7 +67,10 @@ def main(argv=None):
     ap.add_argument("--learner-devices", default=None, help="comma list, one per learner (default cpu); e.g. cuda:0")
     ap.add_argument("--server-devices", default=None, help="comma list, one per server (default cpu); e.g. cuda:1,cuda:2")
     ap.add_argument("--learners", type=int, default=1)
-    ap.add_argument("--transport", default="slots", choices=["queue", "socket", "slots"])
+    ap.add_argument("--transport", default="slots", choices=["queue", "socket", "slots"],
+                    help="mp runtime only; the ray runtime has its own (queue) transport")
+    ap.add_argument("--runtime", default="mp", choices=["mp", "ray"],
+                    help="process runtime: multiprocessing (reference) or Ray, local to this machine unless RAY_ADDRESS is set")
     ap.add_argument("--max-time", type=float, default=7 * 24 * 3600, help="seconds (default: a week, i.e. until stopped)")
     ap.add_argument("--seed", type=int, default=0)
     g = ap.add_argument_group("arena and pruning (one child process; --arena-every-* both 0: no measurements)")
@@ -100,7 +103,7 @@ def main(argv=None):
                       publish_every=args.publish_every, max_time=args.max_time, ckpt_every=args.ckpt_every,
                       learner_threads=args.learner_threads, learners=args.learners, devices=devices,
                       actors=args.actors, servers=args.servers,
-                      games=args.games, groups=args.groups, transport=args.transport, report_every=5.0,
+                      games=args.games, groups=args.groups, transport=args.transport, runtime=args.runtime, report_every=5.0,
                       seed=args.seed, out_dir=str(out_dir), resume=args.resume, fresh=args.fresh, arena=arena)
     print(f"run {args.run} -> {out_dir}")
     train_async(cfg)

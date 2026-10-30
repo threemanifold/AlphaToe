@@ -741,3 +741,31 @@ and one Ray queue per server (scales the ceiling with the servers, same code). N
 step 4 preview: its Ray figure reproduced (5454 then, 5437 now); its mp figure (19k) was low
 against today's 80k at the same version rate (4.2 vs 4.4 versions/s), so that run was likely
 on a loaded machine; today's rows are the reference.
+
+### Ray step 8, part 1: Ray inside a Modal container (CPU pre-check, 2026-10-30)
+
+Question: does the Ray runtime start and run inside a Modal container (gVisor sandbox, CPU
+quota, container `/dev/shm`), and does the volume resume work through it, before any GPU is
+rented? Changes first, all local: `scripts/train_async.py --runtime {mp,ray}`; the Modal images
+install the `ray` extra; a local `ray.init` is told the container's CPU quota (`AZ_WORKERS`:
+Ray would otherwise see the host's cores, 24 here against a quota of 8) and a 256 MB object
+store; and the runtime refuses to start when the roles need more CPU slots than Ray offers
+(each role holds one for its lifetime; short of slots Ray would wait forever, which is how a
+2-core container would have failed: silently).
+
+Run: tictactoe MLP 2x64, 25 sims, 3 actors G16 K2, 1 server, 1 learner, arena every 30 s,
+`MODAL_CPU=8 MODAL_MEM_GB=8`, CPU image. Fresh run 90 s then `--resume` 60 s, two launches.
+
+| launch | wall | result |
+|---|---|---|
+| fresh (image rebuild included, 37 + 53 s) | 1.7 min | v13 at 93 s, arena at v0 and v4, checkpoint on the volume, exit 0 |
+| resume | 1.2 min | "resumed from v13 (step 260, 93s)", v14..v18 to 155 s, exit 0 |
+
+Findings: Ray starts and runs under gVisor with nothing special; the container's `/dev/shm`
+is the host's (192 and 455 GB on the two hosts), so the object-store concern does not apply on
+Modal (the small store setting stays: it costs nothing and covers Docker-style 64 MB hosts);
+`os.cpu_count()` is the host's 24 against the 8-core quota, so passing `AZ_WORKERS` to
+`ray.init` matters. Throughput (1.3-1.9k states/s on 3 actors) is not the point of this run
+and the Ray queue ceiling applies as on the laptop. Cost: a few cents (8 cores, ~3 min, two
+starts). Part 2 is the GPU box (on approval): the same launcher with `--learner-devices` /
+`--server-devices` on T4s, where Ray sets the CUDA mask per role.

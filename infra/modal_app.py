@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -44,6 +45,7 @@ import modal
 REPO = Path(__file__).resolve().parent.parent
 PACKAGES = ["games", "agents", "training", "scripts", "analysis", "async_az"]
 SKIP_DEPS = {"pygame"}                       # GUI only; nothing headless imports it
+EXTRAS = ["ray"]                             # optional-dependency groups installed too (the Ray runtime)
 CPU_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"   # avoid the multi-GB CUDA wheel
 
 CPU = float(os.environ.get("MODAL_CPU", 32))
@@ -58,7 +60,8 @@ def _dependencies() -> list[str]:
     module inside the container (to locate ``run``), where the repo file does not exist."""
     if not modal.is_local():
         return []
-    deps = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["dependencies"]
+    project = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]
+    deps = project["dependencies"] + [d for g in EXTRAS for d in project["optional-dependencies"][g]]
     return [d for d in deps if d.split(">")[0].split("=")[0].split("<")[0].strip() not in SKIP_DEPS]
 
 
@@ -82,8 +85,9 @@ gpu_image = (                                   # the default PyPI torch wheel o
 def _run(cmd: str) -> int:
     argv = shlex.split(cmd)
     # the local launch baked the core count into the image; the module-level constants are local-side defaults
-    print(f"[modal] AZ_WORKERS={os.environ.get('AZ_WORKERS')}, AZ_OUT_DIR={os.environ.get('AZ_OUT_DIR')}"
-          f"  ->  python -m {' '.join(argv)}", flush=True)
+    shm = shutil.disk_usage("/dev/shm").total // 2 ** 20 if os.path.isdir("/dev/shm") else 0
+    print(f"[modal] AZ_WORKERS={os.environ.get('AZ_WORKERS')}, AZ_OUT_DIR={os.environ.get('AZ_OUT_DIR')}, "
+          f"os.cpu_count={os.cpu_count()}, /dev/shm={shm} MB  ->  python -m {' '.join(argv)}", flush=True)
     stop = threading.Event()
 
     def committer():  # persist partial results (checkpoints, metrics) while the job runs

@@ -769,3 +769,53 @@ Modal (the small store setting stays: it costs nothing and covers Docker-style 6
 and the Ray queue ceiling applies as on the laptop. Cost: a few cents (8 cores, ~3 min, two
 starts). Part 2 is the GPU box (on approval): the same launcher with `--learner-devices` /
 `--server-devices` on T4s, where Ray sets the CUDA mask per role.
+
+### Ray step 8, part 2: the GPU box (Modal T4:2, 2026-10-30)
+
+Same launcher, `--runtime ray --learner-devices cuda:0 --server-devices cuda:1`, 16 vCPUs,
+othello6 resnet 4x64, 60 sims, 8 actors G16 K2, 1 server, 1 learner, batch 256, ratio 2,
+publish every 50, arena every 60 s (2 workers). Fresh 240 s, then `--resume` 240 s. About
+$0.30 for the two launches (4.3 and 4.2 min of container time each).
+
+| launch | result |
+|---|---|
+| fresh | both T4s placed by Ray (learner and server each see `cuda`), v1 at 248 s, arena at v0, checkpoint on the volume, exit 0 |
+| resume | "resumed from v1 (step 50, 248s)", v2 at 488 s, exit 0 |
+
+Parity holds: the Ray runtime runs, places on GPUs, checkpoints and resumes on the volume
+through the unchanged launcher, nothing special for the container. The run is `ray_gpu_1` on
+the volume; the probe gauges (cumulative over the 229 s of the fresh run) say the rest:
+
+| | value |
+|---|---|
+| states/s, total / per actor | 1 820 / 228 |
+| actor time waiting for the server | 90 % |
+| server eval / io / idle | 6 / 89 / 3 % |
+| requests per round / states per round | 16 / 127 |
+| eval per round (T4) / per state | 4.4 ms / 34 µs |
+| queue work per request (server side) | 3.9 ms (laptop: 1.4 ms) |
+| replay time in (non-blocking) ingest gets | 50 % |
+| positions/s generated, versions | 26.6, one per ~240 s at batch 256 x ratio 2 |
+
+Two readings. First, the per-operation cost of the Ray queue is ~4x the laptop's on this box
+(~2 ms per put or get against ~0.5 ms): Modal's sandbox makes every remote call dear, and the
+replay service shows the same thing from the other side, half its time in empty
+`get(block=False)` calls, each a round trip to the queue actor (free on a multiprocessing
+queue). Second, the plan's assumption "a GPU round is tens of milliseconds, so the link's
+milliseconds are a small share" does not hold for a net of this size on a T4: the round is
+4.4 ms, the queue work for its 16 requests is ~62 ms, so the box is link-bound by a wide
+margin: the server evaluates 6 % of the time, the actors wait 90 %. The October 24 socket
+run on the same box class (8 actors, 16 vCPUs, T4 servers, a different preset and game, so a
+loose comparison) made 22 687 states/s with the actors waiting 3 %: a 12x gap, where the
+laptop's large-net gap was 1.8x. Versions were also rare by my own choice (batch 256 x
+ratio 2 = 6 400 positions per publish; the laptop comparison used batch 64), which is why
+each launch shows one version; it does not change the per-link reading.
+
+Consequence: the link decision should not wait for step 9. A multi-node measurement over a
+link that caps a T4 server at ~230 requests/s would measure the link, not the cluster.
+Candidates unchanged, in order: the existing `socket` transport (address-based, no Ray on the
+request path; the runtime hands the actors the servers' addresses), direct actor calls, one
+Ray queue per server (scales the ceiling, not the per-call cost). Side note from this run:
+PyTorch warns once per process that Ray's deserialised arrays are read-only
+(`replay_buffer.py:202`, `inference.py:69`); nothing writes into those tensors, so it is
+noise, to be copied or silenced when the request path changes anyway.

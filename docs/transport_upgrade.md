@@ -704,3 +704,40 @@ Full system (probe, slots transport, 100 sims, 40 s window; rows in results/prob
 MPS works as a server and learner device as is (generic predict path; the CUDA staging is
 skipped). Server-bound everywhere; a second server process on the same GPU adds 6%. Open: the
 8x8 run trained at a realized ratio of 1.2 (target 4) while its learner reported 76% wait.
+
+## Ray step 7: the two runtimes measured (2026-10-30, laptop, `analysis/async_az/runtime_compare.py`)
+
+Same configuration on both runtimes, 4 actors G16 K2, 1 server, 1 learner, ratio 2.0, probe
+gauges averaged over the published versions after the first two. `small`: tictactoe, mlp
+64x2, 25 sims, 45 s per run. `large`: othello6, resnet 4x64, 60 sims, 120 s per run. Rows in
+`analysis/async_az/results/runtime_compare.jsonl`.
+
+| config | runtime | versions | states/s | requests/s | actor idle | server idle | server io | trainer idle | bottleneck |
+|---|---|---|---|---|---|---|---|---|---|
+| small | mp | 198 | 79946 | 9993 | 46 % | 26 % | 36 % | 83 % | trainer |
+| small | ray | 9 | 5437 | 680 | 80 % | 7 % | 90 % | 97 % | server |
+| large | mp | 7 | 4909 | 614 | 96 % | 1 % | 2 % | 70 % | server |
+| large | ray | 4 | 2736 | 342 | 89 % | 4 % | 49 % | 94 % | server |
+
+Reading it per link. The request path is the whole story: on Ray the server spends 90 %
+(small) and 49 % (large) of its time in `take` and `reply`, i.e. in puts and gets on the one
+queue actor, against 36 % and 2 % for the multiprocessing queue; that is ~1.4 ms of queue
+work per request (two to three operations at ~0.5 ms), independent of the model. On the small
+net the link is everything: 680 requests/s, the ceiling the step 1 bench predicted, 15x fewer
+states than mp, and the learner (97 % idle) starves for data. On the large net the compute
+per round is ~1.5 ms on this CPU and the gap shrinks to 1.8x; on a GPU with a real model a
+round is tens of milliseconds and the same 1.4 ms becomes a small share, which is the case
+the plan is built for. The other links do not register: ms per replay batch is equal on both
+runtimes (0.4-0.5 ms: the sampling itself), the learner <-> replay channel and the reports
+queue are invisible at one message per batch and per second, and the flag and board reads are
+cached. Ray's own overhead outside the links: init ~8 s, shutdown ~2 s, and the first version
+arrives a few seconds later than on mp (actor start-up through the raylet).
+
+Consequences for the link decision (after step 9, as planned): the fix is the request path
+only, and the candidates in order are the existing `socket` transport unchanged (per-pair TCP,
+address-based, cross-node already; the runtime hands the actors the servers' addresses), direct
+actor calls (the bench's 6-9k requests/s per server, but the server becomes an actor method),
+and one Ray queue per server (scales the ceiling with the servers, same code). Note on the
+step 4 preview: its Ray figure reproduced (5454 then, 5437 now); its mp figure (19k) was low
+against today's 80k at the same version rate (4.2 vs 4.4 versions/s), so that run was likely
+on a loaded machine; today's rows are the reference.

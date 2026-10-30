@@ -77,6 +77,21 @@ approval of box and duration.
 | 8 | **Single-box cloud parity.** Launcher gains `--runtime ray`. Same RunPod task YAML, Ray local on the pod, resume on the volume. First cloud spend of the plan. | part 1 done 2026-10-30 (Modal instead of RunPod, CPU container): `--runtime` in the launcher, `ray` extra in the Modal images, `ray.init` told the container quota + small object store, CPU-slot check; fresh + resume runs clean, see `transport_upgrade.md`. Part 2 done 2026-10-30, Modal T4:2 (learner cuda:0, server cuda:1, 8 actors): fresh + resume clean, ~$0.30. Link-bound: server 89 % in queue ops, actors wait 90 %, 1.8k states/s against 22.7k for the socket run on the same box class; the queue's per-call cost is ~4x the laptop's on Modal. Recommendation: take the link decision before step 9 |
 | 9 | **Multi-node.** SkyPilot task with `num_nodes: 2`: the run section starts the Ray head and workers from the node rank variables, the driver runs on the head; learners and servers land on the GPU node, actors on the CPU node, by resource requests (GPU node offers few CPUs to Ray, or actors request a custom resource). Open item to settle first: shared storage for `out_dir` (params, checkpoint, arena) visible to all nodes: SkyPilot bucket mount or the provider's shared filesystem; depends on the cloud (Nebius first, per the earlier comparison). | |
 
+## Link decision (2026-10-30, after step 8)
+
+Decided: the request path (actors <-> servers) leaves Ray. The Ray runtime honours
+`transport` like the mp runtime: `socket` / `slots` become per-pair TCP connections at
+`host:port` addresses on the servers' nodes (the existing transport, unchanged; Ray places the
+roles and hands out the addresses), `queue` stays as the Ray-queue fallback the tests keep
+exercising. Reason: the Ray queue costs 2-4 remote calls per request at 0.5 ms (laptop) to
+2 ms (Modal sandbox) each, through one queue actor; a T4 round of this net is 4.4 ms, so the
+GPU box ran link-bound (step 8). Noted for later, not dropped: **direct actor calls**, the
+server as a Ray actor whose inference method the actors call (one remote call per request,
+6-9k requests/s per server in the step 1 bench, no sockets to plumb across nodes); it changes
+the server role into an asynchronous batching actor and keeps Ray's per-call cost on every
+request, so it is the candidate to revisit if the per-pair connections become a burden at
+scale (connections = actors x servers) or when the server role is reworked anyway.
+
 ## Out of scope (separate decisions after step 7)
 
 - turning roles into actor classes with methods (the loops stay loops);

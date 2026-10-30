@@ -80,6 +80,8 @@ class _PolicyValueBase(nn.Module):
         ckpt = torch.load(Path(path), map_location="cpu", weights_only=False)
         config = dict(ckpt["config"])
         arch = config.pop("arch", "mlp")
+        if arch == "resnet":
+            config.setdefault("head_relu", True)      # saved before the option: trained with the ReLU
         net = ARCHS[arch](**config)
         net.load_state_dict(ckpt["state_dict"])
         net.meta = ckpt.get("meta", {})
@@ -250,24 +252,34 @@ class ResNetPolicyValueNet(_PolicyValueBase):
     -> linear(1) -> tanh.
 
     ``norm`` (see :class:`ChannelNorm`) is used in the tower; the heads have none unless it is
-    ``"batch"`` (AlphaZero's choice): a per-square norm over the heads' 1-2 channels would erase them."""
+    ``"batch"`` (AlphaZero's choice): a per-square norm over the heads' 1-2 channels would erase them.
+
+    ``head_relu``: a ReLU after the heads' 1x1 convs. Without a norm in front of it, the value
+    head's single plane can go negative on every square and the ReLU then passes no gradient: the
+    value is a constant for good (it died at step ~300 in oth8_1). So it defaults to on only with
+    ``"batch"``; nets saved before the option load with it on, as they were trained. The last value
+    layer starts at zero, so a new net predicts 0 and the first steps do not shove the head around."""
 
     def __init__(self, obs_shape: tuple[int, ...], action_size: int, channels: int = 64, n_blocks: int = 6,
-                 norm: str = "rms", value_hidden: int = 64):
+                 norm: str = "rms", value_hidden: int = 64, head_relu: bool | None = None):
         super().__init__()
         if len(obs_shape) != 3:
             raise ValueError(f"resnet trunk needs a (planes, rows, cols) observation, got {obs_shape}")
+        head_relu = norm == "batch" if head_relu is None else head_relu
         self.config = dict(arch="resnet", obs_shape=tuple(obs_shape), action_size=action_size, channels=channels,
-                           n_blocks=n_blocks, norm=norm, value_hidden=value_hidden)
+                           n_blocks=n_blocks, norm=norm, value_hidden=value_hidden, head_relu=head_relu)
         planes, rows, cols = obs_shape
         head_norm = norm if norm == "batch" else "none"
         self.trunk = nn.Sequential(nn.Conv2d(planes, channels, 3, padding=1, bias=norm in ("rms", "none")),
                                    ChannelNorm(norm, channels), nn.ReLU(),
                                    *[_ConvBlock(channels, norm) for _ in range(n_blocks)])
-        self.policy_head = nn.Sequential(nn.Conv2d(channels, 2, 1), ChannelNorm(head_norm, 2), nn.ReLU(), nn.Flatten(),
+        act = nn.ReLU if head_relu else nn.Identity          # same module indices either way (state dicts match)
+        self.policy_head = nn.Sequential(nn.Conv2d(channels, 2, 1), ChannelNorm(head_norm, 2), act(), nn.Flatten(),
                                          nn.Linear(2 * rows * cols, action_size))
-        self.value_head = nn.Sequential(nn.Conv2d(channels, 1, 1), ChannelNorm(head_norm, 1), nn.ReLU(), nn.Flatten(),
+        self.value_head = nn.Sequential(nn.Conv2d(channels, 1, 1), ChannelNorm(head_norm, 1), act(), nn.Flatten(),
                                         nn.Linear(rows * cols, value_hidden), nn.ReLU(), nn.Linear(value_hidden, 1))
+        nn.init.zeros_(self.value_head[-1].weight)
+        nn.init.zeros_(self.value_head[-1].bias)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         h = self.trunk(x)

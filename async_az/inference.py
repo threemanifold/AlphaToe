@@ -34,7 +34,7 @@ from .transport import Request, ServerEndpoint, serve_once
 #   reload    loading a newer version from the store
 #   version_lag_wait  refusing to serve while behind by more than max_version_lag (its reloads excluded)
 SERVER_SECTIONS = ("eval", "io", "idle", "reload", "version_lag_wait")
-SERVER_COUNTERS = ("rounds", "states", "reloads", "empty")
+SERVER_COUNTERS = ("rounds", "states", "reloads", "empty", "not_visible")   # not_visible: a published file not here yet
 
 
 class Staging:
@@ -209,11 +209,17 @@ class InferenceServer:
         return self.version
 
     def maybe_reload(self) -> bool:
-        """Pull: load the store's newest version if it is newer than ours (batch boundary)."""
+        """Pull: load the store's newest version if it is newer than ours (batch boundary). On shared
+        storage across nodes a just-published file can lag the board's version on this node (a cached
+        mount uploads in the background): then keep serving what we have and try again next round."""
         if self.store is None or self.store.version <= self.version:
             return False
+        path = self.store.path(self.store.version)
+        if not path.exists():
+            self.stats.count("not_visible")
+            return False
         with self.stats.time("reload"):
-            self.load(str(self.store.path(self.store.version)))
+            self.load(str(path))
         self.stats.count("reloads")
         return True
 

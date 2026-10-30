@@ -149,6 +149,23 @@ def test_server_lag_guard_refuses_until_reloaded(tmp_path):
     assert server.stats.reloads == 1
 
 
+def test_server_keeps_serving_while_a_published_file_is_not_visible_yet(tmp_path):
+    """Shared storage across nodes: the board may announce a version before its file reaches this node."""
+    g, net = _setup()
+    store = ParameterStore(tmp_path / "params", mp.get_context("spawn"))
+    store.publish(net, 0)
+    t = LocalTransport()
+    t.actor_endpoint(0)
+    net0, _ = store.load()
+    server = InferenceServer(t.server_endpoint(), net0, 0, store=store, slot=store.register_server())
+    path1 = store.publish(net, 1)
+    hidden = path1.with_name("hidden.pt")
+    path1.rename(hidden)                                   # announced on the board, file not here yet
+    assert server.maybe_reload() is False and server.version == 0 and server.stats.not_visible == 1
+    hidden.rename(path1)                                   # it arrives
+    assert server.maybe_reload() is True and server.version == 1 and server.stats.reloads == 1
+
+
 def test_reporter_and_log_windows():
     class Q(list):
         def put(self, x):

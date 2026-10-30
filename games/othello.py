@@ -16,7 +16,14 @@ State: two bitboards (Python ints, bit ``row * n + col``) for X and O, and the m
 moves, computed once when the state is built since every caller (legal actions, mask, encode,
 terminal check) needs them.
 
-Observation planes (3, n, n): my discs, opponent discs, my legal moves.
+Observation planes (4, n, n): my discs, opponent discs, my legal moves, and a plane of ones.
+The ones plane marks the board itself: a convolution pads the border with zeros, which in the
+other planes read as "empty square", so without it a filter cannot tell an edge or corner square
+(where discs are stable) from an interior one.
+
+Symmetries: the 4 of the 8 square symmetries that map the start position onto itself (identity,
+180-degree rotation, the two diagonal mirrors). The other 4 are rule symmetries too, but they
+turn the start into the colour-swapped one, so the positions they produce never occur in a game.
 """
 from __future__ import annotations
 
@@ -59,7 +66,7 @@ class Othello(Game):
         n = self.size = size
         self.pass_action = n * n
         self.action_size = n * n + 1
-        self.observation_shape = (3, n, n)
+        self.observation_shape = (4, n, n)
         self._full = (1 << (n * n)) - 1
         left = sum(1 << (r * n) for r in range(n))          # column 0
         right = left << (n - 1)                              # column n-1
@@ -77,7 +84,8 @@ class Othello(Game):
                     mask &= ~right
                 self._dirs.append((dr * n + dc, mask))
         self._nbytes = (n * n + 7) // 8
-        self._perms = _symmetry_perms(n)
+        self._ones = np.ones(n * n, dtype=np.uint8)
+        self._perms = [_symmetry_perms(n)[k] for k in START_SYMMETRIES]
 
     # ---- bitboard primitives ----------------------------------------------
     @staticmethod
@@ -156,11 +164,12 @@ class Othello(Game):
 
     def encode(self, state: OthelloState) -> np.ndarray:
         p = state.player
-        planes = np.stack([self._plane(state.discs(p)), self._plane(state.discs(-p)), self._plane(state.moves)])
+        planes = np.stack([self._plane(state.discs(p)), self._plane(state.discs(-p)), self._plane(state.moves),
+                           self._ones])
         return planes.reshape(self.observation_shape).astype(np.float32)
 
     def symmetries(self, obs, policy):
-        # all 8 symmetries of the square leave the rules unchanged; pass maps to itself
+        # the start-preserving symmetries (see the module docstring); pass maps to itself
         n2 = self.size * self.size
         flat = obs.reshape(obs.shape[0], n2)
         out = []
@@ -213,8 +222,13 @@ class Othello6(Othello):
         super().__init__(size=6)
 
 
+# indices into ``_symmetry_perms``: identity, rot180, transpose, anti-transpose
+START_SYMMETRIES = (0, 2, 6, 7)
+
+
 def _symmetry_perms(n: int) -> list[np.ndarray]:
-    """The 8 symmetries of the n x n square as cell permutations (new[i] = old[perm[i]])."""
+    """The 8 symmetries of the n x n square as cell permutations (new[i] = old[perm[i]]):
+    identity, rot90, rot180, rot270, two mirrors, transpose, anti-transpose."""
     m = n - 1
     maps = [lambda r, c: (r, c), lambda r, c: (c, m - r), lambda r, c: (m - r, m - c), lambda r, c: (m - c, r),
             lambda r, c: (r, m - c), lambda r, c: (m - r, c), lambda r, c: (c, r), lambda r, c: (m - c, m - r)]

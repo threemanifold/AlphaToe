@@ -150,7 +150,7 @@ def test_symmetries_are_consistent(name):
                 assert np.array_equal(grid, o[4])
         # identity first, and the symmetry group has the right size
         assert np.array_equal(syms[0][0], obs)
-        assert len(syms) == {"connect2": 2, "tictactoe": 8, "ultimate": 8, "othello6": 8, "othello": 8}[name]
+        assert len(syms) == {"connect2": 2, "tictactoe": 8, "ultimate": 8, "othello6": 4, "othello": 4}[name]
 
 
 def test_ultimate_rules_send_opponent_to_matching_board():

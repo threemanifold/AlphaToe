@@ -8,6 +8,7 @@ import pytest
 
 from agents import HumanAgent, RandomAgent
 from games import Othello, make_game
+from games.othello import _symmetry_perms
 
 
 def perft(game, state, depth):
@@ -78,7 +79,7 @@ def test_encode_is_from_the_movers_view():
     g = make_game("othello6")
     s = g.next_state(g.initial_state(), g.legal_actions(g.initial_state())[0])
     obs = g.encode(s)          # O to move: plane 0 = O's discs
-    assert obs.shape == (3, 6, 6)
+    assert obs.shape == (4, 6, 6) and obs[3].min() == 1     # plane 3: the board (ones)
     assert obs[0].sum() == g.score(s)[1] and obs[1].sum() == g.score(s)[0]
     assert np.array_equal(obs[2].reshape(-1), g.legal_mask(s)[:-1].astype(np.float32))
 
@@ -200,7 +201,7 @@ def test_rules_are_invariant_under_the_board_symmetries(name):
             if s.is_terminal:
                 break
             s = g.next_state(s, int(rng.choice(g.legal_actions(s))))
-        for perm in g._perms:
+        for perm in _symmetry_perms(g.size):    # all 8: the rules have every symmetry of the square
             inv = np.argsort(perm)              # old cell j sits at new cell inv[j]
             t = transform(g, s, perm)
             assert t.is_terminal == s.is_terminal
@@ -208,3 +209,16 @@ def test_rules_are_invariant_under_the_board_symmetries(name):
             for a in g.legal_actions(s):
                 a2 = a if a == g.pass_action else int(inv[a])
                 assert g.next_state(t, a2) == transform(g, g.next_state(s, a), perm)
+
+
+@pytest.mark.parametrize("name", ["othello6", "othello"])
+def test_augmentation_uses_only_the_start_preserving_symmetries(name):
+    """Every symmetry used for training maps the start position onto itself, so augmented
+    positions are reachable in a real game; the 90-degree rotations (colour-swapped start) are out."""
+    g = make_game(name)
+    s = g.initial_state()
+    assert len(g._perms) == 4
+    for perm in g._perms:
+        assert transform(g, s, perm) == s
+    others = [p for p in _symmetry_perms(g.size) if not any(np.array_equal(p, q) for q in g._perms)]
+    assert len(others) == 4 and all(transform(g, s, p) != s for p in others)

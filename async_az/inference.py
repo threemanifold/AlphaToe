@@ -22,7 +22,7 @@ import time
 import numpy as np
 
 from .params import ParameterStore, version_of
-from .stats import Reporter, Stats
+from .stats import Reporter, Stats, hello
 from .transport import Request, ServerEndpoint, serve_once
 
 # How a server's time is partitioned (see ``Stats``):
@@ -34,7 +34,11 @@ from .transport import Request, ServerEndpoint, serve_once
 #   reload    loading a newer version from the store
 #   version_lag_wait  refusing to serve while behind by more than max_version_lag (its reloads excluded)
 SERVER_SECTIONS = ("eval", "io", "idle", "reload", "version_lag_wait")
-SERVER_COUNTERS = ("rounds", "states", "reloads", "empty", "not_visible")   # not_visible: a published file not here yet
+# not_visible: a published file not here yet; lag_states: states served x versions the store's newest
+# was ahead when the round's replies went out (over ``states``: the mean lag of the answering network)
+SERVER_COUNTERS = ("rounds", "states", "reloads", "empty", "not_visible", "lag_states")
+# Seconds spent 0, 1, 2 and 3 or more versions behind (states: they overlap the sections)
+LAG_STATES = ("lag0", "lag1", "lag2", "lag3")
 
 
 class Staging:
@@ -147,7 +151,8 @@ class InferenceServer:
         self.store, self.slot, self.max_version_lag = store, slot, max_version_lag
         self.dtype = torch.bfloat16 if bf16 else torch.float32
         self.net.to(device=device, dtype=self.dtype).eval()
-        self.stats = Stats(SERVER_SECTIONS, SERVER_COUNTERS)
+        self.stats = Stats(SERVER_SECTIONS, SERVER_COUNTERS, LAG_STATES)
+        self.latest = version             # the store's newest version as last read
         self._torch = torch
         self.staging = Staging(device, graphs=graphs, dtype=self.dtype) \
             if torch.device(device).type == "cuda" and not per_row else None
@@ -176,7 +181,20 @@ class InferenceServer:
                 self.stats.count("empty")
         if n:
             self.stats.shift("io", "idle", self.ep.waited)   # blocked before the first request: starvation, not io
+            if self.store is not None:
+                self.latest = self.store.version   # what was published while the round ran
+            self.stats.count("lag_states", n * self.lag)
         return n
+
+    @property
+    def lag(self) -> int:
+        """Versions between the store's newest, as last read, and what we serve."""
+        return max(0, self.latest - self.version)
+
+    def _track_lag(self) -> None:
+        bucket = min(self.lag, len(LAG_STATES) - 1)
+        for i, name in enumerate(LAG_STATES):
+            self.stats.state(name, i == bucket)
 
     def serve(self, stop, reporter: Reporter | None = None) -> Stats:
         """Rounds until ``stop()``; ``reporter`` (optional) emits a snapshot every period."""
@@ -187,12 +205,15 @@ class InferenceServer:
                 self.maybe_reload()
                 self.wait_version_lag_bound(stop)
                 self.step()
+                self._track_lag()
+            for name in LAG_STATES:
+                self.stats.state(name, False)         # close the open one: its seconds belong to this run
         rep.final(self.snapshot)
         return self.stats
 
     def snapshot(self) -> dict:
         d = self.stats.snapshot()
-        d["version"] = self.version
+        d.update(version=self.version, lag=self.lag)
         return d
 
     # ------------------------------------------------------------- weights
@@ -212,9 +233,12 @@ class InferenceServer:
         """Pull: load the store's newest version if it is newer than ours (batch boundary). On shared
         storage across nodes a just-published file can lag the board's version on this node (a cached
         mount uploads in the background): then keep serving what we have and try again next round."""
-        if self.store is None or self.store.version <= self.version:
+        if self.store is None:
             return False
-        path = self.store.path(self.store.version)
+        self.latest = self.store.version
+        if self.latest <= self.version:
+            return False
+        path = self.store.path(self.latest)
         if not path.exists():
             self.stats.count("not_visible")
             return False
@@ -225,7 +249,10 @@ class InferenceServer:
 
     def behind(self) -> int:
         """Versions between the store's newest and what we serve (0 without a store)."""
-        return max(0, self.store.version - self.version) if self.store is not None else 0
+        if self.store is None:
+            return 0
+        self.latest = self.store.version
+        return self.lag
 
     def wait_version_lag_bound(self, stop, poll: float = 0.01) -> None:
         """Generation bound: refuse to serve while more than ``max_version_lag`` behind."""
@@ -259,6 +286,8 @@ def run_server_process(endpoint: ServerEndpoint, net_path: str | None, stop_even
         net = PolicyValueNet.load(net_path)
     server = InferenceServer(endpoint, net, version, max_requests, max_wait, device, per_row, store, slot,
                              max_version_lag, graphs, bf16)
+    if report_queue is not None:
+        report_queue.put(hello("server", server_id, device))
     stats = server.serve(stop_event.is_set, Reporter(report_queue, "server", server_id, report_every))
     if stats_queue is not None:
         stats_queue.put(stats.snapshot())

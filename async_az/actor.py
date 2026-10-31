@@ -24,7 +24,7 @@ import numpy as np
 
 from games.base import Game, State
 from .selfplay import GameRecord, game_seed, selfplay_game
-from .stats import Reporter, Stats
+from .stats import Reporter, Stats, hello
 from .transport import ActorEndpoint, Response
 
 
@@ -172,6 +172,8 @@ def run_actor_process(game_name: str, endpoint: ActorEndpoint, config: ActorConf
     from games import make_game
     actor = Actor(make_game(game_name), endpoint, config, seed, sink_queue.put)
     rep = Reporter(report_queue, "actor", endpoint.actor_id, report_every)
+    if report_queue is not None:
+        report_queue.put(hello("actor", endpoint.actor_id))
     stop = stop_event.is_set if stop_event is not None else None
     if cmd_queue is None:
         stats = actor.run(n_games, stop=stop, reporter=rep)

@@ -58,6 +58,32 @@ def test_server_pulls_newer_version_between_rounds(tmp_path):
     assert np.allclose(r.priors[0], p1)
 
 
+def test_server_tracks_how_far_behind_it_serves(tmp_path):
+    import time
+    g = make_game("tictactoe")
+    torch.manual_seed(0); net = make_net(g, "mlp", 16, 1)
+    store = ParameterStore(tmp_path / "p")
+    store.publish(net, 0)
+    t = LocalTransport()
+    ep = t.actor_endpoint(0)
+    server = InferenceServer(t.server_endpoint(), *store.load(), max_wait=0.0, store=store, slot=store.register_server())
+    store.publish(net, 1); store.publish(net, 2)
+    assert server.lag == 0                                  # lag is as of the last read: the round's end
+    s = g.initial_state()
+    with server.stats.run():
+        ep.post(np.stack([g.encode(s)] * 3), np.stack([g.legal_mask(s)] * 3))
+        server.step()
+        assert server.lag == 2 and server.behind() == 2
+        server._track_lag()
+        time.sleep(0.05)
+        assert server.maybe_reload() and server.lag == 0
+        server.step()                                       # nothing waiting: no read, no states
+        server._track_lag()
+    d = server.snapshot()
+    assert d["lag_states"] == 3 * 2 and d["lag"] == 0 and d["version"] == 2
+    assert d["on_lag2"] >= 0.05 and d["on_lag0"] >= 0 and d["on_lag1"] == d["on_lag3"] == 0
+
+
 class _DictBoard:
     """An in-process board: what any implementation must provide, nothing more."""
 

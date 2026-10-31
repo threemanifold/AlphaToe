@@ -54,6 +54,20 @@ def test_probe_aggregates_counts_times_and_gauges():
     assert "bottleneck: server" in text and "braked on" in text and "(40%..60%)" in text
 
 
+def test_probe_derives_server_lag():
+    log = _log()
+    base = log.latest("server", 0).data
+    lag = {"lag_states": 0, "on_lag0": 0.0, "on_lag1": 0.0, "on_lag2": 0.0, "on_lag3": 0.0, "lag": 0}
+    log.add(Snapshot("server", 0, 100.0, {**{k: 0 for k in base}, **lag}))
+    log.add(Snapshot("server", 0, 120.0, {**base, "states": 3000, "t_total": 20.0, **lag, "lag_states": 1500,
+                                          "on_lag0": 10.0, "on_lag1": 8.0, "on_lag3": 2.0, "lag": 1}))
+    p = probe(log, 100.0, 120.0)
+    d = p.derived
+    assert d["server_lag_mean"] == 0.5
+    assert (d["server_lag0"], d["server_lag1"], d["server_lag2"], d["server_lag3"]) == (0.5, 0.4, 0.0, 0.1)
+    assert "lag" not in p.kinds["server"].counts and p.kinds["server"].end["lag"] == 1    # a gauge
+
+
 def test_probe_skips_processes_without_both_edges():
     log = _log()
     log.add(Snapshot("actor", 2, 105.0, {"games": 0, "positions": 0, "requests": 0, "states": 0, "t_wait": 0.0, "t_total": 0.0}))

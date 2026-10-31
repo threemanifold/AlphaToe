@@ -199,6 +199,27 @@ class Reporter:
             self.sink.put(Snapshot(self.kind, self.id, time.time(), data_fn(), final=True))
 
 
+def hello(role: str, id: int, device: str | None = None) -> tuple:
+    """A process's one-time ``("hello", id, identity)`` message for the driver: where it runs and,
+    for a role holding a model, the device it actually got (after ``CUDA_VISIBLE_DEVICES`` and
+    Ray's placement, which the configured device map does not show)."""
+    import os
+    import platform
+    import socket
+    d: dict[str, Any] = {"role": role, "id": id, "host": socket.gethostname(), "pid": os.getpid()}
+    if device is not None:
+        import torch
+        dev = torch.device(device)
+        d.update(device=str(device), torch=torch.__version__)
+        if dev.type == "cuda":
+            d.update(device_name=torch.cuda.get_device_name(dev), cuda=torch.version.cuda)
+        elif dev.type == "mps":
+            d["device_name"] = "Apple MPS"
+        else:
+            d["device_name"] = f"cpu {platform.machine()}"
+    return ("hello", id, d)
+
+
 class StatsLog:
     """Collects snapshots (in the driver) and answers rate questions over a time window."""
 

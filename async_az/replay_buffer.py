@@ -34,7 +34,7 @@ from training.buffer import ReplayBuffer
 from .channel import Channel, Closed, wait_any
 from .controller import Controller, ControllerConfig
 from .selfplay import GameRecord
-from .stats import Reporter, Stats
+from .stats import Reporter, Stats, hello
 
 
 INGEST_BATCH = 256     # games taken from the ingest queue per drain before the learners are served again
@@ -247,6 +247,8 @@ def run_replay_process(game_name: str, window: int, augment: bool, seed: int, in
     stats = Stats(sections=("sample", "ingest"), counters=("rounds",), states=("braked",))
     pending: dict[Channel, deque[int]] = {}       # per learner: queued sample requests awaiting the budget
     rep = Reporter(report_queue, "replay", 0, report_every)
+    if report_queue is not None:
+        report_queue.put(hello("replay", 0))
 
     def ingest() -> None:
         # bounded: with many actors on a slow (remote) queue the drain can be refilled as fast as it empties,

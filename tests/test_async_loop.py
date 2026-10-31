@@ -16,6 +16,7 @@ from async_az.params import ParameterStore
 from async_az.replay_buffer import ReplayClient, run_replay_process
 from async_az.selfplay import GameRecord, selfplay_game
 from async_az.stats import Reporter, Snapshot, StatsLog
+from async_az.tracking import TrackingConfig
 from async_az.transport import LocalTransport, wait_until
 from games import make_game
 
@@ -337,7 +338,8 @@ def test_resume_continues_the_run(tmp_path, request, runtime):
     from async_az.params import ParameterStore
     run = tmp_path / "run"
     rt = _runtime(request, runtime)
-    net1, m1, _ = train_async(_tiny(tmp_path, total_steps=40, ckpt_every=4, runtime=rt), verbose=False)
+    fast = TrackingConfig(perf_every=0.2, perf_window=0.5)
+    net1, m1, _ = train_async(_tiny(tmp_path, total_steps=40, ckpt_every=4, runtime=rt), verbose=False, tracking=fast)
     assert [r["version"] for r in m1] == [1, 2, 3, 4]
     ck = json.loads((run / "checkpoint" / "run.json").read_text())
     assert ck["version"] == 4 and ck["resumes"] == 0 and ck["elapsed"] > 0
@@ -346,12 +348,17 @@ def test_resume_continues_the_run(tmp_path, request, runtime):
     store = ParameterStore(run / "params")
     store.publish(net1, 5, step=50); store.publish(net1, 6, step=60)
     (run / "metrics.json").write_text(json.dumps(m1 + [{**m1[-1], "version": 5}, {**m1[-1], "version": 6}]))
+    perf1 = [json.loads(line) for line in (run / "perf.jsonl").read_text().splitlines()]
+    with open(run / "perf.jsonl", "a") as f:
+        f.write(json.dumps({**perf1[-1], "elapsed": ck["elapsed"] + 5}) + "\n")   # a perf row after the checkpoint
+    ck_elapsed = ck["elapsed"]
     with pytest.raises(FileExistsError):
         train_async(_tiny(tmp_path, total_steps=80, runtime=rt), verbose=False)       # a used directory needs resume or fresh
     with pytest.raises(ValueError):
         train_async(_tiny(tmp_path, total_steps=80, hidden=32, resume=True, runtime=rt), verbose=False)   # architecture differs
 
-    net2, m2, log = train_async(_tiny(tmp_path, total_steps=80, ckpt_every=100, resume=True, runtime=rt), verbose=False)
+    net2, m2, log = train_async(_tiny(tmp_path, total_steps=80, ckpt_every=100, resume=True, runtime=rt), verbose=False,
+                                tracking=fast)
     assert [r["version"] for r in m2] == list(range(1, 9)) and m2[4]["step"] == 50 and m2[-1]["step"] == 80
     assert m2[:4] == m1                                                 # the old rows kept, the crash rows dropped
     assert m2[4]["elapsed"] > m1[-1]["elapsed"]                        # elapsed time continues
@@ -365,11 +372,18 @@ def test_resume_continues_the_run(tmp_path, request, runtime):
     assert ck["version"] == 8 and ck["resumes"] == 1 and ck["controller"]["samples_consumed"] == 80 * 16
     assert (run / "snapshots_to_v4.jsonl").exists() and (run / "snapshots.jsonl").exists()
     assert {s.kind for s in log.snapshots} == {"actor", "server", "replay", "trainer"}
+    perf2 = [json.loads(line) for line in (run / "perf.jsonl").read_text().splitlines()]
+    kept = [r for r in perf1 if r["elapsed"] <= ck_elapsed]          # rows after the checkpoint (the crash row) are gone
+    assert kept and perf2[:len(kept)] == kept and all(r["elapsed"] > ck_elapsed for r in perf2[len(kept):])
+    assert all(b["elapsed"] - a["elapsed"] >= 0.15 for a, b in zip(perf2[len(kept):], perf2[len(kept) + 1:]))   # on the timer
+    roles = [json.loads(line) for line in (run / "roles.jsonl").read_text().splitlines()]
+    assert {r["segment"] for r in roles} == {0, 1} and sum(r["role"] == "learner" for r in roles) == 2
 
     # fresh: start over in the same directory
     net3, m3, _ = train_async(_tiny(tmp_path, total_steps=20, fresh=True, runtime=rt), verbose=False)
     assert [r["version"] for r in m3] == [1, 2] and net3.meta["version"] == 2
     assert sorted(int(f.stem[1:]) for f in (run / "params").glob("v*.pt")) == [0, 1, 2]
+    assert {json.loads(line)["segment"] for line in (run / "roles.jsonl").read_text().splitlines()} == {0}
 
 
 @pytest.mark.parametrize("runtime", ["mp", "ray"])

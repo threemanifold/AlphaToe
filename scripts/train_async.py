@@ -6,7 +6,8 @@ replay ratio 15 = passes 0.5 x window 30, window 24 000 games = 1.24 M positions
 moves) on the laptop layout that measured ~320 positions/s (10 actors G48 K2, 2 CPU servers,
 1 learner, slots transport). Output under ``checkpoints/<run>/``: ``params/vNNNNNN.pt`` (every
 published version, loadable by ``PolicyValueNet.load`` and the arena scripts), ``metrics.json``
-(one row per publish cycle), ``snapshots.jsonl``, ``config.json``, ``checkpoint/`` (every
+(one row per publish cycle), ``perf.jsonl`` (the probe over the last ``--perf-window`` seconds, every
+``--perf-every``), ``roles.jsonl`` (every process's host and device), ``snapshots.jsonl``, ``config.json``, ``checkpoint/`` (every
 ``--ckpt-every`` versions; the ``checkpoints/`` root follows ``AZ_OUT_DIR`` when set, so on Modal
 the run lands on the volume), ``arena.jsonl`` (the arena child's rows, see ``async_az/arena.py``:
 the newest version vs rollout MCTS, vs ``--arena-reference`` and vs itself ``--arena-self-gap``
@@ -39,6 +40,7 @@ from pathlib import Path
 
 from async_az.arena import ArenaConfig
 from async_az.async_loop import AsyncConfig, train_async
+from async_az.tracking import TrackingConfig
 
 
 def main(argv=None):
@@ -91,6 +93,9 @@ def main(argv=None):
     g.add_argument("--arena-workers", type=int, default=2)
     g.add_argument("--keep-every", type=int, default=100, help="prune params/ to every Nth version (+ measured + last); 0: keep all")
     g.add_argument("--keep-last", type=int, default=10)
+    g = ap.add_argument_group("reporting (not part of the run's config: may change on resume)")
+    g.add_argument("--perf-every", type=float, default=30.0, help="seconds between rows of perf.jsonl")
+    g.add_argument("--perf-window", type=float, default=60.0, help="the probe window of each perf row, in seconds")
     ap.add_argument("--resume", action="store_true", help="continue the run in checkpoints/<run> from its checkpoint")
     ap.add_argument("--fresh", action="store_true", help="start over in a used checkpoints/<run>")
     args = ap.parse_args(argv)
@@ -114,7 +119,7 @@ def main(argv=None):
                       games=args.games, groups=args.groups, transport=args.transport, runtime=args.runtime, stateful_node=args.stateful_node, server_node=args.server_node, report_every=5.0,
                       seed=args.seed, out_dir=str(out_dir), resume=args.resume, fresh=args.fresh, arena=arena)
     print(f"run {args.run} -> {out_dir}")
-    train_async(cfg)
+    train_async(cfg, tracking=TrackingConfig(perf_every=args.perf_every, perf_window=args.perf_window))
 
 
 if __name__ == "__main__":

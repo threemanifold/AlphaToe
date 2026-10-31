@@ -34,7 +34,7 @@ from games import make_game
 from training.trainer import Trainer
 from .parallel import make_strategy
 from .replay_buffer import PrefetchSampler, ReplayClient
-from .stats import Reporter, Snapshot, Stats
+from .stats import Reporter, Snapshot, Stats, hello
 
 CHECKPOINT = "checkpoint"
 
@@ -91,6 +91,7 @@ def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_e
     if resume is not None:
         strategy.load(resume.dir / "model", trainer)
         version, step, resumes = resume.version, resume.step, resume.resumes + 1
+    reports.put(hello("learner", rank, strategy.device))
     if strategy.is_publisher:
         strategy.publish(store, version, step=step)
         reports.put(("ready", rank, {"describe": net.describe(), "n_params": net.n_params()}))

@@ -147,6 +147,7 @@ class RayRuntime:
         self.stop, self.stop_actors, self.stop_learners, self.finish, self.stop_replay = (
             flags.event(n) for n in ("stop", "stop_actors", "stop_learners", "finish", "stop_replay"))
         self.log = StatsLog()
+        self.roles: list[dict] = []          # every process's identity, from its ("hello", ...) message
         self._closing = False
         self._collector = threading.Thread(target=self._collect, daemon=True)
         self._collector.start()
@@ -182,7 +183,7 @@ class RayRuntime:
         seed_base = cfg.seed * 1000 + (0 if resume is None else 1_000_003 * (resume.resumes + 1))
         if cfg.arena is not None:
             self.arena = _Live("arena", run_arena_process, args=(cfg.out_dir, game.name, cfg.arena, self.stop),
-                               num_cpus=cfg.arena.workers, resources=pin)   # its match script runs that many workers
+                               kwargs=dict(report_queue=self.reports), num_cpus=cfg.arena.workers, resources=pin)   # its match script runs that many workers
         self.actors = [_Live(f"actor{i}", run_actor_process,
                              args=(game.name, ep, cfg.actor_config(), seed_base + i, None, self.ingest),
                              kwargs=dict(stop_event=self.stop_actors, report_queue=self.reports,
@@ -215,6 +216,8 @@ class RayRuntime:
             return False
         if isinstance(item, Snapshot):
             self.log.add(item)
+        elif item[0] == "hello":
+            self.roles.append(item[2])
         else:
             self.events.put(item)
         return True

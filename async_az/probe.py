@@ -29,7 +29,7 @@ ORDER = ("actor", "server", "trainer", "replay")      # report order
 GAUGES = {"replay": {"positions", "games", "samples_owed", "trainer_version", "generation_blocked", "pending",
                      "window_age_mean", "window_age_max", "window_version_min", "window_version_max",
                      "sampled_age_mean", "sampled_age_max"},
-          "server": {"version"}, "trainer": {"version"}}
+          "server": {"version", "lag"}, "trainer": {"version"}}
 
 
 @dataclass
@@ -128,6 +128,11 @@ def _derive(kinds: dict[str, KindProbe]) -> dict[str, float]:
                  server_idle=S.idle_share, server_eval=S.share("t_eval"), server_io=S.share("t_io"),
                  empty_takes_per_s=c.get("empty", 0) / (S.n * S.dt),
                  server_reload=S.share("t_reload"), server_version_lag_wait=S.share("t_version_lag_wait"))
+        if c.get("states"):              # the mean lag of the network that answered an evaluation
+            d["server_lag_mean"] = c.get("lag_states", 0) / c["states"]
+        for name in ("lag0", "lag1", "lag2", "lag3"):     # time shares 0, 1, 2, >= 3 versions behind
+            if f"on_{name}" in S.times:
+                d[f"server_{name}"] = S.share(f"on_{name}")
     if T and T.total > 0:
         steps = T.counts.get("steps", 0) / T.n      # every rank steps in lockstep: per rank, not summed
         d.update(steps_per_s=steps / T.dt if T.dt else 0.0, trainer_idle=T.idle_share,
@@ -183,7 +188,7 @@ def format_probe(p: Probe) -> str:
         if name == "server":
             extra = (f"batch {d.get('mean_batch', 0):5.1f}  rounds/s {d.get('rounds_per_s', 0):4.0f}  "
                      f"eval/round {d.get('eval_per_round_ms', 0):.2f} ms  empty takes/s {d.get('empty_takes_per_s', 0):4.0f}  "
-                     f"reloads {k.counts.get('reloads', 0):.0f}")
+                     f"reloads {k.counts.get('reloads', 0):.0f}  lag {d.get('server_lag_mean', 0):.2f} versions")
         elif name == "trainer":
             extra = (f"steps {k.counts.get('steps', 0) / k.n:.0f} ({d.get('steps_per_s', 0):.2f}/s)  "
                      f"{d.get('ms_per_step', 0):.1f} ms/step  batches {k.counts.get('batches', 0) / k.n:.0f} per rank  "

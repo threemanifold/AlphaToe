@@ -34,7 +34,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Sequence
 
 from agents.network import default_norm
 from games import make_game
@@ -48,6 +48,7 @@ from .params import ParameterStore
 from .probe import flatten, probe
 from .replay_buffer import run_replay_process
 from .stats import Snapshot, StatsLog
+from .tracking import LocalSink, Sink, TrackingConfig, perf_row, truncate_jsonl
 from .payload import Payload
 from .transport import make_transport
 
@@ -251,6 +252,7 @@ class _Runtime:
         self.finish = ctx.Event()            # graceful: the learners end at the next cycle boundary (with a checkpoint)
         self.stop_replay = ctx.Event()
         self.log = StatsLog()
+        self.roles: list[dict] = []          # every process's identity, from its ("hello", ...) message
         self._closing = False
         self._collector = threading.Thread(target=self._collect, daemon=True)
         self._collector.start()
@@ -288,7 +290,7 @@ class _Runtime:
         self.arena = None
         if cfg.arena is not None:
             self.arena = _process(ctx, target=run_arena_process, args=(cfg.out_dir, game.name, cfg.arena, self.stop),
-                                  name="arena")
+                                  kwargs=dict(report_queue=self.reports), name="arena")
             self.arena.start()
         self.actors = [_process(ctx, target=run_actor_process,
                                    args=(game.name, ep, cfg.actor_config(), seed_base + i, None, self.ingest),
@@ -313,6 +315,8 @@ class _Runtime:
             return False
         if isinstance(item, Snapshot):
             self.log.add(item)
+        elif item[0] == "hello":
+            self.roles.append(item[2])
         else:
             self.events.put(item)
         return True
@@ -395,10 +399,15 @@ def _signals_finish(rt: _Runtime, verbose: bool, repeat_after: float = 1.0):
             signal.signal(s, h)
 
 
-def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict], None] | None = None):
+def train_async(cfg: AsyncConfig, verbose: bool = True, tracking: TrackingConfig | None = None,
+                sinks: Sequence[Sink] = ()):
     """Returns ``(net, metrics, log)``: the final published weights, one metrics row per published
     version (losses, controller and lag gauges, and the probe over that cycle, see ``probe.py``),
-    and the snapshot log. SIGTERM / SIGINT end the run gracefully (``_signals_finish``)."""
+    and the snapshot log. SIGTERM / SIGINT end the run gracefully (``_signals_finish``).
+
+    ``tracking`` sets the reporting knobs and ``sinks`` the extra consumers of the driver's
+    streams (``tracking.py``); with ``out_dir`` a ``LocalSink`` is always among them."""
+    tracking = tracking or TrackingConfig()
     if cfg.total_steps is None and cfg.max_time is None:
         raise ValueError("set total_steps and/or max_time")
     if cfg.learners > 1 and cfg.strategy == "single":
@@ -416,13 +425,14 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
             resume = load_resume(out_dir, cfg)
             if (out_dir / "snapshots.jsonl").exists():      # the previous segment's log, set aside
                 os.replace(out_dir / "snapshots.jsonl", out_dir / f"snapshots_to_v{resume.version}.jsonl")
+            truncate_jsonl(out_dir / "perf.jsonl", lambda r: r["elapsed"] <= resume.elapsed)
         elif has_run(out_dir):
             if not cfg.fresh:
                 raise FileExistsError(f"{out_dir} already holds a run; set resume=True (--resume) to continue it "
                                       "or fresh=True (--fresh) to start over")
             for name in ("params", "checkpoint", "checkpoint.old", "checkpoint.tmp", "arena"):
                 shutil.rmtree(out_dir / name, ignore_errors=True)
-            for name in ("metrics.json", "snapshots.jsonl", "arena.jsonl"):
+            for name in ("metrics.json", "snapshots.jsonl", "arena.jsonl", "perf.jsonl", "roles.jsonl"):
                 (out_dir / name).unlink(missing_ok=True)
         (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
     # wall-clock stamps (t_start, t0, t1) align with the children's snapshots; on resume the elapsed
@@ -430,6 +440,9 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
     t_start = time.time() - (resume.elapsed if resume is not None else 0.0)
     rt = make_runtime(cfg, game, out_dir / "params" if out_dir else Path(_tmpdir()) / "params", t_start, resume)
     metrics: list[dict] = load_metrics(out_dir, resume.version) if resume is not None else []
+    sinks = ([LocalSink(out_dir, 0 if resume is None else resume.resumes + 1)] if out_dir else []) + list(sinks)
+    version, step = (resume.version, resume.step) if resume is not None else (0, 0)
+    n_roles, next_perf = 0, time.time() + tracking.perf_every
     if verbose:
         print(f"{cfg.game}: {rt.ready['describe']}, {rt.ready['n_params']} params, async: {cfg.actors} actors x "
               f"G{cfg.games} K{cfg.groups}, {cfg.servers} server(s), {cfg.learners} learner(s), ratio {cfg.replay_ratio}, "
@@ -438,6 +451,19 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
     with _signals_finish(rt, verbose):
         try:
             while True:
+                for role in rt.roles[n_roles:]:
+                    for s in sinks:
+                        s.hello(role)
+                n_roles = len(rt.roles)
+                now = time.time()
+                if now >= next_perf:
+                    next_perf += tracking.perf_every
+                    if next_perf <= now:             # fell behind (a long stall): skip the missed rows
+                        next_perf = now + tracking.perf_every
+                    row = perf_row(rt.log, now, tracking.perf_window, t_start, version, step)
+                    if row is not None:
+                        for s in sinks:
+                            s.perf(row)
                 try:
                     kind, _rank, c = rt.events.get(timeout=1.0)
                 except queue.Empty:
@@ -445,9 +471,13 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
                     if rt.learners_done() and rt.events.empty():
                         raise RuntimeError("the learners exited without a final cycle")
                     continue
+                if kind == "arena":
+                    for s in sinks:
+                        s.arena(c)
+                    continue
                 if kind != "cycle":
                     continue
-                t0, t1, info = c["t0"], c["t1"], c["info"]
+                t0, t1, info, version, step = c["t0"], c["t1"], c["info"], c["version"], c["step"]
                 m = {"version": c["version"], "step": c["step"], "elapsed": t1 - t_start, "t0": t0, "t1": t1,
                      **{k: c["losses"][k] for k in ("loss_policy", "loss_value", "loss")},
                      **{k: v for k, v in info.items() if isinstance(v, (int, float))},
@@ -462,8 +492,8 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
                           f"{m.get('states_per_s', 0):6.0f} states/s {m.get('games_per_s', 0):5.2f} games/s  "
                           f"actor idle {m.get('actor_idle', 0):.0%}  server idle {m.get('server_idle', 0):.0%}  "
                           f"bottleneck {m.get('bottleneck')}", flush=True)
-                if on_cycle:
-                    on_cycle(m)
+                for s in sinks:
+                    s.cycle(m)
                 if c["final"]:
                     break
             net, _ = rt.store.load()         # before close(): the Ray runtime takes its board down with it
@@ -471,6 +501,8 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, on_cycle: Callable[[dict
             rt.close()
             if out_dir:
                 rt.log.dump(out_dir / "snapshots.jsonl")
+            for s in sinks:
+                s.close()
     return net, metrics, rt.log
 
 
@@ -484,7 +516,8 @@ def make_runtime(cfg: AsyncConfig, game, params_dir: Path, t_start: float, resum
 
     What the driver loop and ``_signals_finish`` use of a runtime, i.e. what a sibling runtime
     mirrors: ``store``; ``ready`` (the publisher's ready record); ``events`` (a local queue of the
-    children's messages); ``log`` (the snapshot log); the ``finish`` and ``stop_learners`` flags
+    children's messages); ``log`` (the snapshot log); ``roles`` (the children's identities, from their
+    ``hello``); the ``finish`` and ``stop_learners`` flags
     the signal handler sets; ``check_alive()``, ``learners_done()`` and ``close()``."""
     if cfg.runtime == "mp":
         ctx = mp.get_context("spawn")

@@ -14,8 +14,8 @@ bill until then: always ``down``, and ``status`` confirms nothing is left.
     uv run python infra/runpod_pod.py status                              # pods, spend per hour, balance
 
 W&B: ``run`` writes the ``WANDB_*`` variables (environment, then the repo's ``.env``) to a root-only
-file on the pod that the job sources; ``.env`` itself is never copied. The tarball carries ``.git``,
-so the run records its commit.
+file on the pod that the job sources, with the pod id and the local commit; ``.env`` itself is
+never copied.
 
 The API key comes from ``~/.runpod/config.toml`` (as the runpod CLI writes it), the SSH key is
 ``~/.ssh/id_ed25519.pub``, and the pod's id and address live in ``infra/.pod.json``.
@@ -109,9 +109,12 @@ def cmd_sync(a) -> None:
 
 def push_env() -> None:
     """The ``WANDB_*`` variables (environment, then the local ``.env``) into ``ENV_FILE`` over SSH's
-    stdin: never on a command line, where ``ps`` would show them."""
-    from async_az.wandb_sink import wandb_env
-    lines = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in wandb_env().items())
+    stdin: never on a command line, where ``ps`` would show them. With them the pod's id (RunPod
+    sets ``RUNPOD_POD_ID`` for the container's first process only, not for SSH sessions) and the
+    commit (git refuses the synced ``.git``: its files belong to the local user, not root)."""
+    from async_az.wandb_sink import git_env, wandb_env
+    env = {**wandb_env(), **git_env(), "RUNPOD_POD_ID": _state()["id"]}
+    lines = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items())
     subprocess.run([*_ssh_args(_state()), f"umask 077 && cat > {ENV_FILE}"], input=lines.encode(), check=True)
 
 

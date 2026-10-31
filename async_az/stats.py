@@ -212,7 +212,9 @@ def hello(role: str, id: int, device: str | None = None) -> tuple:
         dev = torch.device(device)
         d.update(device=str(device), torch=torch.__version__)
         if dev.type == "cuda":
-            d.update(device_name=torch.cuda.get_device_name(dev), cuda=torch.version.cuda)
+            uuid = getattr(torch.cuda.get_device_properties(dev), "uuid", None)   # the physical GPU (cuda:0 is per process)
+            d.update(device_name=torch.cuda.get_device_name(dev), cuda=torch.version.cuda,
+                     gpu=str(uuid) if uuid is not None else None)
         elif dev.type == "mps":
             d["device_name"] = "Apple MPS"
         else:

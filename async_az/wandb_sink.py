@@ -203,6 +203,14 @@ def has_api_key() -> bool:
 
 
 # --------------------------------------------------------------------------- overview card
+def gpu_count(roles: list[dict]) -> int:
+    """Distinct physical GPUs among the roles: by UUID, since a learner and a server may share one
+    and under Ray every process calls its own GPU ``cuda:0``."""
+    return len({r.get("gpu") or (r.get("host"), r.get("device")) for r in roles
+                if str(r.get("device", "")).startswith("cuda")})
+
+
+
 def _role_rows(roles: list[dict]) -> list[dict]:
     """Roles grouped by (role, host, device): ``actor 0-11 on host-a, cpu``."""
     groups: dict[tuple, list[int]] = {}
@@ -361,7 +369,7 @@ class WandbSink:
         self._card_logged = True
         rows = _role_rows(self.roles)
         gpus = [r for r in self.roles if str(r.get("device", "")).startswith("cuda")]
-        self.run.summary.update({"env/gpus": len(gpus), "env/gpu_names": sorted({r.get("device_name") for r in gpus}),
+        self.run.summary.update({"env/gpus": gpu_count(self.roles), "env/gpu_names": sorted({r.get("device_name") for r in gpus}),
                                  "env/hosts": len({r.get("host") for r in self.roles})})
         table = self.wandb.Table(columns=["segment", "role", "ids", "n", "host", "device", "device_name"],
                                  data=[[self.segment, r["role"], r["ids"], r["n"], r["host"], r["device"],
@@ -376,7 +384,7 @@ class WandbSink:
         d = cycle_keys(row)
         d.update({"shape/actors": self.cfg.get("actors"), "shape/servers": self.cfg.get("servers"),
                   "shape/learners": self.cfg.get("learners"),
-                  "shape/gpus": sum(str(r.get("device", "")).startswith("cuda") for r in self.roles)})
+                  "shape/gpus": gpu_count(self.roles)})
         self.run.log(d)
 
     def perf(self, row: dict) -> None:

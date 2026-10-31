@@ -9,7 +9,7 @@ import pytest
 
 from async_az import wandb_sink
 from async_az.wandb_sink import (_role_rows, arena_keys, cycle_keys, detect_provider, elo_diff, env_info, git_env,
-                                 load_dotenv, overview_html, perf_keys, wandb_env)
+                                 gpu_count, load_dotenv, overview_html, perf_keys, wandb_env)
 
 
 def test_cycle_keys_sections_and_totals():
@@ -98,6 +98,15 @@ def test_provenance_from_env_without_git(monkeypatch):
     monkeypatch.setenv("AZ_GIT_DIRTY", "1")
     e = env_info()
     assert e["commit"] == "abc1234" and e["dirty"] is True
+
+
+def test_gpu_count_counts_physical_gpus():
+    roles = [{"role": "learner", "id": 0, "host": "a", "device": "cuda:0", "gpu": "GPU-1"},
+             {"role": "server", "id": 0, "host": "a", "device": "cuda:0", "gpu": "GPU-1"},     # shares the learner's
+             {"role": "server", "id": 1, "host": "a", "device": "cuda:0", "gpu": "GPU-2"},     # Ray: its own cuda:0
+             {"role": "server", "id": 2, "host": "b", "device": "cuda:0"},                    # no uuid: host and device
+             {"role": "actor", "id": 0, "host": "a"}, {"role": "replay", "id": 0, "host": "a", "device": "cpu"}]
+    assert gpu_count(roles) == 3 and gpu_count(roles[4:]) == 0
 
 
 def test_overview_card_groups_roles():

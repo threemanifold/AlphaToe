@@ -433,21 +433,33 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, tracking: TrackingConfig
                 (out_dir / "metrics.jsonl").write_text("".join(json.dumps(m) + "\n" for m in load_metrics(out_dir)))
             truncate_jsonl(out_dir / "metrics.jsonl", lambda r: r["version"] <= resume.version)
             truncate_jsonl(out_dir / "perf.jsonl", lambda r: r["elapsed"] <= resume.elapsed)
+            # measurements of versions after the checkpoint describe weights the resumed run replaces
+            truncate_jsonl(out_dir / "arena.jsonl", lambda r: r["version"] <= resume.version)
         elif has_run(out_dir):
             if not cfg.fresh:
                 raise FileExistsError(f"{out_dir} already holds a run; set resume=True (--resume) to continue it "
                                       "or fresh=True (--fresh) to start over")
             for name in ("params", "checkpoint", "checkpoint.old", "checkpoint.tmp", "arena"):
                 shutil.rmtree(out_dir / name, ignore_errors=True)
-            for name in ("metrics.json", "metrics.jsonl", "snapshots.jsonl", "arena.jsonl", "perf.jsonl", "roles.jsonl"):
+            for name in ("metrics.json", "metrics.jsonl", "snapshots.jsonl", "arena.jsonl", "perf.jsonl", "roles.jsonl",
+                         "wandb_id.txt"):
                 (out_dir / name).unlink(missing_ok=True)
         (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
     # wall-clock stamps (t_start, t0, t1) align with the children's snapshots; on resume the elapsed
     # time (and max_time) continue from the checkpoint
     t_start = time.time() - (resume.elapsed if resume is not None else 0.0)
-    rt = make_runtime(cfg, game, out_dir / "params" if out_dir else Path(_tmpdir()) / "params", t_start, resume)
-    metrics: list[dict] = load_metrics(out_dir, resume.version) if resume is not None else []
     sinks = ([LocalSink(out_dir, 0 if resume is None else resume.resumes + 1)] if out_dir else []) + list(sinks)
+    if tracking.wandb_project:               # before the runtime: a failed init leaves no children behind
+        from .wandb_sink import WandbSink
+        expected = cfg.learners + cfg.servers + cfg.actors + 1 + (1 if cfg.arena is not None else 0)
+        sinks.append(WandbSink(asdict(cfg), tracking, out_dir, resume, expected_roles=expected))
+    try:
+        rt = make_runtime(cfg, game, out_dir / "params" if out_dir else Path(_tmpdir()) / "params", t_start, resume)
+    except BaseException:
+        for s in sinks:
+            s.close()
+        raise
+    metrics: list[dict] = load_metrics(out_dir, resume.version) if resume is not None else []
     version, step = (resume.version, resume.step) if resume is not None else (0, 0)
     n_roles, next_perf = 0, time.time() + tracking.perf_every
     if verbose:
@@ -455,6 +467,8 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, tracking: TrackingConfig
               f"G{cfg.games} K{cfg.groups}, {cfg.servers} server(s), {cfg.learners} learner(s), ratio {cfg.replay_ratio}, "
               f"window {cfg.window_games} games, publish every {cfg.publish_every} steps"
               + (f", resumed from v{resume.version} (step {resume.step}, {resume.elapsed:.0f}s)" if resume else ""))
+    for s in sinks:
+        s.start(rt.ready)
     with _signals_finish(rt, verbose):
         try:
             while True:

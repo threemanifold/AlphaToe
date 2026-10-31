@@ -7,7 +7,8 @@ moves) on the laptop layout that measured ~320 positions/s (10 actors G48 K2, 2 
 1 learner, slots transport). Output under ``checkpoints/<run>/``: ``params/vNNNNNN.pt`` (every
 published version, loadable by ``PolicyValueNet.load`` and the arena scripts), ``metrics.jsonl``
 (one row per publish cycle: losses, replay, self-play), ``perf.jsonl`` (the probe over the last ``--perf-window`` seconds, every
-``--perf-every``), ``roles.jsonl`` (every process's host and device), ``snapshots.jsonl``, ``config.json``, ``checkpoint/`` (every
+``--perf-every``), ``roles.jsonl`` (every process's host and device), ``snapshots.jsonl``, with ``--wandb PROJECT`` the same
+streams in Weights & Biases (``async_az/wandb_sink.py``; ``wandb_id.txt`` keeps a resumed run in its W&B run), ``config.json``, ``checkpoint/`` (every
 ``--ckpt-every`` versions; the ``checkpoints/`` root follows ``AZ_OUT_DIR`` when set, so on Modal
 the run lands on the volume), ``arena.jsonl`` (the arena child's rows, see ``async_az/arena.py``:
 the newest version vs rollout MCTS, vs ``--arena-reference`` and vs itself ``--arena-self-gap``
@@ -96,6 +97,11 @@ def main(argv=None):
     g = ap.add_argument_group("reporting (not part of the run's config: may change on resume)")
     g.add_argument("--perf-every", type=float, default=30.0, help="seconds between rows of perf.jsonl")
     g.add_argument("--perf-window", type=float, default=60.0, help="the probe window of each perf row, in seconds")
+    g.add_argument("--wandb", default=None, metavar="PROJECT",
+                   help="also log to this W&B project (key: WANDB_API_KEY, or WANDB_* in the repo's .env; none: offline)")
+    g.add_argument("--wandb-entity", default=None)
+    g.add_argument("--wandb-group", default=None, help="default: the game")
+    g.add_argument("--wandb-tags", default="", help="comma list, added to game, arch, provider and runtime")
     ap.add_argument("--resume", action="store_true", help="continue the run in checkpoints/<run> from its checkpoint")
     ap.add_argument("--fresh", action="store_true", help="start over in a used checkpoints/<run>")
     args = ap.parse_args(argv)
@@ -119,7 +125,13 @@ def main(argv=None):
                       games=args.games, groups=args.groups, transport=args.transport, runtime=args.runtime, stateful_node=args.stateful_node, server_node=args.server_node, report_every=5.0,
                       seed=args.seed, out_dir=str(out_dir), resume=args.resume, fresh=args.fresh, arena=arena)
     print(f"run {args.run} -> {out_dir}")
-    train_async(cfg, tracking=TrackingConfig(perf_every=args.perf_every, perf_window=args.perf_window))
+    if args.wandb:
+        from async_az.wandb_sink import load_dotenv
+        load_dotenv()
+    tracking = TrackingConfig(perf_every=args.perf_every, perf_window=args.perf_window, wandb_project=args.wandb,
+                              wandb_entity=args.wandb_entity, wandb_group=args.wandb_group,
+                              wandb_tags=tuple(t for t in args.wandb_tags.split(",") if t))
+    train_async(cfg, tracking=tracking)
 
 
 if __name__ == "__main__":

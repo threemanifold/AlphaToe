@@ -362,6 +362,7 @@ def test_resume_continues_the_run(tmp_path, request, runtime):
         for v in (5, 6):
             f.write(json.dumps({**m1[-1], "version": v}) + "\n")
     ck_elapsed = ck["elapsed"]
+    (run / "arena.jsonl").write_text("".join(json.dumps({"kind": "mcts", "version": v}) + "\n" for v in (2, 4, 6)))
     with open(run / "perf.jsonl", "a") as f:                           # (segment 1 may be too short for rows of its own)
         for e in (ck_elapsed - 0.5, ck_elapsed + 5):                    # one before the checkpoint, one after it
             f.write(json.dumps({"elapsed": e, "version": 4}) + "\n")
@@ -387,6 +388,7 @@ def test_resume_continues_the_run(tmp_path, request, runtime):
     assert ck["version"] == 8 and ck["resumes"] == 1 and ck["controller"]["samples_consumed"] == 80 * 16
     assert (run / "snapshots_to_v4.jsonl").exists() and (run / "snapshots.jsonl").exists()
     assert {s.kind for s in log.snapshots} == {"actor", "server", "replay", "trainer"}
+    assert [r["version"] for r in read_jsonl(run / "arena.jsonl")] == [2, 4]   # v6 was measured on the lost timeline
     perf2 = read_jsonl(run / "perf.jsonl")
     kept = [r for r in perf1 if r["elapsed"] <= ck_elapsed]          # rows after the checkpoint (the crash row) are gone
     assert len(kept) == len(perf1) - 1 and perf2[:len(kept)] == kept and all(r["elapsed"] > ck_elapsed for r in perf2[len(kept):])

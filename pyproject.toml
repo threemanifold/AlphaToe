@@ -20,6 +20,9 @@ infra = [
 ray = [
     "ray>=2.59.0",
 ]
+wandb = [
+    "wandb>=0.26.1",
+]
 
 [project.scripts]
 play = "scripts.play:main"

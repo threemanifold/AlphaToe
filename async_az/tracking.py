@@ -22,7 +22,7 @@ the row equals that post-hoc probe.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -36,11 +36,17 @@ SETTLE = 1.0                         # seconds between a perf window's end and t
 class TrackingConfig:
     perf_every: float = 30.0         # seconds between perf rows
     perf_window: float = 60.0        # each perf row's probe window (ending ``SETTLE`` s before the row)
+    wandb_project: str | None = None # log to this W&B project too (``wandb_sink.py``); None: local files only
+    wandb_entity: str | None = None
+    wandb_group: str | None = None   # default: the game
+    wandb_tags: tuple[str, ...] = field(default_factory=tuple)
 
 
 class Sink:
-    """The driver's report consumer; every method is optional."""
+    """The driver's report consumer; every method is optional. ``start`` gets the publisher's
+    ready record (``describe``, ``n_params``) once the runtime is up."""
 
+    def start(self, info: dict) -> None: ...
     def hello(self, role: dict) -> None: ...
     def cycle(self, row: dict) -> None: ...
     def perf(self, row: dict) -> None: ...

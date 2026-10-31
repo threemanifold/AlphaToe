@@ -16,7 +16,7 @@ from async_az.params import ParameterStore
 from async_az.replay_buffer import ReplayClient, run_replay_process
 from async_az.selfplay import GameRecord, selfplay_game
 from async_az.stats import Reporter, Snapshot, StatsLog
-from async_az.tracking import TrackingConfig
+from async_az.tracking import TrackingConfig, read_jsonl
 from async_az.transport import LocalTransport, wait_until
 from games import make_game
 
@@ -238,7 +238,9 @@ def test_two_ddp_learners_step_in_lockstep_on_the_global_batch(tmp_path, request
     assert sorted(log.ids("trainer")) == [0, 1]
     for rank in (0, 1):                                          # both ranks stepped every step
         assert log.latest("trainer", rank).data["steps"] == 40 and log.latest("trainer", rank).final
-    assert m[-1]["trainer_steps"] == 20 and 0 < m[-1]["ms_per_step"]   # probe: steps per rank over the last cycle
+    from async_az.probe import flatten, probe
+    p = flatten(probe(log, m[-1]["t0"], m[-1]["t1"]))
+    assert p["trainer_steps"] == 20 and 0 < p["ms_per_step"]    # probe: steps per rank over the last cycle
     assert (tmp_path / "run" / "params" / "v000004.pt").exists() and not (tmp_path / "run" / "params" / "v000005.pt").exists()
     assert json.loads((tmp_path / "run" / "checkpoint" / "run.json").read_text())["version"] == 4
     assert net.meta["version"] == 4
@@ -298,7 +300,7 @@ def test_sigterm_finishes_the_cycle_and_checkpoints(tmp_path, request, runtime):
     try:
         t0 = time.time()
         while time.time() - t0 < 90:                      # wait for a few cycles, no checkpoint yet
-            if (run / "metrics.json").exists() and len(json.loads((run / "metrics.json").read_text())) >= 3:
+            if len(read_jsonl(run / "metrics.jsonl")) >= 3:
                 break
             assert proc.poll() is None, "the run died before producing cycles"
             time.sleep(0.2)
@@ -313,13 +315,22 @@ def test_sigterm_finishes_the_cycle_and_checkpoints(tmp_path, request, runtime):
     if runtime == "ray":
         left = ray_procs() - before
         assert not left, f"Ray processes left behind: {left}"
-    m = json.loads((run / "metrics.json").read_text())
+    m = read_jsonl(run / "metrics.jsonl")
     ck = json.loads((run / "checkpoint" / "run.json").read_text())
     assert ck["version"] == m[-1]["version"] and ck["step"] == m[-1]["step"] == 10 * ck["version"]
     assert (run / "checkpoint" / "buffer.pt").exists() and (run / "checkpoint" / "model" / "optimizer.pt").exists()
     assert (run / "params" / f"v{ck['version']:06d}.pt").exists()
     assert int((run / "params" / "latest").read_text()) == ck["version"]
     assert (run / "snapshots.jsonl").exists()
+
+
+def test_load_metrics_reads_an_older_runs_metrics_json(tmp_path):
+    from async_az.async_loop import load_metrics
+    rows = [{"version": v, "elapsed": float(v)} for v in (1, 2, 3)]
+    (tmp_path / "metrics.json").write_text(json.dumps(rows))
+    assert load_metrics(tmp_path) == rows and load_metrics(tmp_path, 2) == rows[:2]
+    (tmp_path / "metrics.jsonl").write_text(json.dumps(rows[0]) + "\n")       # the JSON-lines file wins
+    assert load_metrics(tmp_path) == rows[:1]
 
 
 def _tiny(tmp_path, **kw):
@@ -347,11 +358,14 @@ def test_resume_continues_the_run(tmp_path, request, runtime):
     # the crash: versions 5 and 6 reached the store and the metrics, the checkpoint stayed at 4
     store = ParameterStore(run / "params")
     store.publish(net1, 5, step=50); store.publish(net1, 6, step=60)
-    (run / "metrics.json").write_text(json.dumps(m1 + [{**m1[-1], "version": 5}, {**m1[-1], "version": 6}]))
-    perf1 = [json.loads(line) for line in (run / "perf.jsonl").read_text().splitlines()]
-    with open(run / "perf.jsonl", "a") as f:
-        f.write(json.dumps({**perf1[-1], "elapsed": ck["elapsed"] + 5}) + "\n")   # a perf row after the checkpoint
+    with open(run / "metrics.jsonl", "a") as f:
+        for v in (5, 6):
+            f.write(json.dumps({**m1[-1], "version": v}) + "\n")
     ck_elapsed = ck["elapsed"]
+    with open(run / "perf.jsonl", "a") as f:                           # (segment 1 may be too short for rows of its own)
+        for e in (ck_elapsed - 0.5, ck_elapsed + 5):                    # one before the checkpoint, one after it
+            f.write(json.dumps({"elapsed": e, "version": 4}) + "\n")
+    perf1 = read_jsonl(run / "perf.jsonl")
     with pytest.raises(FileExistsError):
         train_async(_tiny(tmp_path, total_steps=80, runtime=rt), verbose=False)       # a used directory needs resume or fresh
     with pytest.raises(ValueError):
@@ -361,6 +375,7 @@ def test_resume_continues_the_run(tmp_path, request, runtime):
                                 tracking=fast)
     assert [r["version"] for r in m2] == list(range(1, 9)) and m2[4]["step"] == 50 and m2[-1]["step"] == 80
     assert m2[:4] == m1                                                 # the old rows kept, the crash rows dropped
+    assert read_jsonl(run / "metrics.jsonl") == m2
     assert m2[4]["elapsed"] > m1[-1]["elapsed"]                        # elapsed time continues
     assert m2[-1]["samples_consumed"] == 80 * 16                       # the controller counters continued
     assert m2[4]["positions"] >= buffer_positions                      # the window came back before new games
@@ -372,9 +387,9 @@ def test_resume_continues_the_run(tmp_path, request, runtime):
     assert ck["version"] == 8 and ck["resumes"] == 1 and ck["controller"]["samples_consumed"] == 80 * 16
     assert (run / "snapshots_to_v4.jsonl").exists() and (run / "snapshots.jsonl").exists()
     assert {s.kind for s in log.snapshots} == {"actor", "server", "replay", "trainer"}
-    perf2 = [json.loads(line) for line in (run / "perf.jsonl").read_text().splitlines()]
+    perf2 = read_jsonl(run / "perf.jsonl")
     kept = [r for r in perf1 if r["elapsed"] <= ck_elapsed]          # rows after the checkpoint (the crash row) are gone
-    assert kept and perf2[:len(kept)] == kept and all(r["elapsed"] > ck_elapsed for r in perf2[len(kept):])
+    assert len(kept) == len(perf1) - 1 and perf2[:len(kept)] == kept and all(r["elapsed"] > ck_elapsed for r in perf2[len(kept):])
     assert all(b["elapsed"] - a["elapsed"] >= 0.15 for a, b in zip(perf2[len(kept):], perf2[len(kept) + 1:]))   # on the timer
     roles = [json.loads(line) for line in (run / "roles.jsonl").read_text().splitlines()]
     assert {r["segment"] for r in roles} == {0, 1} and sum(r["role"] == "learner" for r in roles) == 2

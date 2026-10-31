@@ -5,8 +5,8 @@ Defaults are the champion's hyperparameters (uttt_9/uttt_10: 3x512 MLP, 400 sims
 replay ratio 15 = passes 0.5 x window 30, window 24 000 games = 1.24 M positions, 6 temperature
 moves) on the laptop layout that measured ~320 positions/s (10 actors G48 K2, 2 CPU servers,
 1 learner, slots transport). Output under ``checkpoints/<run>/``: ``params/vNNNNNN.pt`` (every
-published version, loadable by ``PolicyValueNet.load`` and the arena scripts), ``metrics.json``
-(one row per publish cycle), ``perf.jsonl`` (the probe over the last ``--perf-window`` seconds, every
+published version, loadable by ``PolicyValueNet.load`` and the arena scripts), ``metrics.jsonl``
+(one row per publish cycle: losses, replay, self-play), ``perf.jsonl`` (the probe over the last ``--perf-window`` seconds, every
 ``--perf-every``), ``roles.jsonl`` (every process's host and device), ``snapshots.jsonl``, ``config.json``, ``checkpoint/`` (every
 ``--ckpt-every`` versions; the ``checkpoints/`` root follows ``AZ_OUT_DIR`` when set, so on Modal
 the run lands on the volume), ``arena.jsonl`` (the arena child's rows, see ``async_az/arena.py``:

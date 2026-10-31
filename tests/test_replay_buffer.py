@@ -58,6 +58,28 @@ def test_window_in_games_samples_like_window_in_iterations():
     assert st["sampled_age_max"] <= 2 and buf.games_added == 12
 
 
+def test_selfplay_stats_describe_the_newest_games():
+    from training.buffer import Sample
+    g = make_game("tictactoe")
+    obs, mask = g.encode(g.initial_state()), g.legal_mask(g.initial_state())
+    pol = mask / mask.sum()
+
+    def rec(n, first):                     # n positions, value targets alternating from the first mover's result
+        return GameRecord([Sample(obs, pol, mask, float(first * (-1) ** i)) for i in range(n)], first,
+                          np.zeros(n, np.int64), 0, 0)
+
+    buf = GameReplayBuffer(g, window=10, augment=False)
+    assert buf.selfplay_stats() == {}
+    for n, first in ((5, 1), (7, -1), (9, 0), (6, 1)):
+        buf.add_game(rec(n, first))
+    d = buf.selfplay_stats()
+    assert d["selfplay_games"] == 4 and d["selfplay_length"] == 6.75
+    assert (d["selfplay_first_win"], d["selfplay_draw"], d["selfplay_first_loss"]) == (0.5, 0.25, 0.25)
+    d = buf.selfplay_stats(recent=2)                      # only the newest two
+    assert d["selfplay_length"] == 7.5 and d["selfplay_first_win"] == 0.5 and d["selfplay_draw"] == 0.5
+    assert buf.lag_stats(0)["selfplay_games"] == 4
+
+
 def test_state_round_trip_keeps_versions():
     g, net = _setup()
     buf = GameReplayBuffer(g, window=5)

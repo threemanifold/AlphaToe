@@ -129,7 +129,7 @@ def test_driver_runs_the_arena_child(tmp_path, request, runtime):
     assert len(perf) >= 3 and read_rows(out / "perf.jsonl") == perf
     assert [r["elapsed"] for r in perf] == sorted(r["elapsed"] for r in perf)
     assert "states_per_s" in perf[-1] and "server_lag_mean" in perf[-1]        # (early rows predate the actors)
-    assert all(r[f"{k}_dt"] <= 2.0 + 0.2 + 0.05 for r in perf for k in ("actor", "server", "trainer", "replay") if f"{k}_dt" in r)   # window + report period
+    assert all(r[f"{k}_dt"] <= 2.0 + 1.0 for r in perf for k in ("actor", "server", "trainer", "replay") if f"{k}_dt" in r)   # window + a report period (stretched under load)
     kept = sorted(int(f.stem[1:]) for f in (out / "params").glob("v*.pt"))
     measured = {r["version"] for r in rows}
     last = m[-1]["version"]

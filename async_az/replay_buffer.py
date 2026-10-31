@@ -38,6 +38,7 @@ from .stats import Reporter, Stats, hello
 
 
 INGEST_BATCH = 256     # games taken from the ingest queue per drain before the learners are served again
+SELFPLAY_RECENT = 500  # the newest games of the window that the self-play statistics describe
 
 class GameReplayBuffer(ReplayBuffer):
     def __init__(self, game: Game, window: int, augment: bool = True):
@@ -87,7 +88,19 @@ class GameReplayBuffer(ReplayBuffer):
         if s is not None and len(s):
             age = current_version - s
             d.update(sampled_age_mean=float(age.mean()), sampled_age_max=int(age.max()))
+        d.update(self.selfplay_stats())
         return d
+
+    def selfplay_stats(self, recent: int = SELFPLAY_RECENT) -> dict:
+        """Length and first-player result of the newest ``recent`` games in the window. A game is one
+        block whose first value target is the outcome from the first mover's view."""
+        blocks = list(self._blocks)[-recent:]
+        if not blocks:
+            return {}
+        z = np.array([float(b[3][0]) for b in blocks])
+        return {"selfplay_games": len(blocks), "selfplay_length": float(np.mean([len(b[3]) for b in blocks])),
+                "selfplay_first_win": float(np.mean(z > 0)), "selfplay_draw": float(np.mean(z == 0)),
+                "selfplay_first_loss": float(np.mean(z < 0))}
 
     # ---------------------------------------------------------------- persistence
     def state(self) -> dict:

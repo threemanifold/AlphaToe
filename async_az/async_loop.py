@@ -45,10 +45,9 @@ from .controller import ControllerConfig
 from .inference import run_server_process
 from .learner import run_learner_process
 from .params import ParameterStore
-from .probe import flatten, probe
 from .replay_buffer import run_replay_process
 from .stats import Snapshot, StatsLog
-from .tracking import LocalSink, Sink, TrackingConfig, perf_row, truncate_jsonl
+from .tracking import SETTLE, LocalSink, Sink, TrackingConfig, perf_row, read_jsonl, truncate_jsonl
 from .payload import Payload
 from .transport import make_transport
 
@@ -178,17 +177,22 @@ def load_resume(out_dir: Path, cfg: AsyncConfig) -> Resume:
         raise ValueError(f"cannot resume {out_dir}: {bad} differ from the saved run "
                          f"({ {k: saved.get(k) for k in bad} })")
     version = int(run["version"])
-    metrics = load_metrics(out_dir, version)
-    elapsed = float(run.get("elapsed", metrics[-1]["elapsed"] if metrics else 0.0))
+    elapsed = float(run["elapsed"]) if "elapsed" in run else \
+        max((m["elapsed"] for m in load_metrics(out_dir, version)), default=0.0)
     return Resume(ck, version, int(run["step"]), dict(run.get("controller", {})), elapsed, int(run.get("resumes", 0)))
 
 
-def load_metrics(out_dir: Path, up_to_version: int) -> list[dict]:
-    """The metrics rows of a run up to ``up_to_version`` (rows after the checkpoint belong to the
-    versions the store forgets on resume)."""
-    if not (out_dir / "metrics.json").exists():
+def load_metrics(out_dir: Path, up_to_version: int | None = None) -> list[dict]:
+    """The rows of ``metrics.jsonl`` (one per published version), up to ``up_to_version`` if given
+    (rows after the checkpoint belong to the versions the store forgets on resume). A run from
+    before the JSON-lines file has its ``metrics.json`` read instead."""
+    if (out_dir / "metrics.jsonl").exists():
+        rows = read_jsonl(out_dir / "metrics.jsonl")
+    elif (out_dir / "metrics.json").exists():
+        rows = json.loads((out_dir / "metrics.json").read_text())
+    else:
         return []
-    return [m for m in json.loads((out_dir / "metrics.json").read_text()) if m["version"] <= up_to_version]
+    return [m for m in rows if up_to_version is None or m["version"] <= up_to_version]
 
 
 def has_run(out_dir: Path) -> bool:
@@ -425,6 +429,9 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, tracking: TrackingConfig
             resume = load_resume(out_dir, cfg)
             if (out_dir / "snapshots.jsonl").exists():      # the previous segment's log, set aside
                 os.replace(out_dir / "snapshots.jsonl", out_dir / f"snapshots_to_v{resume.version}.jsonl")
+            if not (out_dir / "metrics.jsonl").exists() and (out_dir / "metrics.json").exists():   # an older run
+                (out_dir / "metrics.jsonl").write_text("".join(json.dumps(m) + "\n" for m in load_metrics(out_dir)))
+            truncate_jsonl(out_dir / "metrics.jsonl", lambda r: r["version"] <= resume.version)
             truncate_jsonl(out_dir / "perf.jsonl", lambda r: r["elapsed"] <= resume.elapsed)
         elif has_run(out_dir):
             if not cfg.fresh:
@@ -432,7 +439,7 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, tracking: TrackingConfig
                                       "or fresh=True (--fresh) to start over")
             for name in ("params", "checkpoint", "checkpoint.old", "checkpoint.tmp", "arena"):
                 shutil.rmtree(out_dir / name, ignore_errors=True)
-            for name in ("metrics.json", "snapshots.jsonl", "arena.jsonl", "perf.jsonl", "roles.jsonl"):
+            for name in ("metrics.json", "metrics.jsonl", "snapshots.jsonl", "arena.jsonl", "perf.jsonl", "roles.jsonl"):
                 (out_dir / name).unlink(missing_ok=True)
         (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
     # wall-clock stamps (t_start, t0, t1) align with the children's snapshots; on resume the elapsed
@@ -460,10 +467,12 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, tracking: TrackingConfig
                     next_perf += tracking.perf_every
                     if next_perf <= now:             # fell behind (a long stall): skip the missed rows
                         next_perf = now + tracking.perf_every
-                    row = perf_row(rt.log, now, tracking.perf_window, t_start, version, step)
+                    row = perf_row(rt.log, now - SETTLE, tracking.perf_window, t_start, version, step)
                     if row is not None:
                         for s in sinks:
                             s.perf(row)
+                        if verbose:
+                            print(_perf_line(row), flush=True)
                 try:
                     kind, _rank, c = rt.events.get(timeout=1.0)
                 except queue.Empty:
@@ -480,18 +489,15 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, tracking: TrackingConfig
                 t0, t1, info, version, step = c["t0"], c["t1"], c["info"], c["version"], c["step"]
                 m = {"version": c["version"], "step": c["step"], "elapsed": t1 - t_start, "t0": t0, "t1": t1,
                      **{k: c["losses"][k] for k in ("loss_policy", "loss_value", "loss")},
-                     **{k: v for k, v in info.items() if isinstance(v, (int, float))},
-                     **flatten(probe(rt.log, t0, t1))}
+                     **{k: v for k, v in info.items() if isinstance(v, (int, float))}}
                 metrics.append(m)
-                if out_dir:
-                    (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=1))
                 if verbose:
                     print(f"v{m['version']:4d} step {m['step']:6d} {m['elapsed']:6.0f}s  loss p {m['loss_policy']:.3f} v {m['loss_value']:.3f}  "
                           f"buf {m.get('positions', 0):6d}  owed {m.get('samples_owed', 0):8.0f}  "
-                          f"age {m.get('sampled_age_mean', 0):4.1f}  trainer idle {m.get('trainer_idle', 0):.0%}  "
-                          f"{m.get('states_per_s', 0):6.0f} states/s {m.get('games_per_s', 0):5.2f} games/s  "
-                          f"actor idle {m.get('actor_idle', 0):.0%}  server idle {m.get('server_idle', 0):.0%}  "
-                          f"bottleneck {m.get('bottleneck')}", flush=True)
+                          f"age {m.get('sampled_age_mean', 0):4.1f}  ratio {m['samples_consumed'] / max(m['positions_generated'], 1):5.2f}  "
+                          f"games {m.get('games_added', 0):7d}  length {m.get('selfplay_length', 0):5.1f}  "
+                          f"first W/D/L {m.get('selfplay_first_win', 0):.2f}/{m.get('selfplay_draw', 0):.2f}/"
+                          f"{m.get('selfplay_first_loss', 0):.2f}", flush=True)
                 for s in sinks:
                     s.cycle(m)
                 if c["final"]:
@@ -504,6 +510,14 @@ def train_async(cfg: AsyncConfig, verbose: bool = True, tracking: TrackingConfig
             for s in sinks:
                 s.close()
     return net, metrics, rt.log
+
+
+def _perf_line(r: dict) -> str:
+    return (f"perf {r['elapsed']:6.0f}s  {r.get('states_per_s', 0):7.0f} states/s  {r.get('positions_per_s', 0):6.1f} pos/s  "
+            f"{r.get('games_per_s', 0):5.2f} games/s  {r.get('steps_per_s', 0):5.2f} steps/s  "
+            f"idle actor {r.get('actor_idle', 0):.0%} server {r.get('server_idle', 0):.0%} "
+            f"trainer {r.get('trainer_idle', 0):.0%}  server lag {r.get('server_lag_mean', 0):.2f}  "
+            f"bottleneck {r.get('bottleneck')}")
 
 
 RUNTIMES = ("mp", "ray")             # processes on this machine; Ray actors (``ray_runtime.py``)

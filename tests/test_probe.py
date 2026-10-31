@@ -2,6 +2,7 @@
 import math
 
 from async_az.async_loop import AsyncConfig, train_async
+from async_az.tracking import TrackingConfig
 from async_az.probe import flatten, format_probe, probe
 from async_az.stats import Snapshot, StatsLog
 
@@ -75,18 +76,23 @@ def test_probe_skips_processes_without_both_edges():
     assert p.kinds["actor"].n == 2                       # actor 2 has no snapshot at or before t0
 
 
-def test_read_mode_equals_live_metrics_and_trainer_reports_on_the_timer(tmp_path):
+def test_read_mode_equals_live_perf_rows_and_trainer_reports_on_the_timer(tmp_path):
+    from async_az.tracking import read_jsonl
     cfg = AsyncConfig(game="tictactoe", n_simulations=10, hidden=16, n_layers=1, batch_size=16, window_games=60,
-                      replay_ratio=2.0, min_positions=50, publish_every=10, total_steps=60, actors=2, servers=1,
+                      replay_ratio=2.0, min_positions=50, publish_every=10, max_time=6, actors=2, servers=1,
                       games=4, groups=2, report_every=0.1, out_dir=str(tmp_path / "run"), ckpt_every=3)
-    _, m, log = train_async(cfg, verbose=False)
+    _, m, log = train_async(cfg, verbose=False, tracking=TrackingConfig(perf_every=0.5, perf_window=1.0))
     assert len(log.of("trainer")) > len(m) + 1              # timer snapshots, not only the per-version ones
+    assert "states_per_s" not in m[-1] and "selfplay_length" in m[-1]      # version rows carry no probe
     saved = StatsLog.load(tmp_path / "run" / "snapshots.jsonl")
-    row = m[-1]
-    f = flatten(probe(saved, row["t0"], row["t1"]))
-    for k, v in f.items():
-        if isinstance(v, float):
-            assert math.isclose(row[k], v, rel_tol=1e-9, abs_tol=1e-12), k
-        else:
-            assert row[k] == v, k
-    assert row["trainer_steps"] == 10 and row["bottleneck"] in {"actor", "server", "trainer", "replay"}
+    rows = read_jsonl(tmp_path / "run" / "perf.jsonl")
+    assert len(rows) >= 3
+    for row in rows:                                         # the live rows equal a post-hoc probe of the saved log
+        f = flatten(probe(saved, row["t0"], row["t1"]))
+        assert set(f) <= set(row)
+        for k, v in f.items():
+            if isinstance(v, float):
+                assert math.isclose(row[k], v, rel_tol=1e-9, abs_tol=1e-12), k
+            else:
+                assert row[k] == v, k
+    assert rows[-1]["bottleneck"] in {"actor", "server", "trainer", "replay"}

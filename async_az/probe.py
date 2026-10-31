@@ -28,7 +28,8 @@ ORDER = ("actor", "server", "trainer", "replay")      # report order
 # a counter; the replay buffer's ``positions`` is its current size)
 GAUGES = {"replay": {"positions", "games", "samples_owed", "trainer_version", "generation_blocked", "pending",
                      "window_age_mean", "window_age_max", "window_version_min", "window_version_max",
-                     "sampled_age_mean", "sampled_age_max"},
+                     "sampled_age_mean", "sampled_age_max", "selfplay_games", "selfplay_length",
+                     "selfplay_first_win", "selfplay_draw", "selfplay_first_loss"},
           "server": {"version", "lag"}, "trainer": {"version"}}
 
 

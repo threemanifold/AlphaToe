@@ -71,12 +71,14 @@ def _dependencies() -> list[str]:
 
 def _secrets() -> list[modal.Secret]:
     """W&B's key (environment or the repo's ``.env``) and the checkout's commit, as one secret built
-    at launch: the container has neither ``.env`` nor ``.git``. Locally only, like ``_dependencies``."""
+    at launch: the container has neither ``.env`` nor ``.git``. Always exactly one secret: the container
+    re-imports this module and matches a function's objects to the launch's by position, so the
+    count must not depend on where it runs (the contents may: the container's placeholder is
+    replaced by the launched secret)."""
     if not modal.is_local():
-        return []
+        return [modal.Secret.from_dict({})]
     from async_az.wandb_sink import git_env, wandb_env
-    env = {**wandb_env(), **git_env()}
-    return [modal.Secret.from_dict(env)] if env else []
+    return [modal.Secret.from_dict({**wandb_env(), **git_env()})]
 
 
 app = modal.App("alphazero")

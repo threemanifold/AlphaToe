@@ -27,6 +27,12 @@ W&B run; the versions between the checkpoint and the crash are logged again with
 account by support). ``fresh`` starts a new W&B run.
 
 Logging never stops training: an error disables the sink with one warning.
+
+Providers: the key comes from the environment, or locally from the repo's ``.env`` (only its
+``WANDB_*`` lines). Each launcher forwards it, with the ``AZ_GIT_*`` provenance where the source
+travels without ``.git``: ``infra/modal_app.py`` as a Modal secret, ``infra/runpod_pod.py`` in a
+file the job sources, SkyPilot with ``--secret WANDB_API_KEY``. ``WANDB_DIR`` moves W&B's local
+files out of the run directory (a bucket mount is a poor place for its append-only log).
 """
 from __future__ import annotations
 
@@ -150,12 +156,23 @@ def _git(*args: str) -> str | None:
         return None
 
 
+def git_env() -> dict[str, str]:
+    """The checkout's commit, branch and dirty flag as ``AZ_GIT_*`` variables, for a launcher to
+    forward: Modal and SkyPilot ship the source without ``.git``."""
+    sha = _git("rev-parse", "--short", "HEAD")
+    if sha is None:
+        return {}
+    dirty = _git("status", "--porcelain", "--untracked-files=no")
+    return {"AZ_GIT_COMMIT": sha, "AZ_GIT_BRANCH": _git("rev-parse", "--abbrev-ref", "HEAD") or "",
+            "AZ_GIT_DIRTY": "1" if dirty else "0"}
+
+
 def env_info() -> dict:
     import torch
-    sha = _git("rev-parse", "--short", "HEAD")
-    dirty = _git("status", "--porcelain", "--untracked-files=no")
-    return {"provider": detect_provider(), "host": socket.gethostname(), "commit": sha,
-            "dirty": bool(dirty) if dirty is not None else None, "branch": _git("rev-parse", "--abbrev-ref", "HEAD"),
+    git = git_env() or {k: v for k, v in os.environ.items() if k.startswith("AZ_GIT_")}
+    dirty = git.get("AZ_GIT_DIRTY")
+    return {"provider": detect_provider(), "host": socket.gethostname(), "commit": git.get("AZ_GIT_COMMIT") or None,
+            "dirty": dirty == "1" if dirty else None, "branch": git.get("AZ_GIT_BRANCH") or None,
             "python": platform.python_version(), "torch": torch.__version__, "cuda": torch.version.cuda,
             "platform": platform.platform(terse=True)}
 
@@ -169,6 +186,13 @@ def load_dotenv(path: Path = ROOT / ".env", prefix: str = "WANDB_") -> None:
         k, sep, v = line.strip().partition("=")
         if sep and k.strip().startswith(prefix) and not k.strip().startswith("#"):
             os.environ.setdefault(k.strip(), v.strip().strip("'\""))
+
+
+def wandb_env() -> dict[str, str]:
+    """The ``WANDB_*`` variables a launcher forwards to a remote run: the environment's, then the
+    local ``.env``'s (never the rest of ``.env``)."""
+    load_dotenv()
+    return {k: v for k, v in os.environ.items() if k.startswith("WANDB_") and v}
 
 
 def has_api_key() -> bool:
@@ -286,7 +310,7 @@ class WandbSink:
                       tags=sorted({t for t in tags if t}), job_type="train", allow_val_change=True,
                       config={**cfg, "env": self.env, "tracking": {k: v for k, v in vars(tracking).items()
                                                                    if not k.startswith("wandb")}},
-                      dir=str(self.out_dir) if self.out_dir else None,
+                      dir=os.environ.get("WANDB_DIR") or (str(self.out_dir) if self.out_dir else None),
                       settings=wandb.Settings(init_timeout=120, quiet=True))
         try:
             self.run = wandb.init(mode=mode, **kwargs)

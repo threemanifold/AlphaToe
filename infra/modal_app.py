@@ -13,6 +13,10 @@ plots are written -> the persistent volume) and ``AZ_WORKERS`` (how many cores t
 container was given). Dependencies are read from pyproject.toml at image-build time;
 the source packages are mounted on every run, so code changes need no rebuild.
 
+W&B (``--wandb PROJECT`` on ``scripts.train_async``): the key in the local environment or the repo's
+``.env`` reaches the container as a secret built at launch, with the commit (the container has no
+``.git``); without a key the run logs offline under its run directory on the volume.
+
 Resources are set with environment variables on the *local* side at launch time:
     MODAL_CPU=32 MODAL_MEM_GB=16 MODAL_TIMEOUT_H=12 uv run modal run --detach infra/modal_app.py --cmd "..."
 
@@ -45,7 +49,7 @@ import modal
 REPO = Path(__file__).resolve().parent.parent
 PACKAGES = ["games", "agents", "training", "scripts", "analysis", "async_az"]
 SKIP_DEPS = {"pygame"}                       # GUI only; nothing headless imports it
-EXTRAS = ["ray"]                             # optional-dependency groups installed too (the Ray runtime)
+EXTRAS = ["ray", "wandb"]                    # optional-dependency groups installed too (Ray runtime, W&B)
 CPU_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"   # avoid the multi-GB CUDA wheel
 
 CPU = float(os.environ.get("MODAL_CPU", 32))
@@ -63,6 +67,16 @@ def _dependencies() -> list[str]:
     project = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]
     deps = project["dependencies"] + [d for g in EXTRAS for d in project["optional-dependencies"][g]]
     return [d for d in deps if d.split(">")[0].split("=")[0].split("<")[0].strip() not in SKIP_DEPS]
+
+
+def _secrets() -> list[modal.Secret]:
+    """W&B's key (environment or the repo's ``.env``) and the checkout's commit, as one secret built
+    at launch: the container has neither ``.env`` nor ``.git``. Locally only, like ``_dependencies``."""
+    if not modal.is_local():
+        return []
+    from async_az.wandb_sink import git_env, wandb_env
+    env = {**wandb_env(), **git_env()}
+    return [modal.Secret.from_dict(env)] if env else []
 
 
 app = modal.App("alphazero")
@@ -107,13 +121,15 @@ def _run(cmd: str) -> int:
     return proc.returncode
 
 
-@app.function(image=image, volumes={VOLUME_PATH: volume}, cpu=CPU, memory=MEM_MB, timeout=TIMEOUT_S)
+@app.function(image=image, volumes={VOLUME_PATH: volume}, cpu=CPU, memory=MEM_MB, timeout=TIMEOUT_S,
+              secrets=_secrets())
 def run(cmd: str) -> int:
     """``cmd`` = "<module> <args...>", executed as ``python -m``. Returns the exit code."""
     return _run(cmd)
 
 
-@app.function(image=gpu_image, gpu=GPU, volumes={VOLUME_PATH: volume}, cpu=CPU, memory=MEM_MB, timeout=TIMEOUT_S)
+@app.function(image=gpu_image, gpu=GPU, volumes={VOLUME_PATH: volume}, cpu=CPU, memory=MEM_MB, timeout=TIMEOUT_S,
+              secrets=_secrets())
 def run_gpu(cmd: str) -> int:
     """The same on a GPU container (``MODAL_GPU``); the command picks the devices per process."""
     import subprocess as sp

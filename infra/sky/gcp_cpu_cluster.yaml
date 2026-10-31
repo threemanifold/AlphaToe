@@ -1,6 +1,8 @@
 # Ray step 9, part 2: several CPU-only GCP nodes with the run directory on a bucket (shared storage).
 #
 #   uv run sky launch -y -c az-cpu -i 10 --down infra/sky/gcp_cpu_cluster.yaml --env RUN=cpu_1 --env ARGS="--max-time 240 ..."
+#   W&B: add `--wandb PROJECT` to ARGS and --secret WANDB_API_KEY --env AZ_GIT_COMMIT=$(git rev-parse --short HEAD) to the launch
+#   (the key from the local environment: `set -a; . ./.env; set +a` first if it lives in .env)
 #   uv run sky logs az-cpu          uv run sky down -y az-cpu
 #   gcloud storage ls gs://gradient-483819-az-runs/checkpoints/cpu_1/        # results live on the bucket
 #
@@ -23,7 +25,10 @@ file_mounts:
     source: gs://gradient-483819-az-runs
     mode: MOUNT_CACHED
 workdir: .
+secrets:
+  WANDB_API_KEY: ""          # --secret WANDB_API_KEY (from the local environment); empty: W&B offline
 envs:
+  AZ_GIT_COMMIT: ""          # --env AZ_GIT_COMMIT=$(git rev-parse --short HEAD): .git is not synced
   RUN: cpu_test
   ARGS: "--max-time 240"
   HEAD_SLOTS: "4"            # learner 1 + replay 1 + arena workers 2
@@ -32,10 +37,12 @@ envs:
 setup: |
   command -v uv >/dev/null || (curl -LsSf https://astral.sh/uv/install.sh | sh)
   export PATH="$HOME/.local/bin:$PATH"
-  uv sync --no-dev --extra ray 2>&1 | tail -2
+  uv sync --no-dev --extra ray --extra wandb 2>&1 | tail -2
   uv run python -c "import torch, ray; print('torch', torch.__version__, 'ray', ray.__version__)"
 run: |
   export PATH="$HOME/.local/bin:$PATH" PYTHONUNBUFFERED=1 RAY_ENABLE_UV_RUN_RUNTIME_ENV=0 AZ_OUT_DIR=/workspace/out
+  export WANDB_DIR=/tmp/az_wandb      # W&B's own files off the bucket mount (the logs artifact still uploads)
+  mkdir -p $WANDB_DIR
   HEAD_IP=$(echo "$SKYPILOT_NODE_IPS" | head -n1)
   echo "node $SKYPILOT_NODE_RANK: $(hostname) cpus $(getconf _NPROCESSORS_ONLN); mount: $(df -h /workspace/out | tail -1)"
   if [ "$SKYPILOT_NODE_RANK" = "0" ]; then

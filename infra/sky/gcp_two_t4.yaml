@@ -1,6 +1,8 @@
 # Ray step 9, first cluster: two identical GCP nodes (1 T4 each), the async launcher on Ray across them.
 #
 #   uv run sky launch -y -c az-gcp infra/sky/gcp_two_t4.yaml --env RUN=gcp_1 --env ARGS="--max-time 240 ..."
+#   W&B: add `--wandb PROJECT` to ARGS and --secret WANDB_API_KEY --env AZ_GIT_COMMIT=$(git rev-parse --short HEAD) to the launch
+#   (the key from the local environment: `set -a; . ./.env; set +a` first if it lives in .env)
 #   uv run sky logs az-gcp          uv run sky down -y az-gcp
 #   rsync -az az-gcp:~/sky_workdir/checkpoints/gcp_1 ./checkpoints/        # results (no shared storage yet)
 #
@@ -19,7 +21,10 @@ resources:
   disk_size: 100           # the region's SSD_TOTAL_GB quota is 500 GB; SkyPilot's default 256 GB x 2 nodes exceeded it
   use_spot: true           # the project's T4 quota in europe-west4: 1 on demand, 2 preemptible
 workdir: .
+secrets:
+  WANDB_API_KEY: ""          # --secret WANDB_API_KEY (from the local environment); empty: W&B offline
 envs:
+  AZ_GIT_COMMIT: ""          # --env AZ_GIT_COMMIT=$(git rev-parse --short HEAD): .git is not synced
   RUN: gcp_test
   ARGS: "--max-time 240"
   HEAD_SLOTS: "5"            # learner 1 + replay 1 + server 1 + arena workers 2
@@ -27,7 +32,7 @@ envs:
 setup: |
   command -v uv >/dev/null || (curl -LsSf https://astral.sh/uv/install.sh | sh)
   export PATH="$HOME/.local/bin:$PATH"
-  uv sync --no-dev --extra ray 2>&1 | tail -2
+  uv sync --no-dev --extra ray --extra wandb 2>&1 | tail -2
   uv run python -c "import torch, ray; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), 'ray', ray.__version__)"
 run: |
   export PATH="$HOME/.local/bin:$PATH" PYTHONUNBUFFERED=1 RAY_ENABLE_UV_RUN_RUNTIME_ENV=0

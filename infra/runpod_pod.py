@@ -13,6 +13,10 @@ bill until then: always ``down``, and ``status`` confirms nothing is left.
     uv run python infra/runpod_pod.py down                                # terminate (and list what remains)
     uv run python infra/runpod_pod.py status                              # pods, spend per hour, balance
 
+W&B: ``run`` writes the ``WANDB_*`` variables (environment, then the repo's ``.env``) to a root-only
+file on the pod that the job sources; ``.env`` itself is never copied. The tarball carries ``.git``,
+so the run records its commit.
+
 The API key comes from ``~/.runpod/config.toml`` (as the runpod CLI writes it), the SSH key is
 ``~/.ssh/id_ed25519.pub``, and the pod's id and address live in ``infra/.pod.json``.
 """
@@ -21,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -32,7 +37,8 @@ ROOT = Path(__file__).resolve().parent.parent
 STATE = Path(__file__).with_name(".pod.json")
 IMAGE = "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04"
 REMOTE = "/root/az"
-EXCLUDE = (".venv", "checkpoints", "__pycache__", "*.pyc", ".pytest_cache", "infra/.pod.json")
+EXCLUDE = (".venv", "checkpoints", "__pycache__", "*.pyc", ".pytest_cache", "infra/.pod.json", ".env")   # .env: keys stay home
+ENV_FILE = "/root/.az_env"                   # the job's secrets (W&B), written by `run`, readable by root only
 
 
 def _key() -> str:
@@ -95,16 +101,26 @@ def cmd_sync(a) -> None:
                            env={"COPYFILE_DISABLE": "1", "PATH": "/usr/bin:/bin"})
     ssh(f"mkdir -p {REMOTE} && tar xzf - -C {REMOTE} 2>/dev/null", stdin=tar.stdout)
     tar.wait()
-    ssh(f"cd {REMOTE} && (command -v uv >/dev/null || pip install -q uv) && uv sync {a.sync_args} 2>&1 | tail -1 && "
+    ssh(f"cd {REMOTE} && (command -v uv >/dev/null || pip install -q uv) && uv sync --extra wandb {a.sync_args} 2>&1 | tail -1 && "
         "uv run python -c \"import torch; print('torch', torch.__version__, 'cuda', torch.cuda.device_count(), 'GPUs')\" && "
         "echo cpu quota: $(awk '{print $1/100000}' /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null || "
         "awk '{print $1/$2}' /sys/fs/cgroup/cpu.max)")
 
 
+def push_env() -> None:
+    """The ``WANDB_*`` variables (environment, then the local ``.env``) into ``ENV_FILE`` over SSH's
+    stdin: never on a command line, where ``ps`` would show them."""
+    from async_az.wandb_sink import wandb_env
+    lines = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in wandb_env().items())
+    subprocess.run([*_ssh_args(_state()), f"umask 077 && cat > {ENV_FILE}"], input=lines.encode(), check=True)
+
+
 def cmd_run(a) -> None:
+    push_env()
     # only the job goes to the background (not a `cd && job` list, whose subshell would keep the
     # SSH channel open), in its own session with every stream redirected
-    ssh(f"cd {REMOTE} || exit 1; setsid nohup bash -c {json.dumps(a.command)} > run.log 2>&1 < /dev/null & echo started")
+    ssh(f"cd {REMOTE} || exit 1; . {ENV_FILE}; "
+        f"setsid nohup bash -c {json.dumps(a.command)} > run.log 2>&1 < /dev/null & echo started")
 
 
 def cmd_logs(a) -> None:

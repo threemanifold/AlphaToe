@@ -7,8 +7,9 @@ import math
 
 import pytest
 
-from async_az.wandb_sink import (_role_rows, arena_keys, cycle_keys, detect_provider, elo_diff, load_dotenv,
-                                 overview_html, perf_keys)
+from async_az import wandb_sink
+from async_az.wandb_sink import (_role_rows, arena_keys, cycle_keys, detect_provider, elo_diff, env_info, git_env,
+                                 load_dotenv, overview_html, perf_keys, wandb_env)
 
 
 def test_cycle_keys_sections_and_totals():
@@ -71,6 +72,32 @@ def test_load_dotenv_exports_only_unset_wandb_keys(tmp_path, monkeypatch):
     import os
     assert os.environ["WANDB_API_KEY"] == "abc" and os.environ["WANDB_ENTITY"] == "kept"
     assert "OTHER_SECRET" not in os.environ and "WANDB_X" not in os.environ
+
+
+def test_wandb_env_forwards_only_set_wandb_keys(tmp_path, monkeypatch):
+    for k in [k for k in __import__("os").environ if k.startswith("WANDB_")]:
+        monkeypatch.delenv(k)
+    monkeypatch.setenv("WANDB_ENTITY", "")                       # empty: not forwarded
+    env = tmp_path / ".env"
+    env.write_text("RUNPOD_API_KEY=no\nWANDB_API_KEY=k\n")
+    monkeypatch.setattr(wandb_sink, "load_dotenv", lambda: load_dotenv(env))
+    assert wandb_env() == {"WANDB_API_KEY": "k"}
+
+
+def test_provenance_from_env_without_git(monkeypatch):
+    assert git_env()["AZ_GIT_COMMIT"]                            # this checkout
+    monkeypatch.setattr(wandb_sink, "_git", lambda *a: None)    # Modal, SkyPilot: no .git
+    for k in ("AZ_GIT_COMMIT", "AZ_GIT_BRANCH", "AZ_GIT_DIRTY"):
+        monkeypatch.delenv(k, raising=False)
+    assert git_env() == {}
+    e = env_info()
+    assert e["commit"] is None and e["dirty"] is None and e["branch"] is None
+    monkeypatch.setenv("AZ_GIT_COMMIT", "")                      # the SkyPilot default when not passed
+    assert env_info()["commit"] is None
+    monkeypatch.setenv("AZ_GIT_COMMIT", "abc1234")
+    monkeypatch.setenv("AZ_GIT_DIRTY", "1")
+    e = env_info()
+    assert e["commit"] == "abc1234" and e["dirty"] is True
 
 
 def test_overview_card_groups_roles():

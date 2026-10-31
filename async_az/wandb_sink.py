@@ -22,7 +22,9 @@ comparing runs.
 
 Resume: the run id is kept in ``<run>/wandb_id.txt`` and the resumed segment continues the same
 W&B run; the versions between the checkpoint and the crash are logged again with the same
-``step``, so their points overlap. ``fresh`` starts a new W&B run.
+``step``: both timelines are kept in the history, but a chart draws one line through their mean
+(rewind, ``resume_from``, would drop the dead one; it is a W&B preview feature, enabled per
+account by support). ``fresh`` starts a new W&B run.
 
 Logging never stops training: an error disables the sink with one warning.
 """

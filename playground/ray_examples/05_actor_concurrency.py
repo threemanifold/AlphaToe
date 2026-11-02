@@ -185,25 +185,21 @@ def ex_2_threaded_counter_needs_a_lock():
 
 def ex_3_actor_pool_unordered():
     """Use ActorPool.map_unordered and check results come back fastest-first."""
-    raise NotImplementedError
-
     @ray.remote
     class Napper:
         def nap(self, s):
             time.sleep(s)
             return s
 
-    pool = ...  # 4 Nappers
+    pool = ActorPool([Napper.remote() for _ in range(4)])  # 4 Nappers
     durations = [0.8, 0.2, 0.6, 0.4]
-    out = list(...)  # pool.map_unordered over durations
+    out = list(pool.map_unordered(lambda actor, duration: actor.nap.remote(duration), durations))  # pool.map_unordered over durations
 
     check(out == sorted(durations), f"got {out}")
 
 
 def ex_4_rendezvous():
     """An async Barrier actor: wait(n) returns only once n callers are waiting."""
-    raise NotImplementedError
-
     @ray.remote
     class Barrier:
         def __init__(self, parties):
@@ -212,7 +208,12 @@ def ex_4_rendezvous():
             self.event = asyncio.Event()
 
         async def wait(self):
-            ...  # count this arrival; the last one sets the event; everyone awaits it
+            # count this arrival; the last one sets the event; everyone awaits it
+            self.arrived += 1
+            if self.arrived == self.parties:
+                self.event.set()
+            else:
+                await self.event.wait()
             return self.arrived
 
     b = Barrier.remote(3)

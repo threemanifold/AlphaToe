@@ -47,12 +47,15 @@ def run_one(cfg: AsyncConfig, warmup: float, window: float) -> dict:
     p = probe(log, t_start + warmup, t_start + warmup + window)
     if not p.kinds:
         raise RuntimeError("no snapshots in the window; lengthen --warmup/--window")
-    print(f"G={cfg.games} K={cfg.groups} A={cfg.actors} S={cfg.servers} mlp {cfg.n_layers}x{cfg.hidden}")
+    net = f"mlp {cfg.n_layers}x{cfg.hidden}" if cfg.arch == "mlp" else f"{cfg.arch} {cfg.n_layers}x{cfg.channels}ch {cfg.norm}"
+    flags = "".join(f" {k}" for k, on in (("graphs", cfg.server_graphs), ("bf16", cfg.bf16)) if on)
+    print(f"{cfg.game} G={cfg.games} K={cfg.groups} A={cfg.actors} S={cfg.servers} {net}{flags}")
     print(format_probe(p), flush=True)
     return dict(commit=commit_hash(), host=platform.node(), t=time.time(), warmup=warmup, window=window,
                 learner_threads=cfg.learner_threads, backend=cfg.backend, devices=cfg.devices, transport=cfg.transport,
+                server_graphs=cfg.server_graphs, bf16=cfg.bf16,
                 versions=len(metrics),
-                **{k: getattr(cfg, k) for k in ("game", "n_simulations", "hidden", "n_layers", "batch_size", "replay_ratio",
+                **{k: getattr(cfg, k) for k in ("game", "arch", "channels", "norm", "n_simulations", "hidden", "n_layers", "batch_size", "replay_ratio",
                                                  "window_games", "publish_every", "actors", "servers", "games", "groups",
                                                  "learners")},
                 **flatten(p))
@@ -62,7 +65,8 @@ def cmd_run(args) -> None:
     base = dict(COMMON)
     if args.preset:
         base.update(PRESETS[args.preset])
-    for k in ("hidden", "layers", "actors", "servers", "sims", "batch", "ratio", "learners", "publish_every"):
+    for k in ("game", "arch", "channels", "norm", "temperature_moves",
+              "hidden", "layers", "actors", "servers", "sims", "batch", "ratio", "learners", "publish_every"):
         v = getattr(args, k)
         if v is not None:
             base[{"layers": "n_layers", "sims": "n_simulations", "batch": "batch_size", "ratio": "replay_ratio"}.get(k, k)] = v
@@ -74,7 +78,7 @@ def cmd_run(args) -> None:
         devices = {k: v.split(",") for k, v in (("learners", args.learner_devices), ("servers", args.server_devices)) if v}
         cfg = AsyncConfig(**{**base, "games": G, "groups": K}, max_time=args.warmup + args.window + 2.0, out_dir=out_dir, fresh=True,
                           learner_threads=args.learner_threads, backend=args.backend, devices=devices or None,
-                          transport=args.transport)
+                          transport=args.transport, server_graphs=args.graphs, bf16=args.bf16)
         row = run_one(cfg, args.warmup, args.window)
         row.update(preset=args.preset, snapshots=str(Path(out_dir) / "snapshots.jsonl"))
         with open(out, "a") as f:
@@ -97,12 +101,17 @@ def main(argv=None):
     for k in ("hidden", "layers", "actors", "servers", "sims", "batch", "publish-every"):
         r.add_argument(f"--{k}", type=int)
     r.add_argument("--ratio", type=float)
+    r.add_argument("--game"); r.add_argument("--arch", choices=["mlp", "conv", "resnet"])
+    r.add_argument("--channels", type=int); r.add_argument("--norm", choices=["rms", "layer", "batch", "none"])
+    r.add_argument("--temperature-moves", type=int)
     r.add_argument("--learners", type=int)
     r.add_argument("--transport", choices=["queue", "socket", "slots"], default="queue", help="actor <-> server carrier")
     r.add_argument("--backend", default="gloo", help="process group backend for 2+ learners (nccl on GPUs)")
     r.add_argument("--learner-devices", help="comma list, one per learner (default: cpu)")
     r.add_argument("--server-devices", help="comma list, one per server (default: cpu)")
     r.add_argument("--learner-threads", type=int, default=2)
+    r.add_argument("--graphs", action="store_true", help="CUDA servers replay their forward pass as CUDA graphs")
+    r.add_argument("--bf16", action="store_true", help="bf16 servers, bf16-autocast learners")
     r.add_argument("--warmup", type=float, default=120.0)
     r.add_argument("--window", type=float, default=60.0)
     r.add_argument("--out", default=str(OUT))

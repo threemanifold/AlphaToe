@@ -11,6 +11,7 @@ import pytest
 from async_az.arena import (ArenaConfig, due, measure, mcts_budget, prune, read_rows, run_arena,
                             self_opponent)
 from async_az.async_loop import AsyncConfig, train_async
+from async_az.tracking import Sink, TrackingConfig
 
 
 def test_due_triggers():
@@ -90,16 +91,45 @@ def test_measure_plays_every_opponent_and_prunes(tiny_run):
               stop=lambda: True)
 
 
-def test_driver_runs_the_arena_child(tmp_path):
+class _Recorder(Sink):
+    def __init__(self):
+        self.rows = {"hello": [], "cycle": [], "perf": [], "arena": []}
+        self.closed = False
+
+    def hello(self, role): self.rows["hello"].append(role)
+    def cycle(self, row): self.rows["cycle"].append(row)
+    def perf(self, row): self.rows["perf"].append(row)
+    def arena(self, row): self.rows["arena"].append(row)
+    def close(self): self.closed = True
+
+
+@pytest.mark.parametrize("runtime", ["mp", "ray"])
+def test_driver_runs_the_arena_child(tmp_path, request, runtime):
+    if runtime == "ray":
+        request.getfixturevalue("ray_session")
     out = tmp_path / "run"
     arena = ArenaConfig(every_seconds=0, every_versions=1, games=2, az_sims=4, mcts_sims=8, workers=1,
                         keep_every=2, keep_last=2, poll=0.2)
     cfg = AsyncConfig(game="tictactoe", n_simulations=10, hidden=16, n_layers=1, batch_size=16, window_games=60,
                       replay_ratio=2.0, min_positions=50, publish_every=10, max_time=12, actors=2, servers=1,
-                      games=4, groups=2, report_every=0.2, out_dir=str(out), ckpt_every=100, arena=arena)
-    _, m, _ = train_async(cfg, verbose=False)
+                      games=4, groups=2, report_every=0.2, out_dir=str(out), ckpt_every=100, arena=arena,
+                      runtime=runtime)
+    sink = _Recorder()
+    _, m, _ = train_async(cfg, verbose=False, tracking=TrackingConfig(perf_every=1.0, perf_window=2.0), sinks=[sink])
     rows = read_rows(out / "arena.jsonl")
     assert rows and rows[0]["version"] == 0 and all(r["kind"] == "mcts" for r in rows)
+    # the driver's streams: arena rows as they are written, every role's hello, perf rows on the timer
+    assert sink.rows["arena"] and sink.rows["arena"] == rows[:len(sink.rows["arena"])]
+    assert sink.rows["cycle"] == m and sink.closed
+    roles = {(r["role"], r["id"]): r for r in sink.rows["hello"]}
+    assert set(roles) == {("learner", 0), ("replay", 0), ("server", 0), ("actor", 0), ("actor", 1), ("arena", 0)}
+    assert roles[("learner", 0)]["device"] == "cpu" and roles[("server", 0)]["device_name"] and "torch" in roles[("server", 0)]
+    assert read_rows(out / "roles.jsonl") == [{"segment": 0, **r} for r in sink.rows["hello"]]
+    perf = sink.rows["perf"]
+    assert len(perf) >= 3 and read_rows(out / "perf.jsonl") == perf
+    assert [r["elapsed"] for r in perf] == sorted(r["elapsed"] for r in perf)
+    assert "states_per_s" in perf[-1] and "server_lag_mean" in perf[-1]        # (early rows predate the actors)
+    assert all(r[f"{k}_dt"] <= 2.0 + 1.0 for r in perf for k in ("actor", "server", "trainer", "replay") if f"{k}_dt" in r)   # window + a report period (stretched under load)
     kept = sorted(int(f.stem[1:]) for f in (out / "params").glob("v*.pt"))
     measured = {r["version"] for r in rows}
     last = m[-1]["version"]

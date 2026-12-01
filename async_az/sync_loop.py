@@ -34,6 +34,7 @@ import numpy as np
 import torch
 
 from agents import make_net
+from agents.network import default_norm
 from games import make_game
 from training.loop import TrainConfig
 from training.trainer import Trainer
@@ -41,6 +42,7 @@ from .actor import Actor, ActorConfig, run_actor_process
 from .controller import Controller
 from .inference import InferenceServer, run_server_process
 from .params import ParameterStore
+from .channel import channel_pair
 from .replay_buffer import GameReplayBuffer, PrefetchSampler, ReplayClient, _fresh_arrays, run_replay_process
 from .payload import Payload
 from .transport import LocalTransport, make_transport
@@ -70,6 +72,7 @@ class SyncConfig:
     hidden: int = 128
     n_layers: int = 2
     channels: int = 64
+    norm: str | None = None
     seed: int = 0
     # async system knobs
     games: int = 8                   # G: concurrent games per actor
@@ -82,6 +85,9 @@ class SyncConfig:
     max_wait: float = 0.002
     out_dir: str | None = None
     extra: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.norm = default_norm(self.arch, self.norm)   # saved runs compare the resolved value on resume
 
     @classmethod
     def from_train_config(cls, tc: TrainConfig, **over) -> "SyncConfig":
@@ -118,7 +124,7 @@ def train_sync(cfg: SyncConfig, mode: str = "local", verbose: bool = True,
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)                 # game seeds, drawn exactly as training.loop does
     game = make_game(cfg.game)
-    net = make_net(game, arch=cfg.arch, hidden=cfg.hidden, n_layers=cfg.n_layers, channels=cfg.channels)
+    net = make_net(game, arch=cfg.arch, hidden=cfg.hidden, n_layers=cfg.n_layers, channels=cfg.channels, norm=cfg.norm)
     trainer = Trainer(net, lr=cfg.lr, weight_decay=cfg.weight_decay, batch_size=cfg.batch_size,
                       value_weight=cfg.value_weight, seed=cfg.seed)
     out_dir = Path(cfg.out_dir) if cfg.out_dir else None
@@ -227,8 +233,7 @@ class _MP:
         self.cmd_queues = [ctx.Queue() for _ in range(cfg.actors)]
         self.stats_queue, self.ingest, self.stop = ctx.Queue(), ctx.Queue(), ctx.Event()
         self.eps = eps = [t.actor_endpoint(i, capacity=cfg.groups) for i in range(cfg.actors)]
-        learner_end, self.service_end = ctx.Pipe()
-        service_end = self.service_end
+        learner_end, service_end = channel_pair(ctx)
         self.client = ReplayClient(learner_end)
         self.replay = ctx.Process(target=run_replay_process,
                                   args=(game.name, cfg.window * cfg.games_per_iter, cfg.augment, cfg.seed,

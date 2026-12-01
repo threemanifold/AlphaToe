@@ -1,13 +1,15 @@
 """
 Policy-value networks for AlphaZero-style agents.
 
-One shared trunk and two heads. Two trunks are available, selected by ``arch``:
+One shared trunk and two heads. Three trunks are available, selected by ``arch``:
 
 * ``"mlp"`` (:class:`PolicyValueNet`): an MLP over the flattened observation.
 * ``"conv"`` (:class:`ConvPolicyValueNet`): 3x3 convolutions over the (planes, rows, cols)
   observation with AlphaZero-style 1x1 heads. Needs a 2-D board (Tic-Tac-Toe, Ultimate).
+* ``"resnet"`` (:class:`ResNetPolicyValueNet`): the AlphaZero residual tower (3x3 conv blocks
+  with skip connections and a normalization layer) and the same 1x1 heads. Needs a 2-D board.
 
-Both share the heads' semantics:
+All share the heads' semantics:
 
 * **policy**: logits over the dense action space. Illegal moves are masked to
   -inf before the softmax, both when predicting and in the training loss.
@@ -57,10 +59,10 @@ class _PolicyValueBase(nn.Module):
 
     def predict_batch(self, obs: np.ndarray, masks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """``obs`` (B, *obs_shape), ``masks`` (B, A) bool -> (priors (B, A), values (B,)) as numpy."""
-        dev = next(self.parameters()).device          # wherever the net lives (a CPU-only caller never notices)
-        probs, values = self.forward_masked(torch.as_tensor(obs, dtype=torch.float32, device=dev),
-                                            torch.as_tensor(masks, dtype=torch.bool, device=dev))
-        return probs.cpu().numpy(), values.cpu().numpy()
+        p = next(self.parameters())                   # wherever the net lives (a CPU-only caller never notices)
+        probs, values = self.forward_masked(torch.as_tensor(obs, dtype=p.dtype, device=p.device),
+                                            torch.as_tensor(masks, dtype=torch.bool, device=p.device))
+        return probs.float().cpu().numpy(), values.float().cpu().numpy()
 
     def predict(self, obs: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, float]:
         priors, values = self.predict_batch(obs[None], mask[None])
@@ -78,6 +80,8 @@ class _PolicyValueBase(nn.Module):
         ckpt = torch.load(Path(path), map_location="cpu", weights_only=False)
         config = dict(ckpt["config"])
         arch = config.pop("arch", "mlp")
+        if arch == "resnet":
+            config.setdefault("head_relu", True)      # saved before the option: trained with the ReLU
         net = ARCHS[arch](**config)
         net.load_state_dict(ckpt["state_dict"])
         net.meta = ckpt.get("meta", {})
@@ -91,6 +95,8 @@ class _PolicyValueBase(nn.Module):
         c = self.config
         if c.get("arch", "mlp") == "conv":
             return f"conv {c['n_layers']}x{c['channels']}ch"
+        if c["arch"] == "resnet":
+            return f"resnet {c['n_blocks']}x{c['channels']}ch {c['norm']}"
         tags = []
         if c.get("residual"):
             tags.append("res")
@@ -201,16 +207,108 @@ class ConvPolicyValueNet(_PolicyValueBase):
         return self.policy_head(h), torch.tanh(self.value_head(h)).squeeze(-1)
 
 
-ARCHS: dict[str, type[_PolicyValueBase]] = {"mlp": PolicyValueNet, "conv": ConvPolicyValueNet}
+class ChannelNorm(nn.Module):
+    """Normalization of a (B, C, H, W) feature map without batch statistics: each square's C channels
+    are normalized on their own (``"rms"`` or ``"layer"``, as in ConvNeXt), so training and inference
+    compute the same function at any batch size and there are no running buffers to keep in sync
+    across learners. ``"batch"`` is plain BatchNorm2d; ``"none"`` the identity."""
+
+    KINDS = ("rms", "layer", "batch", "none")
+
+    def __init__(self, kind: str, channels: int):
+        super().__init__()
+        if kind not in self.KINDS:
+            raise ValueError(f"unknown norm {kind!r}; choose from {self.KINDS}")
+        self.kind = kind
+        self.norm = {"rms": lambda: nn.RMSNorm(channels), "layer": lambda: nn.LayerNorm(channels),
+                     "batch": lambda: nn.BatchNorm2d(channels), "none": nn.Identity}[kind]()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.kind in ("rms", "layer"):
+            return self.norm(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+        return self.norm(x)
+
+
+class _ConvBlock(nn.Module):
+    """AlphaZero residual block: x + norm(conv(relu(norm(conv(x))))), then ReLU."""
+
+    def __init__(self, channels: int, norm: str):
+        super().__init__()
+        bias = norm in ("rms", "none")      # a mean-subtracting norm makes a conv bias redundant
+        self.conv1 = nn.Conv2d(channels, channels, 3, padding=1, bias=bias)
+        self.norm1 = ChannelNorm(norm, channels)
+        self.conv2 = nn.Conv2d(channels, channels, 3, padding=1, bias=bias)
+        self.norm2 = ChannelNorm(norm, channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = F.relu(self.norm1(self.conv1(x)))
+        return F.relu(x + self.norm2(self.conv2(h)))
+
+
+class ResNetPolicyValueNet(_PolicyValueBase):
+    """The AlphaZero network: a 3x3 input conv, ``n_blocks`` residual blocks of ``channels`` filters,
+    and 1x1-conv heads. Policy: 1x1 conv to 2 planes -> flatten -> linear to actions (so it covers
+    actions with no square, e.g. a pass). Value: 1x1 conv to 1 plane -> flatten -> linear(value_hidden)
+    -> linear(1) -> tanh.
+
+    ``norm`` (see :class:`ChannelNorm`) is used in the tower; the heads have none unless it is
+    ``"batch"`` (AlphaZero's choice): a per-square norm over the heads' 1-2 channels would erase them.
+
+    ``head_relu``: a ReLU after the heads' 1x1 convs. Without a norm in front of it, the value
+    head's single plane can go negative on every square and the ReLU then passes no gradient: the
+    value is a constant for good (it died at step ~300 in oth8_1). So it defaults to on only with
+    ``"batch"``; nets saved before the option load with it on, as they were trained. The last value
+    layer starts at zero, so a new net predicts 0 and the first steps do not shove the head around."""
+
+    def __init__(self, obs_shape: tuple[int, ...], action_size: int, channels: int = 64, n_blocks: int = 6,
+                 norm: str = "rms", value_hidden: int = 64, head_relu: bool | None = None):
+        super().__init__()
+        if len(obs_shape) != 3:
+            raise ValueError(f"resnet trunk needs a (planes, rows, cols) observation, got {obs_shape}")
+        head_relu = norm == "batch" if head_relu is None else head_relu
+        self.config = dict(arch="resnet", obs_shape=tuple(obs_shape), action_size=action_size, channels=channels,
+                           n_blocks=n_blocks, norm=norm, value_hidden=value_hidden, head_relu=head_relu)
+        planes, rows, cols = obs_shape
+        head_norm = norm if norm == "batch" else "none"
+        self.trunk = nn.Sequential(nn.Conv2d(planes, channels, 3, padding=1, bias=norm in ("rms", "none")),
+                                   ChannelNorm(norm, channels), nn.ReLU(),
+                                   *[_ConvBlock(channels, norm) for _ in range(n_blocks)])
+        act = nn.ReLU if head_relu else nn.Identity          # same module indices either way (state dicts match)
+        self.policy_head = nn.Sequential(nn.Conv2d(channels, 2, 1), ChannelNorm(head_norm, 2), act(), nn.Flatten(),
+                                         nn.Linear(2 * rows * cols, action_size))
+        self.value_head = nn.Sequential(nn.Conv2d(channels, 1, 1), ChannelNorm(head_norm, 1), act(), nn.Flatten(),
+                                        nn.Linear(rows * cols, value_hidden), nn.ReLU(), nn.Linear(value_hidden, 1))
+        nn.init.zeros_(self.value_head[-1].weight)
+        nn.init.zeros_(self.value_head[-1].bias)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        h = self.trunk(x)
+        return self.policy_head(h), torch.tanh(self.value_head(h)).squeeze(-1)
+
+
+def default_norm(arch: str, norm: str | None) -> str | None:
+    """``norm`` with ``None`` resolved to the architecture's default (resnet: ``"rms"``; the MLP's
+    default is no norm, which it spells ``None``)."""
+    return "rms" if norm is None and arch == "resnet" else norm
+
+
+ARCHS: dict[str, type[_PolicyValueBase]] = {"mlp": PolicyValueNet, "conv": ConvPolicyValueNet,
+                                            "resnet": ResNetPolicyValueNet}
 
 
 def make_net(game: Game, arch: str = "mlp", hidden: int = 128, n_layers: int = 2, channels: int = 64,
-             **mlp_options) -> _PolicyValueBase:
+             norm: str | None = None, **mlp_options) -> _PolicyValueBase:
     """Build a fresh network for ``game``. MLP: ``hidden`` x ``n_layers`` (+ ``norm``, ``residual``,
-    ``head_layers``); conv: ``channels`` x ``n_layers``."""
+    ``head_layers``); conv: ``channels`` x ``n_layers``; resnet: ``n_layers`` blocks of ``channels``
+    filters with ``norm`` (default ``"rms"``). ``norm=None`` is each architecture's default."""
     obs_shape = game.encode(game.initial_state()).shape
     if arch == "mlp":
-        return PolicyValueNet(obs_shape, game.action_size, hidden=hidden, n_layers=n_layers, **mlp_options)
+        return PolicyValueNet(obs_shape, game.action_size, hidden=hidden, n_layers=n_layers, norm=norm, **mlp_options)
     if arch == "conv":
+        if norm is not None:
+            raise ValueError("the plain conv trunk has no norm option; use arch='resnet'")
         return ConvPolicyValueNet(obs_shape, game.action_size, channels=channels, n_layers=n_layers)
+    if arch == "resnet":
+        return ResNetPolicyValueNet(obs_shape, game.action_size, channels=channels, n_blocks=n_layers,
+                                    norm=norm or "rms")
     raise ValueError(f"unknown arch {arch!r}; choose from {sorted(ARCHS)}")

@@ -81,7 +81,7 @@ def test_tictactoe_is_a_draw_with_perfect_play():
     assert outcome == 0
 
 
-@pytest.mark.parametrize("name", ["connect2", "tictactoe", "ultimate"])
+@pytest.mark.parametrize("name", ["connect2", "tictactoe", "ultimate", "othello6", "othello"])
 def test_generic_contract(name):
     g = make_game(name)
     rng = np.random.default_rng(0)
@@ -112,7 +112,7 @@ def test_generic_contract(name):
         assert g.reward(s, 1) == -g.reward(s, -1)
 
 
-@pytest.mark.parametrize("name", ["connect2", "tictactoe", "ultimate"])
+@pytest.mark.parametrize("name", ["connect2", "tictactoe", "ultimate", "othello6", "othello"])
 def test_symmetries_are_consistent(name):
     """Applying the symmetry to obs and policy must keep them aligned:
     the policy mass on a cell must move with the stone planes."""
@@ -139,6 +139,9 @@ def test_symmetries_are_consistent(name):
             elif name == "tictactoe":
                 occupied = (o[0] + o[1]).reshape(9)
                 assert np.all(occupied[p > 0] == 0)
+            elif name.startswith("othello"):
+                # plane 2 is the legal plane; it must equal the permuted policy (pass is not a cell)
+                assert np.array_equal(o[2].reshape(-1), p[:-1])
             else:
                 # plane 4 is the legal plane; it must equal the permuted policy
                 grid = np.zeros((9, 9), np.float32)
@@ -147,7 +150,7 @@ def test_symmetries_are_consistent(name):
                 assert np.array_equal(grid, o[4])
         # identity first, and the symmetry group has the right size
         assert np.array_equal(syms[0][0], obs)
-        assert len(syms) == {"connect2": 2, "tictactoe": 8, "ultimate": 8}[name]
+        assert len(syms) == {"connect2": 2, "tictactoe": 8, "ultimate": 8, "othello6": 4, "othello": 4}[name]
 
 
 def test_ultimate_rules_send_opponent_to_matching_board():

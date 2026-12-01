@@ -2,6 +2,7 @@
 import math
 
 from async_az.async_loop import AsyncConfig, train_async
+from async_az.tracking import TrackingConfig
 from async_az.probe import flatten, format_probe, probe
 from async_az.stats import Snapshot, StatsLog
 
@@ -54,6 +55,20 @@ def test_probe_aggregates_counts_times_and_gauges():
     assert "bottleneck: server" in text and "braked on" in text and "(40%..60%)" in text
 
 
+def test_probe_derives_server_lag():
+    log = _log()
+    base = log.latest("server", 0).data
+    lag = {"lag_states": 0, "on_lag0": 0.0, "on_lag1": 0.0, "on_lag2": 0.0, "on_lag3": 0.0, "lag": 0}
+    log.add(Snapshot("server", 0, 100.0, {**{k: 0 for k in base}, **lag}))
+    log.add(Snapshot("server", 0, 120.0, {**base, "states": 3000, "t_total": 20.0, **lag, "lag_states": 1500,
+                                          "on_lag0": 10.0, "on_lag1": 8.0, "on_lag3": 2.0, "lag": 1}))
+    p = probe(log, 100.0, 120.0)
+    d = p.derived
+    assert d["server_lag_mean"] == 0.5
+    assert (d["server_lag0"], d["server_lag1"], d["server_lag2"], d["server_lag3"]) == (0.5, 0.4, 0.0, 0.1)
+    assert "lag" not in p.kinds["server"].counts and p.kinds["server"].end["lag"] == 1    # a gauge
+
+
 def test_probe_skips_processes_without_both_edges():
     log = _log()
     log.add(Snapshot("actor", 2, 105.0, {"games": 0, "positions": 0, "requests": 0, "states": 0, "t_wait": 0.0, "t_total": 0.0}))
@@ -61,18 +76,23 @@ def test_probe_skips_processes_without_both_edges():
     assert p.kinds["actor"].n == 2                       # actor 2 has no snapshot at or before t0
 
 
-def test_read_mode_equals_live_metrics_and_trainer_reports_on_the_timer(tmp_path):
+def test_read_mode_equals_live_perf_rows_and_trainer_reports_on_the_timer(tmp_path):
+    from async_az.tracking import read_jsonl
     cfg = AsyncConfig(game="tictactoe", n_simulations=10, hidden=16, n_layers=1, batch_size=16, window_games=60,
-                      replay_ratio=2.0, min_positions=50, publish_every=10, total_steps=60, actors=2, servers=1,
+                      replay_ratio=2.0, min_positions=50, publish_every=10, max_time=6, actors=2, servers=1,
                       games=4, groups=2, report_every=0.1, out_dir=str(tmp_path / "run"), ckpt_every=3)
-    _, m, log = train_async(cfg, verbose=False)
+    _, m, log = train_async(cfg, verbose=False, tracking=TrackingConfig(perf_every=0.5, perf_window=1.0))
     assert len(log.of("trainer")) > len(m) + 1              # timer snapshots, not only the per-version ones
+    assert "states_per_s" not in m[-1] and "selfplay_length" in m[-1]      # version rows carry no probe
     saved = StatsLog.load(tmp_path / "run" / "snapshots.jsonl")
-    row = m[-1]
-    f = flatten(probe(saved, row["t0"], row["t1"]))
-    for k, v in f.items():
-        if isinstance(v, float):
-            assert math.isclose(row[k], v, rel_tol=1e-9, abs_tol=1e-12), k
-        else:
-            assert row[k] == v, k
-    assert row["trainer_steps"] == 10 and row["bottleneck"] in {"actor", "server", "trainer", "replay"}
+    rows = read_jsonl(tmp_path / "run" / "perf.jsonl")
+    assert len(rows) >= 3
+    for row in rows:                                         # the live rows equal a post-hoc probe of the saved log
+        f = flatten(probe(saved, row["t0"], row["t1"]))
+        assert set(f) <= set(row)
+        for k, v in f.items():
+            if isinstance(v, float):
+                assert math.isclose(row[k], v, rel_tol=1e-9, abs_tol=1e-12), k
+            else:
+                assert row[k] == v, k
+    assert rows[-1]["bottleneck"] in {"actor", "server", "trainer", "replay"}

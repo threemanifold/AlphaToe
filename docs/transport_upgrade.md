@@ -615,3 +615,379 @@ to the rule (31 files, all measured versions kept). Throughput on this box: ~40k
 ~145 pos/s from 4 actors, server-bound with batches of ~18 (one server sharing the L4 with the
 learner, 4 actors x 2 groups x 8 states: round overhead dominates at this size); actors ~23 %
 wait. A test box, not a throughput box. Pod torn down, API lists no pods.
+
+## Ray step 1: install and primitive baseline (2026-10-26, branch `ray-runtime`)
+
+Plan in `ray_plan.md`. Ray 2.59.0 as the optional extra `ray` (`uv sync --extra ray`); no
+module outside `analysis/async_az/ray_bench.py` imports it. First surprise: a driver started
+by `uv run` makes Ray 2.59 start its workers through `uv run` as well (the
+`RAY_ENABLE_UV_RUN_RUNTIME_ENV` hook, on by default); on this laptop those workers die with
+`No module named 'ray'` (also with `--directory`), and the first actor call hangs forever.
+With the hook off (the env var set to 0 before `import ray`) the workers run the venv's own
+interpreter: `ray.init` 7.6 s, first actor call 0.08 s, shutdown 1.5 s. Every Ray entry point
+of ours sets that variable.
+
+The bench (14-core M4 Pro, 24-state uint8 request of 11.9 KB; `transport_bench.py` numbers in
+brackets): actor call 170 us sequential and 44 us pipelined (22.7k calls/s);
+`ray.wait(timeout=0)` 2 us; the request as a direct actor call with a response-sized answer
+306 us round trip, 5.9k requests/s with 2 in flight and 9.1k with 8; object store put + get
+219 us for the request, 918 us for 4 MB; `ray.util.queue.Queue` on one shared queue 2.2k
+msgs/s with one producer [mp queue 84k], flat at 1.9k with 4 or 8 producers [8k], 2.7k with
+8 producers and 2 consumers [pipes 140-160k]. The queue is one actor on one thread, so adding
+producers only stretches their puts (0.5 ms alone, 3.3 ms at 8). Consequences: the Ray queue
+transport (step 3) will cap the whole system near 1k requests/s, about 25k states/s, i.e.
+below one laptop actor's demand; the flag and board reads at 170 us justify the cached events
+(poll at most every 0.1 s); liveness checks are free; and direct actor calls are the measured
+5-8x better link for the optimisation discussion after step 7.
+
+## Ray steps 2-4: seams, primitives, the Ray runtime (2026-10-26 to 2026-10-29)
+
+Step 2 put three seams into the multiprocessing path with no behaviour change (the sync
+bit-for-bit test is the acceptance): the learner <-> replay pipe behind `channel.py` (a
+learner leaves by a close marker, EOF stays the crash fallback, and a send to a learner that
+left is `Closed`, never an error: the hard stop used to end with a `BrokenPipeError` in the
+replay process, a hole as old as the pipe), the store's shared memory behind a `Board`, and
+`make_runtime` choosing the runtime from `AsyncConfig.runtime`. Step 3 added the Ray flavour of
+each primitive (`ray_primitives.py`): queue, flags actor with cached events, board actor with a
+cached version read (refresh every 0.1 s), two-queue channel with a polled `wait_any` (1 ms
+tick), the `queue` transport over Ray queues with the endpoints unchanged. Step 4 is the Ray
+runtime (`ray_runtime.py`): the roles' entry functions run verbatim inside `Role` actors, one
+CPU each, GPU shares from the device map; the driver loop did not change. Driver tests
+(training, resume) run on both runtimes; a run owns the Ray session unless one existed.
+
+First comparison, a preview of step 7 (laptop, tictactoe, mlp 64x2, 25 sims, 4 actors G16 K2,
+1 server, 1 learner, ratio 2.0, 25 s each, means over the published versions):
+
+| runtime | versions | states/s | games/s | actor idle | server idle | trainer idle | bottleneck |
+|---|---|---|---|---|---|---|---|
+| mp (queue) | 104 | 19000 | 186 | 10 % | 6 % | 83 % | trainer |
+| ray (queue) | 3 | 5454 | 50 | 79 % | 7 % | 97 % | server |
+
+3.5x slower, and exactly the shared-queue ceiling of step 1: 8 states per request puts 5.4k
+states/s at ~680 requests/s, each a put and a get of ~0.5 ms on the one queue actor, booked
+as server time (the server is "busy" waiting on `take`). The actors sit at 79 % idle waiting
+for answers; the learner, throttled by the replay ratio, publishes 3 versions instead of 104.
+Expected and accepted for "make it work"; the optimisation candidates stay those of step 1
+(direct actor calls, or the existing `socket` transport, which is address-based already).
+
+## Othello speed check (2026-10-30, laptop M4 Pro, commit 15c0495 + probe/actor_profile arch flags)
+
+Actors (actor_profile, tiny MLP answered inline, 100 sims): Ultimate 30.7k, othello6 38.8k, othello
+31.8k states/s per core: Othello's Python rules cost what Ultimate's do. Profile (8x8): move
+generation + flips ~25%, encode ~13%, the rest is the tree (select / expand / nodes); no hot spot.
+
+Forward pass per position (one thread on CPU vs MPS), batch 1 / 128:
+
+| net | CPU | MPS |
+|---|---|---|
+| Ultimate MLP 3x512 | 60 / 2.5 us | 227 / 3.1 us |
+| othello6 resnet 4x64 rms | 438 / 135 us | 530 / 5.7 us |
+| othello6 resnet 6x64 rms | 965 / 198 us | 665 / 8.1 us |
+| othello resnet 6x64 rms | 1167 / 692 us | 668 / 13.2 us |
+| othello resnet 10x128 rms | 3579 / 3629 us | 943 / 55 us |
+
+The CPU runs 3x3 convs at ~50 GMAC/s per core (28M MACs in 561 us for the 12 tower convs of
+6x64 on 8x8) where the MLP's matrix multiplies reach ~335 GMAC/s: per operation the conv is ~7x
+less efficient here, so a CPU server cannot feed even one actor. The norm adds ~13% on CPU
+(rms 680, layer 672, batch 615, none 601 us/pos); channels_last changes nothing.
+
+Full system (probe, slots transport, 100 sims, 40 s window; rows in results/probe.jsonl):
+
+| config | states/s | pos/s | bottleneck | server batch, eval/state |
+|---|---|---|---|---|
+| othello6 4x64, A4 G48, CPU server + CPU learner | 6.4k | 156 | server (actors wait 95%) | 96, 154 us |
+| othello6 4x64, A4 G48, MPS server + MPS learner | 39.5k | 475 | server | 91, 23 us |
+| othello6 4x64, A6 G96, 1 MPS server | 82.4k | 1099 | server | 264, 11 us |
+| othello6 4x64, A6 G96, 2 MPS servers (one GPU) | 87.4k | 1240 | server | 114, 21 us |
+| othello 6x64, A6 G96, 1 MPS server | 52.3k | 871 | server | 263, 18 us |
+
+MPS works as a server and learner device as is (generic predict path; the CUDA staging is
+skipped). Server-bound everywhere; a second server process on the same GPU adds 6%. Open: the
+8x8 run trained at a realized ratio of 1.2 (target 4) while its learner reported 76% wait.
+
+## Ray step 7: the two runtimes measured (2026-10-30, laptop, `analysis/async_az/runtime_compare.py`)
+
+Same configuration on both runtimes, 4 actors G16 K2, 1 server, 1 learner, ratio 2.0, probe
+gauges averaged over the published versions after the first two. `small`: tictactoe, mlp
+64x2, 25 sims, 45 s per run. `large`: othello6, resnet 4x64, 60 sims, 120 s per run. Rows in
+`analysis/async_az/results/runtime_compare.jsonl`.
+
+| config | runtime | versions | states/s | requests/s | actor idle | server idle | server io | trainer idle | bottleneck |
+|---|---|---|---|---|---|---|---|---|---|
+| small | mp | 198 | 79946 | 9993 | 46 % | 26 % | 36 % | 83 % | trainer |
+| small | ray | 9 | 5437 | 680 | 80 % | 7 % | 90 % | 97 % | server |
+| large | mp | 7 | 4909 | 614 | 96 % | 1 % | 2 % | 70 % | server |
+| large | ray | 4 | 2736 | 342 | 89 % | 4 % | 49 % | 94 % | server |
+
+Reading it per link. The request path is the whole story: on Ray the server spends 90 %
+(small) and 49 % (large) of its time in `take` and `reply`, i.e. in puts and gets on the one
+queue actor, against 36 % and 2 % for the multiprocessing queue; that is ~1.4 ms of queue
+work per request (two to three operations at ~0.5 ms), independent of the model. On the small
+net the link is everything: 680 requests/s, the ceiling the step 1 bench predicted, 15x fewer
+states than mp, and the learner (97 % idle) starves for data. On the large net the compute
+per round is ~1.5 ms on this CPU and the gap shrinks to 1.8x; on a GPU with a real model a
+round is tens of milliseconds and the same 1.4 ms becomes a small share, which is the case
+the plan is built for. The other links do not register: ms per replay batch is equal on both
+runtimes (0.4-0.5 ms: the sampling itself), the learner <-> replay channel and the reports
+queue are invisible at one message per batch and per second, and the flag and board reads are
+cached. Ray's own overhead outside the links: init ~8 s, shutdown ~2 s, and the first version
+arrives a few seconds later than on mp (actor start-up through the raylet).
+
+Consequences for the link decision (after step 9, as planned): the fix is the request path
+only, and the candidates in order are the existing `socket` transport unchanged (per-pair TCP,
+address-based, cross-node already; the runtime hands the actors the servers' addresses), direct
+actor calls (the bench's 6-9k requests/s per server, but the server becomes an actor method),
+and one Ray queue per server (scales the ceiling with the servers, same code). Note on the
+step 4 preview: its Ray figure reproduced (5454 then, 5437 now); its mp figure (19k) was low
+against today's 80k at the same version rate (4.2 vs 4.4 versions/s), so that run was likely
+on a loaded machine; today's rows are the reference.
+
+### Ray step 8, part 1: Ray inside a Modal container (CPU pre-check, 2026-10-30)
+
+Question: does the Ray runtime start and run inside a Modal container (gVisor sandbox, CPU
+quota, container `/dev/shm`), and does the volume resume work through it, before any GPU is
+rented? Changes first, all local: `scripts/train_async.py --runtime {mp,ray}`; the Modal images
+install the `ray` extra; a local `ray.init` is told the container's CPU quota (`AZ_WORKERS`:
+Ray would otherwise see the host's cores, 24 here against a quota of 8) and a 256 MB object
+store; and the runtime refuses to start when the roles need more CPU slots than Ray offers
+(each role holds one for its lifetime; short of slots Ray would wait forever, which is how a
+2-core container would have failed: silently).
+
+Run: tictactoe MLP 2x64, 25 sims, 3 actors G16 K2, 1 server, 1 learner, arena every 30 s,
+`MODAL_CPU=8 MODAL_MEM_GB=8`, CPU image. Fresh run 90 s then `--resume` 60 s, two launches.
+
+| launch | wall | result |
+|---|---|---|
+| fresh (image rebuild included, 37 + 53 s) | 1.7 min | v13 at 93 s, arena at v0 and v4, checkpoint on the volume, exit 0 |
+| resume | 1.2 min | "resumed from v13 (step 260, 93s)", v14..v18 to 155 s, exit 0 |
+
+Findings: Ray starts and runs under gVisor with nothing special; the container's `/dev/shm`
+is the host's (192 and 455 GB on the two hosts), so the object-store concern does not apply on
+Modal (the small store setting stays: it costs nothing and covers Docker-style 64 MB hosts);
+`os.cpu_count()` is the host's 24 against the 8-core quota, so passing `AZ_WORKERS` to
+`ray.init` matters. Throughput (1.3-1.9k states/s on 3 actors) is not the point of this run
+and the Ray queue ceiling applies as on the laptop. Cost: a few cents (8 cores, ~3 min, two
+starts). Part 2 is the GPU box (on approval): the same launcher with `--learner-devices` /
+`--server-devices` on T4s, where Ray sets the CUDA mask per role.
+
+### Ray step 8, part 2: the GPU box (Modal T4:2, 2026-10-30)
+
+Same launcher, `--runtime ray --learner-devices cuda:0 --server-devices cuda:1`, 16 vCPUs,
+othello6 resnet 4x64, 60 sims, 8 actors G16 K2, 1 server, 1 learner, batch 256, ratio 2,
+publish every 50, arena every 60 s (2 workers). Fresh 240 s, then `--resume` 240 s. About
+$0.30 for the two launches (4.3 and 4.2 min of container time each).
+
+| launch | result |
+|---|---|
+| fresh | both T4s placed by Ray (learner and server each see `cuda`), v1 at 248 s, arena at v0, checkpoint on the volume, exit 0 |
+| resume | "resumed from v1 (step 50, 248s)", v2 at 488 s, exit 0 |
+
+Parity holds: the Ray runtime runs, places on GPUs, checkpoints and resumes on the volume
+through the unchanged launcher, nothing special for the container. The run is `ray_gpu_1` on
+the volume; the probe gauges (cumulative over the 229 s of the fresh run) say the rest:
+
+| | value |
+|---|---|
+| states/s, total / per actor | 1 820 / 228 |
+| actor time waiting for the server | 90 % |
+| server eval / io / idle | 6 / 89 / 3 % |
+| requests per round / states per round | 16 / 127 |
+| eval per round (T4) / per state | 4.4 ms / 34 µs |
+| queue work per request (server side) | 3.9 ms (laptop: 1.4 ms) |
+| replay time in (non-blocking) ingest gets | 50 % |
+| positions/s generated, versions | 26.6, one per ~240 s at batch 256 x ratio 2 |
+
+Two readings. First, the per-operation cost of the Ray queue is ~4x the laptop's on this box
+(~2 ms per put or get against ~0.5 ms): Modal's sandbox makes every remote call dear, and the
+replay service shows the same thing from the other side, half its time in empty
+`get(block=False)` calls, each a round trip to the queue actor (free on a multiprocessing
+queue). Second, the plan's assumption "a GPU round is tens of milliseconds, so the link's
+milliseconds are a small share" does not hold for a net of this size on a T4: the round is
+4.4 ms, the queue work for its 16 requests is ~62 ms, so the box is link-bound by a wide
+margin: the server evaluates 6 % of the time, the actors wait 90 %. The October 24 socket
+run on the same box class (8 actors, 16 vCPUs, T4 servers, a different preset and game, so a
+loose comparison) made 22 687 states/s with the actors waiting 3 %: a 12x gap, where the
+laptop's large-net gap was 1.8x. Versions were also rare by my own choice (batch 256 x
+ratio 2 = 6 400 positions per publish; the laptop comparison used batch 64), which is why
+each launch shows one version; it does not change the per-link reading.
+
+Consequence: the link decision should not wait for step 9. A multi-node measurement over a
+link that caps a T4 server at ~230 requests/s would measure the link, not the cluster.
+Candidates unchanged, in order: the existing `socket` transport (address-based, no Ray on the
+request path; the runtime hands the actors the servers' addresses), direct actor calls, one
+Ray queue per server (scales the ceiling, not the per-call cost). Side note from this run:
+PyTorch warns once per process that Ray's deserialised arrays are read-only
+(`replay_buffer.py:202`, `inference.py:69`); nothing writes into those tensors, so it is
+noise, to be copied or silenced when the request path changes anyway.
+
+### Link decision implemented: slots under Ray (laptop, 2026-10-30)
+
+The Ray runtime now honours `transport` like the mp runtime: `socket` / `slots` are the
+existing per-pair connections at `host:port` addresses picked on the servers' nodes
+(`Role.address`, asked of each server's actor before it starts; the endpoints are plain data
+until first use, so they pickle into the actors and the actors connect once the servers
+listen); `queue` stays as the Ray-queue transport. No transport code changed: the factory
+takes the addresses. `analysis/async_az/runtime_compare.py --transports slots`, 45 s per run,
+4 actors, 1 server, 1 learner, same configurations as step 7:
+
+| config | runtime | transport | versions | states/s | requests/s | actor idle | server idle | server io | trainer idle | ms/step | bottleneck |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| small | mp | slots | 292 | 111 961 | 13 995 | 26 % | 8 % | 46 % | 79 % | 0.6 | trainer |
+| small | ray | slots | 117 | 76 043 | 9 505 | 23 % | 14 % | 44 % | 77 % | 1.6 | replay |
+| small | ray | queue (step 7) | 9 | 5 437 | 680 | 88 % | 0 % | 90 % | 97 % | – | server |
+| large | mp | slots | 3 | 5 278 | 660 | 96 % | 0 % | 2 % | 84 % | 60.4 | server |
+| large | ray | slots | 3 | 5 326 | 666 | 94 % | 1 % | 3 % | 88 % | 42.1 | server |
+| large | ray | queue (step 7) | 4 | 2 736 | 342 | 89 % | 4 % | 49 % | 94 % | – | server |
+
+Reading. On the large net the two runtimes are now the same system: 5.3k states/s both, the
+server 2-3 % in io on both, i.e. the request path costs nothing measurable under Ray once it
+is a socket; the step 7 gap (1.8x) is gone. On the small net Ray reaches 68 % of mp (76k
+against 112k, from 5.4k with the Ray queue, 14x better) and the remaining gap is a different
+link: the learner's step is 1.6 ms against 0.6 ms and the bottleneck reads "replay", i.e. the
+learner <-> replay channel, which is still a Ray channel (a queue-actor put and get per
+batch, ~1 ms) and shows against a 0.6 ms step on a 2x64 MLP. On any real net (60 ms steps on
+the large config here, tens of ms on a GPU) that millisecond per batch is invisible, so it
+stays as it is; if it ever matters, the same socket treatment applies to that channel. The
+full suite passes with the Ray rows of the driver test extended to `socket` and `slots`
+(213 passed), and the Ray primitives test runs the socket transport with the actors as Ray
+tasks at a `host:port` address. Next: the same T4:2 launch as step 8 part 2 with
+`--transport slots`, to put the figure next to the 1.8k states/s of the Ray queue and the
+22.7k of the October 24 socket run (on approval).
+
+### Link decision confirmed on the GPU box (Modal T4:2, 2026-10-30)
+
+Same launch as step 8 part 2 (`ray_gpu_1`) with `--transport slots`: othello6 resnet 4x64,
+60 sims, 8 actors G16 K2, 1 server on cuda:1, 1 learner on cuda:0, 16 vCPUs, 240 s, ~$0.15.
+Run `ray_gpu_2` on the volume. Cumulative gauges over the 228 s of the run; the Ray-queue
+run and the October 24 socket run (different game and preset, two T4 servers) beside it:
+
+| | ray + slots | ray + queue (`ray_gpu_1`) | mp + socket, Oct 24 |
+|---|---|---|---|
+| states/s, total / per actor | 22 300 / 2 716 | 1 820 / 228 | 22 687 / 2 836 |
+| versions in 240 s (batch 256 x ratio 2) | 16 | 1 | – |
+| actor time waiting for the server | 67 % | 90 % | 3 % |
+| server eval / io / idle | 73 / 21 / 3 % | 6 / 89 / 3 % | 48 / 31 / 19 % |
+| rounds/s, states per round | 357, 61 | 14, 127 | – , 28 |
+| eval per round / per state (T4) | 2.0 ms / 33 µs | 4.4 ms / 34 µs | 1.2 ms / 43 µs |
+| server io per request | 76 µs | 3.9 ms | – |
+| arena | v0 -1.00, v5 +1.00, v12 +1.00 (saturated, budget doubled) | v0 only | – |
+
+Reading. The request path is fixed: 76 µs of server io per request against 3.9 ms, 50x, and
+the box runs 12x more states with the same roles, images and launcher, the only difference
+being that the actors talk to the server over TCP connections Ray knows nothing about. The
+system is now where the mp runtime was on this box class: per actor the same 2.7-2.8k
+states/s, and the one T4 server is the limit (73 % evaluating, 3 % idle, the actors waiting
+67 % of their time for it; the October run had two servers and its actors did not wait). The
+remaining Ray links behave as on the laptop: the learner is data-bound by the ratio (800
+steps = exactly 2 x the 102 853 positions generated), the replay service still spends half its
+time in empty non-blocking gets on the Ray ingest queue (not binding: 4 s of sampling in
+228 s), reports and flags are invisible. Next for throughput on a box like this would be a
+second GPU server or the server-side work (CUDA graphs, bf16) that is in progress on the mp
+side; both are orthogonal to the runtime. Step 9 (multi-node) can proceed on this link: the
+addresses are node IPs already.
+
+### Ray step 9, part 1: two nodes on GCP (2026-10-30)
+
+The user's GCP project (`gradient-483819`, europe-west4) instead of Nebius for the first
+multi-node run, as a debugging ground. Quota there: T4 and L4 one each on demand, two each
+preemptible, A100 one preemptible; `SSD_TOTAL_GB` 500 (SkyPilot's default 256 GB disk x 2
+nodes exceeded it: `disk_size: 100`). SkyPilot's nodes are identical, so the cluster is two
+spot n1-highmem-8 + T4 (`infra/sky/gcp_two_t4.yaml`), about $0.5/h: node 0 is the stateful
+node (Ray head with 5 CPU slots and a `stateful` resource; driver, learner + server sharing
+its T4, replay, arena), node 1 offers its 8 vCPUs and gets the 8 actors. Nothing on node 1
+touches files, so the run directory stays on node 0's disk and no shared storage is needed
+for this layout (it becomes necessary when servers or the arena spread across nodes).
+
+Three lessons from the first launches, all in the task file now: SkyPilot's job runner sets
+`OMP_NUM_THREADS=1`, which `nproc` honours (the worker offered 1 CPU slot; the runtime's slot
+check refused to start with 13 roles on 6 slots instead of hanging: `getconf _NPROCESSORS_ONLN`);
+`ray stop` on the head also stops SkyPilot's own Ray on that node and leaves the cluster in
+INIT (`sky start` recovers it; ours now runs under its own `--temp-dir` and is stopped by
+killing those processes only); the launcher's exit code must be carried out of the run section.
+
+Run `gcp_1`: othello6 resnet 4x64, 60 sims, 8 actors G16 K2, 1 server, 1 learner, batch 256,
+ratio 2, slots transport across the two nodes, 240 s:
+
+| | GCP two nodes, ray + slots | Modal T4:2 one box, ray + slots |
+|---|---|---|
+| states/s, total / per actor | 15 000-17 500 / ~2 000 | 22 300 / 2 716 |
+| versions in 240 s | 12 | 16 |
+| actor time waiting | 68 % | 67 % |
+| server eval / io / idle | 80 / 14 / 3 % | 73 / 21 / 3 % |
+| server eval per round (T4) | 3.2 ms (shared with the learner) | 2.0 ms |
+| server io per request | 70 µs (TCP across nodes) | 76 µs (loopback) |
+
+The multi-node link costs nothing visible: 70 µs of server io per request over the network
+against 76 µs on one box; the box is server-bound as before, with the T4 slower per round
+because the learner shares it, and the n1 vCPUs slower per actor than Modal's. The cluster
+came down with no instances left.
+
+Follow-up the same evening: the two-node run's learner did not learn (value loss flat at
+0.95 for 12 versions), and neither did the same configuration single-node on the GCP head
+with the mp runtime, nor on the laptop, while the Modal run of the afternoon and the user's
+`oth6_1` had learned. Bisecting by commit on the laptop GPU with `oth6_1`'s configuration
+(200 sims, alpha 1, 8 temperature moves, ratio 4): 8d16351 learned 3 of 3 times (value loss
+0.76 -> 0.56 in 240 s), every later commit stayed flat 7 of 7 times, and reverting every
+functional line of the GPU-server commit did not restore it. The published nets told the
+story: identical at v0, but by v35 the flat runs' value head had its first ReLU 100 % dead
+(constant value output) and the policy head's ReLU 83 % dead, against no dead units in the
+learning runs: a dead-ReLU collapse after the un-normalised 1x1 head convolutions, on a
+knife edge that the runtime, the node layout and the transport had nothing to do with. The
+user found the same in an independent run; the fix is 780ffff (no ReLU after the head's 1x1
+convs, value output starting at zero). With it, on the laptop GPU: the 60-sim GCP
+configuration 0.94 -> 0.62 by step 750, the 200-sim configuration 1.00 -> 0.56 by step 1500.
+The multi-node figures above (throughput, link cost) are unaffected; a re-run with the fix is
+not needed for step 9's question.
+
+### Ray step 9, part 2: four CPU nodes, the run directory on a bucket (GCP, 2026-10-30/31)
+
+`infra/sky/gcp_cpu_cluster.yaml`: four on-demand n2-standard-8 (preemptible CPU quota is 0),
+the bucket `gs://gradient-483819-az-runs` mounted on every node at the run directory
+(SkyPilot `MOUNT_CACHED`: local write cache, background upload). Node 0: Ray head with 4 CPU
+slots + `stateful` (driver, learner, replay, arena); nodes 1-3: 8 slots each + `worker`; the
+two servers pinned to `worker` with the new `--server-node` (so they reload weights across
+nodes through the bucket), 20 actors in the remaining slots. Small config (tictactoe MLP 2x64,
+25 sims, G16 K2, batch 64, ratio 2, publish every 20), 240 s. Three launches, two problems:
+
+1. **Livelock on the ingest queue** (`cpu_1`, no version in 15 min). Stack dumps: the actors
+   blocked in `ingest_queue.put` (queue full), the replay in `ingest_queue.get(block=False)`,
+   the learner waiting for its first batch. The replay's drain loop ran until the queue was
+   empty, and with 20 actors refilling a remote Ray queue whose every `get` is a ~1-2 ms round
+   trip, it never was: the learners were never served. Fix 294a450: the drain is bounded
+   (`INGEST_BATCH` 256 games per pass), production beyond the ingest rate throttles the actors
+   on `put`, which is the right back-pressure. Side findings: the driver does not enforce
+   `max_time` while no cycle completes (a stalled run lives until cancelled), and a file the
+   cached mount is still writing is not on the bucket (snapshots appeared only at the end).
+2. **Servers crashed on a published file not yet visible on their node** (`cpu_2`: v1 was
+   published, both servers died with `FileNotFoundError` on `v000001.pt`, the driver aborted
+   with the exit code propagated). The board (a Ray actor) announces a version the instant the
+   learner writes it on node 0; the cached mount delivers the file to node 3 seconds later.
+   Fix 99036a5: `maybe_reload` treats a missing file as "not here yet" (counted as
+   `not_visible`) and keeps serving the current version; the file is loaded on a later round.
+
+`cpu_3` with both fixes, 240 s: 20 versions, exit 0, every artefact on the bucket (params,
+checkpoint directory, metrics, snapshots, arena):
+
+| | value |
+|---|---|
+| states/s, total / per actor | ~47 000-53 000 / ~2 400 |
+| actor time waiting for the servers | 13-18 % |
+| servers (2, CPU, node 3) eval / io / idle | 45 / 29 / 12 % each, ~1 000 rounds/s |
+| reloads per server / rounds served a version behind the board | 19 / 103 000 of 242 000 (43 % of the time) |
+| bucket delay per version, from the above | ~5 s |
+| learner steps in 238 s / time waiting for batches | 400 / 94 % |
+| replay time in ingest / positions ingested / samples served | 98 % / 742 000 / 25 600 |
+| samples owed to the learner at the end | 1.46 M |
+
+Reading. The network and the storage both work: actors on three nodes drive servers on a
+fourth at 50k states/s with little waiting, and the weights, checkpoint and logs flow through
+the bucket. The costs are now visible and both sit on Ray queues: the servers served stale
+weights 43 % of the time because the bucket takes ~5 s to deliver a 28 kB file (a version
+every 12 s here; harmless with slower publishing, and the figure to beat for any push-based
+weight distribution), and the learner was starved: 400 steps in four minutes against a budget
+of 1.46 M samples, because the replay spent 98 % of its time ingesting 742k positions one
+record per cross-node round trip and served a batch between drains. The ingest link, invisible
+on one box, is the bottleneck of the scattered layout. Next lever, not done: fetch batches from
+the Ray ingest queue in one round trip (`get_nowait_batch`), or carry the ingest over the same
+socket transport as the requests. Cost of the three launches: about $1.60 for an hour of four
+nodes.

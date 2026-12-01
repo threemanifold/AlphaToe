@@ -2,7 +2,8 @@ import numpy as np
 import pytest
 import torch
 
-from agents import AlphaZeroAgent, ConvPolicyValueNet, MinimaxAgent, NetAgent, NetworkEvaluator, PolicyValueNet, make_net, play_game
+from agents import (AlphaZeroAgent, ConvPolicyValueNet, MinimaxAgent, NetAgent, NetworkEvaluator, PolicyValueNet,
+                    ResNetPolicyValueNet, make_net, play_game)
 from games import make_game
 from training import ReplayBuffer, Sample, TrainConfig, exact_eval, play_selfplay_game, solve, train
 from training.trainer import Trainer
@@ -170,6 +171,99 @@ def test_conv_net_shapes_roundtrip_and_agent(tmp_path):
     assert action in g.legal_actions(s)
     with pytest.raises(ValueError):
         make_net(make_game("connect2"), arch="conv")       # 1-D board has no (planes, rows, cols)
+
+
+@pytest.mark.parametrize("norm", ["rms", "layer", "batch", "none"])
+def test_resnet_shapes_roundtrip_and_modes(norm, tmp_path):
+    g = make_game("othello6")
+    torch.manual_seed(0)
+    net = make_net(g, arch="resnet", channels=16, n_layers=2, norm=norm)
+    assert isinstance(net, ResNetPolicyValueNet) and net.describe() == f"resnet 2x16ch {norm}"
+    s = g.initial_state()
+    pri, v = NetworkEvaluator(net).evaluate(g, s)
+    assert pri.shape == (37,) and np.isclose(pri.sum(), 1) and -1 <= v <= 1
+    assert np.all(pri[~g.legal_mask(s)] == 0)               # pass included in the mask
+    net.save(tmp_path / "r.pt", version=3)
+    net2 = PolicyValueNet.load(tmp_path / "r.pt")
+    assert isinstance(net2, ResNetPolicyValueNet) and net2.config == net.config
+    x = torch.as_tensor(np.stack([g.encode(s)] * 3))
+    net.eval()
+    for a, b in zip(net(x), net2(x)):
+        assert torch.allclose(a, b)
+    # train one step so a BatchNorm's running statistics move away from their initial values
+    net.train()
+    pol, val = net(x)
+    (pol.sum() + val.sum()).backward()
+    net.eval()
+    one, many = net(x[:1]), net(x)
+    if norm != "batch":
+        # batch-free norms: training and inference compute the same function, at any batch size
+        net.train()
+        for a, b in zip(net(x), many):
+            assert torch.allclose(a, b, atol=1e-6)
+    for a, b in zip(one, many):                             # inference never depends on the rest of the batch
+        assert torch.allclose(a[0], b[0], atol=1e-6)
+
+
+def test_resnet_head_relu_only_with_batch_norm_and_old_files_keep_theirs(tmp_path):
+    g = make_game("othello6")
+    rms, bn = make_net(g, arch="resnet", channels=8, n_layers=1), make_net(g, arch="resnet", channels=8, n_layers=1, norm="batch")
+    assert rms.config["head_relu"] is False and isinstance(rms.value_head[2], torch.nn.Identity)
+    assert bn.config["head_relu"] is True and isinstance(bn.value_head[2], torch.nn.ReLU)
+    s = g.initial_state()
+    assert NetworkEvaluator(rms).evaluate(g, s)[1] == 0.0        # zero-initialised value output
+    rms.save(tmp_path / "old.pt", version=1)                      # a file from before the option: no head_relu key
+    ckpt = torch.load(tmp_path / "old.pt", weights_only=False); del ckpt["config"]["head_relu"]
+    torch.save(ckpt, tmp_path / "old.pt")
+    old = PolicyValueNet.load(tmp_path / "old.pt")
+    assert old.config["head_relu"] is True and isinstance(old.value_head[2], torch.nn.ReLU)
+
+
+@pytest.mark.parametrize("bf16", [False, True])
+def test_resnet_value_head_learns_a_learnable_target(bf16):
+    """Regression for oth8_1, whose value head died (constant output) within ~300 steps: on random
+    positions labelled with who is ahead in discs, the value loss must fall well below the labels'
+    variance and the predictions must vary."""
+    g = make_game("othello6")
+    rng, torch_seed = np.random.default_rng(0), torch.manual_seed(0)
+    obs, masks, z = [], [], []
+    while len(z) < 1024:
+        s = g.initial_state()
+        for _ in range(int(rng.integers(0, 30))):
+            if g.is_terminal(s):
+                break
+            acts = g.legal_actions(s)
+            s = g.next_state(s, acts[int(rng.integers(len(acts)))])
+        if g.is_terminal(s):
+            continue
+        mine, theirs = s.discs(s.player).bit_count(), s.discs(-s.player).bit_count()
+        if mine == theirs:
+            continue
+        obs.append(g.encode(s)); masks.append(g.legal_mask(s)); z.append(1.0 if mine > theirs else -1.0)
+    obs, masks, z = np.stack(obs), np.stack(masks), np.array(z, np.float32)
+    pol = masks / masks.sum(1, keepdims=True)
+    net = make_net(g, arch="resnet", channels=16, n_layers=2)
+    tr = Trainer(net, lr=1e-3, batch_size=64, seed=0, bf16=bf16)
+    tr.train((obs, pol, masks, z), steps=400)
+    with torch.no_grad():
+        _, v = net(torch.as_tensor(obs))
+    assert float(((v - torch.as_tensor(z)) ** 2).mean()) < 0.5 * float(z.var()) and float(v.std()) > 0.2
+
+
+def test_configs_resolve_the_default_norm():
+    from async_az.async_loop import AsyncConfig
+    assert TrainConfig(arch="resnet").norm == "rms" == AsyncConfig(arch="resnet").norm
+    assert AsyncConfig(arch="resnet", norm="batch").norm == "batch"
+    assert TrainConfig().norm is None                        # the MLP's default: no norm
+
+
+def test_resnet_rejects_flat_boards_and_unknown_norms():
+    with pytest.raises(ValueError):
+        make_net(make_game("connect2"), arch="resnet")
+    with pytest.raises(ValueError):
+        make_net(make_game("othello6"), arch="resnet", norm="group")
+    with pytest.raises(ValueError):
+        make_net(make_game("othello6"), arch="conv", norm="rms")    # the plain conv trunk has no norm
 
 
 def test_mlp_options_residual_norm_heads(tmp_path):

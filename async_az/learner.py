@@ -34,7 +34,7 @@ from games import make_game
 from training.trainer import Trainer
 from .parallel import make_strategy
 from .replay_buffer import PrefetchSampler, ReplayClient
-from .stats import Reporter, Snapshot, Stats
+from .stats import Reporter, Snapshot, Stats, hello
 
 CHECKPOINT = "checkpoint"
 
@@ -80,16 +80,18 @@ def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_e
         torch.set_num_threads(cfg.learner_threads)
     torch.manual_seed(cfg.seed)                   # the same initial weights on every rank
     game = make_game(cfg.game)
-    net = make_net(game, arch=cfg.arch, hidden=cfg.hidden, n_layers=cfg.n_layers, channels=cfg.channels)
+    net = make_net(game, arch=cfg.arch, hidden=cfg.hidden, n_layers=cfg.n_layers, channels=cfg.channels, norm=cfg.norm)
     strategy = make_strategy(cfg.strategy or ("single" if world == 1 else "ddp"), backend=cfg.backend)
     strategy.setup(rank, world, device, init)
     trainer = Trainer(strategy.wrap(net), lr=cfg.lr, weight_decay=cfg.weight_decay,
-                      batch_size=strategy.local_batch(cfg.batch_size), value_weight=cfg.value_weight, seed=cfg.seed)
+                      batch_size=strategy.local_batch(cfg.batch_size), value_weight=cfg.value_weight, seed=cfg.seed,
+                      bf16=cfg.bf16)
     out_dir = Path(cfg.out_dir) if cfg.out_dir else None
     version, step, resumes = 0, 0, 0
     if resume is not None:
         strategy.load(resume.dir / "model", trainer)
         version, step, resumes = resume.version, resume.step, resume.resumes + 1
+    reports.put(hello("learner", rank, strategy.device))
     if strategy.is_publisher:
         strategy.publish(store, version, step=step)
         reports.put(("ready", rank, {"describe": net.describe(), "n_params": net.n_params()}))
@@ -147,4 +149,6 @@ def run_learner_process(rank: int, world: int, cfg, store, conn, reports, stop_e
         pass
     finally:
         rep.final(snap)
+        if client is not None:
+            client.stop()                 # the replay service drops this learner at once
         strategy.teardown()

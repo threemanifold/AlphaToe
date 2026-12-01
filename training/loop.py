@@ -36,7 +36,7 @@ import numpy as np
 import torch
 
 from agents import make_net
-from agents.network import PolicyValueNet
+from agents.network import PolicyValueNet, default_norm
 from games import make_game
 from .buffer import ReplayBuffer
 from .exact_eval import exact_eval, solve
@@ -74,10 +74,11 @@ class TrainConfig:
     lr: float = 1e-3
     weight_decay: float = 1e-4
     value_weight: float = 1.0                  # weight of the value MSE in the loss (policy CE has weight 1)
-    arch: str = "mlp"                          # "mlp" or "conv" (see agents/network.py)
+    arch: str = "mlp"                          # "mlp", "conv" or "resnet" (see agents/network.py)
     hidden: int = 128                          # mlp width
-    n_layers: int = 2                          # mlp or conv depth
-    channels: int = 64                         # conv width
+    n_layers: int = 2                          # mlp or conv depth, resnet blocks
+    channels: int = 64                         # conv / resnet width
+    norm: str | None = None                    # normalization ("rms", "layer", "batch", "none"); None: the arch's default
     eval_games: int = 0                        # arena games per evaluation (0 = skip)
     eval_every: int = 1                        # run the arena every n iterations (always on the last one)
     eval_sims: int | None = None               # sims for the arena agent (None -> n_simulations)
@@ -90,6 +91,9 @@ class TrainConfig:
     run_name: str | None = None
     seed: int = 0
     extra: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.norm = default_norm(self.arch, self.norm)   # saved runs compare the resolved value on resume
 
     @property
     def name(self) -> str:
@@ -113,7 +117,7 @@ def arena(game, net, n_games: int, n_simulations: int, seed: int, opponent: str 
             "eval_opponent": f"mcts({opp_sims}x{opp_rollouts})" if opponent == "mcts" else opponent}
 
 
-ARCH_KEYS = ("game", "arch", "hidden", "n_layers", "channels")   # must match to resume
+ARCH_KEYS = ("game", "arch", "hidden", "n_layers", "channels", "norm")   # must match to resume
 
 
 def save_resume(path: Path, it: int, cfg, net, trainer, buffer, rng, visited, metrics, t_elapsed: float) -> None:
@@ -133,7 +137,7 @@ def train(cfg: TrainConfig, on_iteration: Callable[[dict], None] | None = None,
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
     game = make_game(cfg.game)
-    net = make_net(game, arch=cfg.arch, hidden=cfg.hidden, n_layers=cfg.n_layers, channels=cfg.channels)
+    net = make_net(game, arch=cfg.arch, hidden=cfg.hidden, n_layers=cfg.n_layers, channels=cfg.channels, norm=cfg.norm)
     buffer = ReplayBuffer(game, window=cfg.window, augment=cfg.augment)
     trainer = Trainer(net, lr=cfg.lr, weight_decay=cfg.weight_decay, batch_size=cfg.batch_size,
                       value_weight=cfg.value_weight, seed=cfg.seed)

@@ -145,9 +145,10 @@ def play_h2h(game: str, a: Path, b: Path, cfg: ArenaConfig, seed: int, out: Path
 
 
 def measure(run: Path, game: str, version: int, cfg: ArenaConfig, rows: list[dict], stop=None,
-            log=print) -> list[dict]:
+            log=print, on_row=None) -> list[dict]:
     """Play ``version`` against every configured opponent; append the rows to ``arena.jsonl``
-    and return them. A measurement cut short by ``stop`` writes nothing for that opponent."""
+    (and hand each to ``on_row``) and return them. A measurement cut short by ``stop`` writes
+    nothing for that opponent."""
     ckpt = run / "params" / f"v{version:06d}.pt"
     scratch = run / "arena"
     scratch.mkdir(exist_ok=True)
@@ -162,6 +163,8 @@ def measure(run: Path, game: str, version: int, cfg: ArenaConfig, rows: list[dic
         with open(run / "arena.jsonl", "a") as f:
             f.write(json.dumps(row) + "\n")
         new.append(row)
+        if on_row is not None:
+            on_row(row)
         log(f"{row['time']}  v{version:5d}  vs {kind} {str(opponent):>8}: W {row['wins']:3d} D {row['draws']:3d} "
             f"L {row['losses']:3d}  score {row['score']:+.2f}  ({row['seconds']} s)")
 
@@ -202,8 +205,10 @@ def prune(params: Path, keep: set[int], keep_every: int, keep_last: int) -> list
 
 
 # ---------------------------------------------------------------------------- loop
-def run_arena(run: Path, game: str, cfg: ArenaConfig, stop=None, log=print, max_measurements: int | None = None) -> None:
-    """The loop: poll, measure when due, prune. ``stop()`` ends it (also mid-measurement)."""
+def run_arena(run: Path, game: str, cfg: ArenaConfig, stop=None, log=print, max_measurements: int | None = None,
+              on_row=None) -> None:
+    """The loop: poll, measure when due, prune. ``stop()`` ends it (also mid-measurement);
+    ``on_row(row)`` gets every row as it is written."""
     run = Path(run)
     rows = read_rows(run / "arena.jsonl")
     last_version = max(measured_versions(rows)) if rows else None
@@ -214,7 +219,7 @@ def run_arena(run: Path, game: str, cfg: ArenaConfig, stop=None, log=print, max_
         v = latest_version(run)
         if v is not None and due(time.time(), v, last_time, last_version, cfg) and \
                 (max_measurements is None or n < max_measurements):
-            new = measure(run, game, v, cfg, rows, stop, log)
+            new = measure(run, game, v, cfg, rows, stop, log, on_row)
             if new:
                 rows += new
                 last_version, last_time, n = v, time.time(), n + 1
@@ -231,10 +236,17 @@ def run_arena(run: Path, game: str, cfg: ArenaConfig, stop=None, log=print, max_
             time.sleep(min(0.5, cfg.poll))
 
 
-def run_arena_process(out_dir: str, game: str, cfg: ArenaConfig, stop_event, poll: float = 0.5) -> None:
-    """Process entry point (the async driver's child)."""
+def run_arena_process(out_dir: str, game: str, cfg: ArenaConfig, stop_event, poll: float = 0.5,
+                      report_queue=None) -> None:
+    """Process entry point (the async driver's child). Every row also goes to the driver as
+    ``("arena", 0, row)`` on ``report_queue``."""
+    on_row = None
+    if report_queue is not None:
+        from .stats import hello
+        report_queue.put(hello("arena", 0))
+        on_row = lambda row: report_queue.put(("arena", 0, row))
     run_arena(Path(out_dir), game, cfg, stop=stop_event.is_set,
-              log=lambda s: print(f"[arena] {s}", flush=True))
+              log=lambda s: print(f"[arena] {s}", flush=True), on_row=on_row)
 
 
 def main(argv=None):

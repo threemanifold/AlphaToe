@@ -570,17 +570,20 @@ class SlotTransport(SocketTransport):
 TRANSPORTS = ("queue", "socket", "slots")
 
 
-def make_transport(kind: str, ctx=None, n_servers: int = 1, payload: Payload | None = None):
+def make_transport(kind: str, ctx=None, n_servers: int = 1, payload: Payload | None = None,
+                   addresses: list[str] | None = None):
     """``"queue"``: one shared request queue (``MPTransport``); ``"socket"``: per-pair connections,
-    pickled messages; ``"slots"``: per-pair connections, the slot layout (needs ``payload``)."""
+    pickled messages; ``"slots"``: per-pair connections, the slot layout (needs ``payload``). The
+    per-pair transports listen at Unix socket paths unless ``addresses`` (``host:port`` per
+    server, e.g. on the servers' nodes under Ray) are given."""
     if kind == "queue":
         return MPTransport(ctx)
     if kind == "socket":
-        return SocketTransport(n_servers)
+        return SocketTransport(n_servers, addresses)
     if kind == "slots":
         if payload is None:
             raise ValueError("the slots transport needs a Payload (from the game's shapes)")
-        return SlotTransport(n_servers, payload)
+        return SlotTransport(n_servers, payload, addresses)
     raise ValueError(f"unknown transport {kind!r} ({' | '.join(TRANSPORTS)})")
 
 

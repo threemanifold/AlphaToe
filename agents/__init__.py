@@ -109,7 +109,7 @@ class HumanAgent:
 
 from .evaluators import Evaluator, NetworkEvaluator, RolloutEvaluator, UniformEvaluator  # noqa: E402
 from .mcts import MCTS, MCTSAgent, Node, drive  # noqa: E402
-from .network import ARCHS, ConvPolicyValueNet, PolicyValueNet, _PolicyValueBase, make_net  # noqa: E402
+from .network import ARCHS, ConvPolicyValueNet, PolicyValueNet, ResNetPolicyValueNet, _PolicyValueBase, make_net  # noqa: E402
 
 
 def _load_net(net):

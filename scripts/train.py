@@ -40,10 +40,12 @@ def main(argv=None):
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--wd", type=float, default=1e-4, help="weight decay")
     p.add_argument("--value-weight", type=float, default=1.0, help="weight of the value MSE in the loss (policy CE = 1)")
-    p.add_argument("--arch", default="mlp", choices=["mlp", "conv"], help="network trunk")
+    p.add_argument("--arch", default="mlp", choices=["mlp", "conv", "resnet"], help="network trunk")
     p.add_argument("--hidden", type=int, default=128, help="mlp width")
-    p.add_argument("--layers", type=int, default=2, help="mlp / conv depth")
-    p.add_argument("--channels", type=int, default=64, help="conv width")
+    p.add_argument("--layers", type=int, default=2, help="mlp / conv depth, resnet blocks")
+    p.add_argument("--channels", type=int, default=64, help="conv / resnet width")
+    p.add_argument("--norm", default=None, choices=["rms", "layer", "batch", "none"],
+                   help="normalization (default: none for mlp, rms for resnet)")
     p.add_argument("--eval-games", type=int, default=0, help="arena games per evaluation (0 = off)")
     p.add_argument("--eval-every", type=int, default=1, help="run the arena every n iterations (and on the last)")
     p.add_argument("--eval-sims", type=int, default=None, help="sims for the arena agent (default --sims)")
@@ -63,7 +65,7 @@ def main(argv=None):
     cfg = TrainConfig(game=args.game, iterations=args.iters, games_per_iter=args.games, n_simulations=args.sims,
                       c=args.c, dirichlet_alpha=args.alpha, dirichlet_eps=args.eps, temperature_moves=args.temp_moves,
                       window=args.window, augment=not args.no_augment, passes=args.passes, min_steps=args.min_steps, steps=args.steps, batch_size=args.batch,
-                      lr=args.lr, weight_decay=args.wd, value_weight=args.value_weight, arch=args.arch, hidden=args.hidden, n_layers=args.layers, channels=args.channels,
+                      lr=args.lr, weight_decay=args.wd, value_weight=args.value_weight, arch=args.arch, hidden=args.hidden, n_layers=args.layers, channels=args.channels, norm=args.norm,
                       eval_games=args.eval_games, eval_every=args.eval_every, eval_sims=args.eval_sims,
                       eval_opponent=args.eval_opponent or ("minimax" if args.game in SOLVABLE else "mcts"),
                       eval_opp_sims=args.eval_opp_sims, eval_opp_rollouts=args.eval_opp_rollouts,

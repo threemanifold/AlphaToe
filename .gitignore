@@ -9,3 +9,4 @@ checkpoints/
 **/plots
 **/datasets
 analysis/async_az/results/report.html
+infra/.pod.json

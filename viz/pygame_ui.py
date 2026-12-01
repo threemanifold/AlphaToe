@@ -1,5 +1,5 @@
 """
-Interactive pygame window for all three games.
+Interactive pygame window for every game.
 
 Usage (interactive, human vs agent)::
 
@@ -16,6 +16,8 @@ Usage (watch an algorithm from your own loop, e.g. during training)::
 Controls
 --------
 * click            play a move (when a human is to move)
+* S                pass, in games that have one (only when passing is the only legal move;
+                   a click anywhere on the board does the same then)
 * SPACE            step: let the agent to move play one move (paused mode)
 * P                toggle auto-play (agents move on their own with a delay)
 * U / LEFT         undo one move / step back in replay
@@ -165,6 +167,11 @@ class GameWindow:
         return (not self.state.is_terminal
                 and isinstance(self.agents.get(self.state.player), HumanAgent))
 
+    def must_pass(self) -> bool:
+        """The mover has no move but the pass action (Othello)."""
+        p = self.geo.pass_action
+        return p is not None and not self.state.is_terminal and self.game.legal_actions(self.state) == [p]
+
     # --------------------------------------------------------------- geometry
     def _cell_rect(self, r: int, c: int) -> pygame.Rect:
         return pygame.Rect(self.margin + c * self.cell, self.margin + r * self.cell, self.cell, self.cell)
@@ -179,6 +186,11 @@ class GameWindow:
 
     # ---------------------------------------------------------------- drawing
     def _draw_mark(self, surf, rect: pygame.Rect, v: int, width: int, shrink: float = 0.28):
+        if self.geo.stone == "disc" and v in (1, -1):
+            radius = int(rect.width * 0.4)
+            pygame.draw.circle(surf, X_COLOR if v == 1 else O_COLOR, rect.center, radius)
+            pygame.draw.circle(surf, GRID, rect.center, radius, 2)
+            return
         pad = int(rect.width * shrink)
         if v == 1:
             pygame.draw.line(surf, X_COLOR, (rect.left + pad, rect.top + pad), (rect.right - pad, rect.bottom - pad), width)
@@ -192,18 +204,23 @@ class GameWindow:
         board_rect = pygame.Rect(self.margin, self.margin, self.board_w, self.board_h)
         pygame.draw.rect(self.screen, (255, 255, 255), board_rect)
 
-        # active-region tint
-        for r, c in geo.highlight_cells(s):
-            pygame.draw.rect(self.screen, HILITE, self._cell_rect(r, c))
+        # active-region tint (disc games mark their legal cells with a dot on top instead, below)
+        if geo.stone != "disc":
+            for r, c in geo.highlight_cells(s):
+                pygame.draw.rect(self.screen, HILITE, self._cell_rect(r, c))
 
         # policy heat-map + numbers
         policy = info.get("policy") if self.show_overlay else None
         q = info.get("q") if self.show_overlay else None
+        numbered: set[tuple[int, int]] = set()   # cells carrying overlay text
         if policy is not None:
             policy = np.asarray(policy, dtype=float)
             pmax = policy.max() if policy.max() > 0 else 1.0
             for a in np.flatnonzero(policy > 1e-4):
+                if geo.rc_of(int(a)) is None:   # pass: shown in the panel
+                    continue
                 r, c = geo.rc_of(int(a))
+                numbered.add((r, c))
                 rect = self._cell_rect(r, c)
                 t = 0.1 + 0.4 * policy[a] / pmax + 0.4 * policy[a]
                 pygame.draw.rect(self.screen, _heat(min(t, 0.9)), rect)
@@ -232,8 +249,16 @@ class GameWindow:
                 if v:
                     self._draw_mark(self.screen, self._cell_rect(r, c), v, width)
 
+        # legal moves of a disc game: a small dot in the mover's colour, in the corner where overlay text is
+        if geo.stone == "disc":
+            radius = max(4, self.cell // 10)
+            for r, c in geo.highlight_cells(s):
+                rect = self._cell_rect(r, c)
+                at = (rect.left + 2 * radius, rect.top + 2 * radius) if (r, c) in numbered else rect.center
+                pygame.draw.circle(self.screen, X_COLOR if s.player == 1 else O_COLOR, at, radius)
+
         # last move
-        if self.last_action is not None:
+        if self.last_action is not None and geo.rc_of(self.last_action) is not None:
             r, c = geo.rc_of(self.last_action)
             pygame.draw.rect(self.screen, LAST, self._cell_rect(r, c).inflate(-4, -4), 3)
 
@@ -268,6 +293,17 @@ class GameWindow:
             name = who.name if who else "external"
             line(f"{symbol(s.player)} to move  ({name})", dy=26)
         line(f"move {len(self.history)}" + (f"   active board {s.active}" if hasattr(s, "active") and s.active >= 0 else ""), color=MUTED)
+        if self.geo.status(s):
+            line(self.geo.status(s), color=MUTED)
+        if self.last_action is not None and self.last_action == self.geo.pass_action:
+            line(f"{symbol(-s.player)} had no move and passed", color=MUTED)
+        if self.human_to_move() and self.must_pass():
+            line("no legal move: click or S to pass", color=X_COLOR)
+        policy = info.get("policy")
+        if policy is not None and self.geo.pass_action is not None and self.show_overlay:
+            pp = float(np.asarray(policy)[self.geo.pass_action])
+            if pp > 1e-4:
+                line(f"pass: {pp:.2f}", color=MUTED)
         y += 6
 
         # value bar
@@ -297,7 +333,8 @@ class GameWindow:
         mode = "auto" if self.autoplay else "paused (SPACE steps)"
         line(f"mode: {mode}  delay {self.move_delay:.1f}s", self.small, MUTED, dy=16)
         line(f"overlay: {'on' if self.show_overlay else 'off'}", self.small, MUTED, dy=20)
-        for t in ["click  play", "SPACE  step agent", "P  auto-play on/off", "U/LEFT undo  RIGHT redo",
+        keys = ["click  play"] + (["S  pass (when forced)"] if self.geo.pass_action is not None else [])
+        for t in keys + ["SPACE  step agent", "P  auto-play on/off", "U/LEFT undo  RIGHT redo",
                   "R  reset", "H  overlay on/off", "+/-  speed", "ESC  quit"]:
             line(t, self.small, MUTED, dy=15)
 
@@ -339,6 +376,9 @@ class GameWindow:
                 self.redo()
             elif ev.key == pygame.K_SPACE:
                 self.agent_step()
+            elif ev.key == pygame.K_s and self.human_to_move() and self.must_pass():
+                self._apply(self.geo.pass_action, {"agent": "human"})
+                self.message = ""
             elif ev.key == pygame.K_p:
                 self.autoplay = not self.autoplay
                 self.last_move_time = time.time()
@@ -350,7 +390,10 @@ class GameWindow:
                 self.move_delay = min(5.0, self.move_delay * 1.5 + 0.05)
         if ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and self.human_to_move():
             rc = self._cell_at(ev.pos)
-            if rc is not None:
+            if rc is not None and self.must_pass():
+                self._apply(self.geo.pass_action, {"agent": "human"})
+                self.message = ""
+            elif rc is not None:
                 a = self.geo.action_at(*rc)
                 if a in self.game.legal_actions(self.state):
                     self._apply(a, {"agent": "human"})

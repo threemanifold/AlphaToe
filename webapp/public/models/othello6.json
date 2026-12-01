@@ -1,0 +1,360 @@
+{
+ "name": "AlphaToe",
+ "game": "othello6",
+ "arch": "resnet",
+ "obs_shape": [
+  4,
+  6,
+  6
+ ],
+ "action_size": 37,
+ "channels": 64,
+ "n_blocks": 4,
+ "value_hidden": 64,
+ "norm": "rms",
+ "head_relu": false,
+ "eps": 1.1920928955078125e-07,
+ "n_params": 303697,
+ "dtype": "float32",
+ "endian": "little",
+ "tensors": [
+  {
+   "name": "trunk.0.weight",
+   "shape": [
+    64,
+    4,
+    3,
+    3
+   ],
+   "offset": 0,
+   "length": 2304
+  },
+  {
+   "name": "trunk.0.bias",
+   "shape": [
+    64
+   ],
+   "offset": 9216,
+   "length": 64
+  },
+  {
+   "name": "trunk.1.norm.weight",
+   "shape": [
+    64
+   ],
+   "offset": 9472,
+   "length": 64
+  },
+  {
+   "name": "trunk.3.conv1.weight",
+   "shape": [
+    64,
+    64,
+    3,
+    3
+   ],
+   "offset": 9728,
+   "length": 36864
+  },
+  {
+   "name": "trunk.3.conv1.bias",
+   "shape": [
+    64
+   ],
+   "offset": 157184,
+   "length": 64
+  },
+  {
+   "name": "trunk.3.norm1.norm.weight",
+   "shape": [
+    64
+   ],
+   "offset": 157440,
+   "length": 64
+  },
+  {
+   "name": "trunk.3.conv2.weight",
+   "shape": [
+    64,
+    64,
+    3,
+    3
+   ],
+   "offset": 157696,
+   "length": 36864
+  },
+  {
+   "name": "trunk.3.conv2.bias",
+   "shape": [
+    64
+   ],
+   "offset": 305152,
+   "length": 64
+  },
+  {
+   "name": "trunk.3.norm2.norm.weight",
+   "shape": [
+    64
+   ],
+   "offset": 305408,
+   "length": 64
+  },
+  {
+   "name": "trunk.4.conv1.weight",
+   "shape": [
+    64,
+    64,
+    3,
+    3
+   ],
+   "offset": 305664,
+   "length": 36864
+  },
+  {
+   "name": "trunk.4.conv1.bias",
+   "shape": [
+    64
+   ],
+   "offset": 453120,
+   "length": 64
+  },
+  {
+   "name": "trunk.4.norm1.norm.weight",
+   "shape": [
+    64
+   ],
+   "offset": 453376,
+   "length": 64
+  },
+  {
+   "name": "trunk.4.conv2.weight",
+   "shape": [
+    64,
+    64,
+    3,
+    3
+   ],
+   "offset": 453632,
+   "length": 36864
+  },
+  {
+   "name": "trunk.4.conv2.bias",
+   "shape": [
+    64
+   ],
+   "offset": 601088,
+   "length": 64
+  },
+  {
+   "name": "trunk.4.norm2.norm.weight",
+   "shape": [
+    64
+   ],
+   "offset": 601344,
+   "length": 64
+  },
+  {
+   "name": "trunk.5.conv1.weight",
+   "shape": [
+    64,
+    64,
+    3,
+    3
+   ],
+   "offset": 601600,
+   "length": 36864
+  },
+  {
+   "name": "trunk.5.conv1.bias",
+   "shape": [
+    64
+   ],
+   "offset": 749056,
+   "length": 64
+  },
+  {
+   "name": "trunk.5.norm1.norm.weight",
+   "shape": [
+    64
+   ],
+   "offset": 749312,
+   "length": 64
+  },
+  {
+   "name": "trunk.5.conv2.weight",
+   "shape": [
+    64,
+    64,
+    3,
+    3
+   ],
+   "offset": 749568,
+   "length": 36864
+  },
+  {
+   "name": "trunk.5.conv2.bias",
+   "shape": [
+    64
+   ],
+   "offset": 897024,
+   "length": 64
+  },
+  {
+   "name": "trunk.5.norm2.norm.weight",
+   "shape": [
+    64
+   ],
+   "offset": 897280,
+   "length": 64
+  },
+  {
+   "name": "trunk.6.conv1.weight",
+   "shape": [
+    64,
+    64,
+    3,
+    3
+   ],
+   "offset": 897536,
+   "length": 36864
+  },
+  {
+   "name": "trunk.6.conv1.bias",
+   "shape": [
+    64
+   ],
+   "offset": 1044992,
+   "length": 64
+  },
+  {
+   "name": "trunk.6.norm1.norm.weight",
+   "shape": [
+    64
+   ],
+   "offset": 1045248,
+   "length": 64
+  },
+  {
+   "name": "trunk.6.conv2.weight",
+   "shape": [
+    64,
+    64,
+    3,
+    3
+   ],
+   "offset": 1045504,
+   "length": 36864
+  },
+  {
+   "name": "trunk.6.conv2.bias",
+   "shape": [
+    64
+   ],
+   "offset": 1192960,
+   "length": 64
+  },
+  {
+   "name": "trunk.6.norm2.norm.weight",
+   "shape": [
+    64
+   ],
+   "offset": 1193216,
+   "length": 64
+  },
+  {
+   "name": "policy_head.0.weight",
+   "shape": [
+    2,
+    64,
+    1,
+    1
+   ],
+   "offset": 1193472,
+   "length": 128
+  },
+  {
+   "name": "policy_head.0.bias",
+   "shape": [
+    2
+   ],
+   "offset": 1193984,
+   "length": 2
+  },
+  {
+   "name": "policy_head.4.weight",
+   "shape": [
+    37,
+    72
+   ],
+   "offset": 1193992,
+   "length": 2664
+  },
+  {
+   "name": "policy_head.4.bias",
+   "shape": [
+    37
+   ],
+   "offset": 1204648,
+   "length": 37
+  },
+  {
+   "name": "value_head.0.weight",
+   "shape": [
+    1,
+    64,
+    1,
+    1
+   ],
+   "offset": 1204796,
+   "length": 64
+  },
+  {
+   "name": "value_head.0.bias",
+   "shape": [
+    1
+   ],
+   "offset": 1205052,
+   "length": 1
+  },
+  {
+   "name": "value_head.4.weight",
+   "shape": [
+    64,
+    36
+   ],
+   "offset": 1205056,
+   "length": 2304
+  },
+  {
+   "name": "value_head.4.bias",
+   "shape": [
+    64
+   ],
+   "offset": 1214272,
+   "length": 64
+  },
+  {
+   "name": "value_head.6.weight",
+   "shape": [
+    1,
+    64
+   ],
+   "offset": 1214528,
+   "length": 64
+  },
+  {
+   "name": "value_head.6.bias",
+   "shape": [
+    1
+   ],
+   "offset": 1214784,
+   "length": 1
+  }
+ ],
+ "source": {
+  "checkpoint": "checkpoints/oth6_2/params/v005937.pt",
+  "iteration": null,
+  "version": 5937,
+  "run": "oth6_2"
+ }
+}

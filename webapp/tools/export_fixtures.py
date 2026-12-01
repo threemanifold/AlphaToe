@@ -3,6 +3,7 @@ Parity fixtures for the TypeScript tests (run from the repo root):
 
     uv run python webapp/tools/export_fixtures.py --game ultimate --model webapp/public/models/ultimate.json --out webapp/tests/fixtures/ultimate.json
     uv run python webapp/tools/export_fixtures.py --game tictactoe --model webapp/public/models/tictactoe.json --out webapp/tests/fixtures/tictactoe.json
+    uv run python webapp/tools/export_fixtures.py --game othello6 --model webapp/public/models/othello6.json --out webapp/tests/fixtures/othello6.json --games 24
 
 Plays random games and records, per position: the move sequence from the start, the player
 to move, legal actions, the encoded planes, the outcome if terminal, and the exported

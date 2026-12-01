@@ -29,14 +29,14 @@ describe("MCTS tactics on tic-tac-toe", () => {
     const m = new MCTS(game, net);
     const root = new Node(game.initial(), 1);
     const types = [...m.run(root, 1)].map((e) => e.type);
-    expect(types.slice(0, net.manifest.n_layers + 1).every((t) => t === "net")).toBe(true);   // root expansion
+    expect(types.slice(0, net.manifest.n_layers! + 1).every((t) => t === "net")).toBe(true);   // root expansion
     expect(types).toContain("select"); expect(types).toContain("leaf"); expect(types).toContain("backup");
     expect(types[types.length - 1]).toBe("simulation");
     expect(root.visits).toBe(1);
   });
 });
 
-for (const name of ["tictactoe", "ultimate"]) {
+for (const name of ["tictactoe", "ultimate", "othello6"]) {
   describe(`${name} search agrees with the Python search`, () => {
     const fx = loadFixture(name), net = loadModel(name), game = makeGame(name);
     it("reproduces the seeded, noise-free visit distributions (same argmax, small L1 distance)", () => {
@@ -53,6 +53,6 @@ for (const name of ["tictactoe", "ultimate"]) {
         expect(argmaxTs).toBe(argmaxPy);
         expect(Math.abs(info.value - sr.value)).toBeLessThan(0.1);
       }
-    });
+    }, 60000);
   });
 }

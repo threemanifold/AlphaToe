@@ -1,5 +1,6 @@
 import { Game, GameState } from "../games/types";
-import { Activations, MLP } from "../net/mlp";
+import { MLP } from "../net/mlp";
+import { Activations } from "../net/model";
 import { clear, heatColor, svg, valueColor } from "./dom";
 
 const PLANE_NAMES: Record<string, string[]> = {

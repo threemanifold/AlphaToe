@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { loadFixture, loadModel, makeGame, replay } from "./helpers";
 
-for (const name of ["tictactoe", "ultimate"]) {
+for (const name of ["tictactoe", "ultimate", "othello6"]) {
   describe(`${name} network matches PyTorch`, () => {
     const fx = loadFixture(name), net = loadModel(name), game = makeGame(name);
     it("priors and values agree on every recorded non-terminal position", () => {
@@ -18,13 +18,19 @@ for (const name of ["tictactoe", "ultimate"]) {
         n++;
       }
       expect(n).toBeGreaterThan(50);
-    });
-    it("exposes one activation vector per trunk layer", () => {
+    }, 60000);
+    it("exposes one activation vector per trunk stage", () => {
       const s = game.initial();
       const mask = new Uint8Array(game.actionSize).fill(1);
       const steps = [...net.forwardSteps(game.encode(s), mask)];
-      expect(steps.length).toBe(net.manifest.n_layers + 1);
-      expect(steps[0].acts.hidden[0].length).toBe(net.manifest.hidden);
+      const m = net.manifest, [, rows, cols] = m.obs_shape;
+      if (m.arch === "resnet") {                       // input conv + blocks + heads; C x n x n feature maps
+        expect(steps.length).toBe(m.n_blocks! + 2);
+        expect(steps[0].acts.hidden[0].length).toBe(m.channels! * rows * cols);
+      } else {
+        expect(steps.length).toBe(m.n_layers! + 1);
+        expect(steps[0].acts.hidden[0].length).toBe(m.hidden);
+      }
     });
   });
 }

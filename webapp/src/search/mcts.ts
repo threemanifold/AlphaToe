@@ -4,7 +4,7 @@
  * child as -child.value() (negamax). Terminal nodes return the exact result.
  */
 import { Game, GameState } from "../games/types";
-import { Activations, MLP } from "../net/mlp";
+import { Activations, PolicyValueModel } from "../net/model";
 
 export class Node<S extends GameState = GameState> {
   visits = 0;
@@ -31,7 +31,7 @@ export class MCTS<S extends GameState> {
   readonly dirichletAlpha: number | null;
   readonly dirichletEps: number;
   readonly rng: () => number;
-  constructor(readonly game: Game<S>, readonly net: MLP, opts: SearchOptions = {}) {
+  constructor(readonly game: Game<S>, readonly net: PolicyValueModel, opts: SearchOptions = {}) {
     this.c = opts.c ?? 1.4;
     this.dirichletAlpha = opts.dirichletAlpha ?? null;
     this.dirichletEps = opts.dirichletEps ?? 0.25;

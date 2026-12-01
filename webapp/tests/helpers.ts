@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { MLP, Manifest } from "../src/net/mlp";
+import { modelFromBuffers } from "../src/net/load";
+import { Manifest, PolicyValueModel } from "../src/net/model";
+import { Othello } from "../src/games/othello";
 import { TicTacToe } from "../src/games/tictactoe";
 import { UltimateTicTacToe } from "../src/games/ultimate";
 import { Game, GameState } from "../src/games/types";
@@ -15,15 +17,16 @@ export function loadFixture(game: string): Fixture {
   return JSON.parse(readFileSync(resolve(__dirname, `fixtures/${game}.json`), "utf8"));
 }
 
-export function loadModel(game: string): MLP {
+export function loadModel(game: string): PolicyValueModel {
   const manifest: Manifest = JSON.parse(readFileSync(resolve(__dirname, `../public/models/${game}.json`), "utf8"));
   const buf = readFileSync(resolve(__dirname, `../public/models/${game}.bin`));
   const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-  return MLP.fromBuffers(manifest, ab);
+  return modelFromBuffers(manifest, ab);
 }
 
 export function makeGame(name: string): Game<GameState> {
-  return (name === "ultimate" ? new UltimateTicTacToe() : new TicTacToe()) as unknown as Game<GameState>;
+  const game = name === "ultimate" ? new UltimateTicTacToe() : name === "othello6" ? new Othello(6) : new TicTacToe();
+  return game as unknown as Game<GameState>;
 }
 
 export function replay(game: Game<GameState>, moves: number[]): GameState {

@@ -321,7 +321,7 @@ export class App {
     sideSel.addEventListener("change", () => { this.side = sideSel.value as Side; this.newGame(); });
     const simSel = el("select", { class: "ctl" }) as HTMLSelectElement;
     simSel.addEventListener("change", () => { this.sims = Number(simSel.value); });
-    const inspectBtn = el("button", { class: "ctl toggle", text: "Inspect" });
+    const inspectBtn = el("button", { class: "ctl toggle", text: "Live Search" });
     inspectBtn.addEventListener("click", () => { this.inspect = !this.inspect; inspectBtn.classList.toggle("on", this.inspect); this.rootEl.classList.toggle("inspect", this.inspect); this.renderAll(); });
     const newBtn = el("button", { class: "ctl primary", text: "New game" }); newBtn.addEventListener("click", () => this.newGame());
     const undoBtn = el("button", { class: "ctl", text: "Undo" }); undoBtn.addEventListener("click", () => this.undo());
@@ -331,9 +331,11 @@ export class App {
 
     const howToBtn = el("button", { class: "ctl", text: "How to play" });
     howToBtn.addEventListener("click", () => this.toggleHowTo());
+    const archBtn = el("button", { class: "ctl", text: "Architecture" });
+    archBtn.addEventListener("click", () => { window.location.href = "./architecture.html"; });
     const header = el("header", {}, [
       el("div", { class: "brand" }, [el("span", { class: "logo", text: "⨉○" }), el("h1", { text: "AlphaToe" })]),
-      el("div", { class: "controls" }, [gameSel, sideSel, el("label", { class: "ctl-label", text: "simulation budget" }), simSel, newBtn, undoBtn, inspectBtn, howToBtn]),
+      el("div", { class: "controls" }, [gameSel, sideSel, el("label", { class: "ctl-label", text: "simulation budget" }), simSel, newBtn, undoBtn, inspectBtn, howToBtn, archBtn]),
     ]);
     this.boardSvg = svg("svg", { class: "board" });
     this.status = el("div", { class: "status" });

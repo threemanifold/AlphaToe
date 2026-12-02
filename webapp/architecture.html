@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Architecture · AlphaToe</title>
+  </head>
+  <body>
+    <main>
+      <a class="back" href="./">← AlphaToe</a>
+      <h1>Architecture</h1>
+      <p>The training architecture of AlphaToe, laid out over the hardware it runs on. The system is fully
+      asynchronous: every component runs at its own pace, and rate limiters keep the components from racing ahead or
+      falling behind. Hover over a <span class="q" aria-label="question mark">?</span> to learn what each part does.</p>
+
+      <div class="top">
+        <div class="budget" id="budget"></div>
+        <div class="controls">
+          <button id="pause">Pause</button>
+          <select id="speed" aria-label="speed">
+            <option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option>
+          </select>
+          <button id="restart">Restart</button>
+        </div>
+      </div>
+      <div class="stage"><canvas id="stage" width="1200" height="660"></canvas></div>
+
+    </main>
+    <script type="module" src="/src/arch/main.ts"></script>
+  </body>
+</html>

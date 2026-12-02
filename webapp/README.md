@@ -21,7 +21,7 @@ npm run build      # static site in dist/ (deploy anywhere, e.g. GitHub Pages)
 * **AlphaToe's instinct** (opt-in checkbox): on your turn the raw policy head (one forward pass,
   no search) is shown as a faint heat-map. After AlphaToe moves, its visit distribution and per-move Q values
   are shown, plus a confidence sparkline over the game.
-* **Inspect mode** opens the model's internals:
+* **Live Search** mode opens the model's internals:
   * the **search tree** (top children per level; size = visits, colour = value for the side to
     move at the root; hover a node to see its board position and statistics), which is
     re-rooted when either side moves (the subtree is reused, as in training). The animated
@@ -36,6 +36,10 @@ npm run build      # static site in dist/ (deploy anywhere, e.g. GitHub Pages)
   * an **animation** of every search step — selection (with the PUCT score), leaf, each network
     layer, expansion, backup — with a speed slider from instant to slow, pause, and
     "finish search". At instant speed the tree still grows live, once per frame.
+* **Architecture** opens `architecture.html`: an animation of the asynchronous training system
+  (actors, replay buffer, inference servers, learner) laid out over CPU and GPUs, with a **?** on each
+  component that explains it. It is a simulation of the protocol in `async_az/` (`src/arch/`), not a
+  replay of a recorded run.
 
 ## Model
 
